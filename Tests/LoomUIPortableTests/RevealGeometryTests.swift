@@ -1,4 +1,5 @@
 import XCTest
+import LoomCore
 @testable import LoomUI
 
 final class RevealGeometryTests: XCTestCase {
@@ -15,11 +16,28 @@ final class RevealGeometryTests: XCTestCase {
         XCTAssertEqual(geometry.centeredOffset(rowY: 300, rowHeight: 300), 300)
     }
 
+    func testNearRevealFlashesImmediatelyAndFitsTheSpringToTheScroll() {
+        let timing = LoomRevealTiming(near: true)
+        XCTAssertEqual(timing, .spring)
+        XCTAssertEqual(timing.flashDelay, 0)
+        XCTAssertEqual(LoomRevealTiming.springDuration, 0.5)
+        XCTAssertEqual(LoomRevealTiming.springDuration / Double(timing.speed), 0.35, accuracy: 0.000001)
+    }
+
+    func testFarRevealDelaysTheFlashUntilTheGlideEnds() {
+        let timing = LoomRevealTiming(near: false)
+        XCTAssertEqual(timing, .glide)
+        XCTAssertEqual(timing.flashDelay, 0.35)
+        XCTAssertEqual(timing.speed, 1)
+    }
+
     func testFarRevealCurveOvershootsAndClampsEndpoints() {
-        XCTAssertEqual(LoomRevealCurveMath.far.progress(-0.2), 0)
-        XCTAssertEqual(LoomRevealCurveMath.far.progress(0), 0)
-        XCTAssertGreaterThan(LoomRevealCurveMath.far.progress(0.5), 0.7)
-        XCTAssertEqual(LoomRevealCurveMath.far.progress(1), 1)
-        XCTAssertEqual(LoomRevealCurveMath.far.progress(1.5), 1)
+        let curve = LoomTimingCurve(LoomRevealTiming.far)
+        XCTAssertEqual(curve.value(at: -0.2), 0)
+        XCTAssertEqual(curve.value(at: 0), 0)
+        XCTAssertGreaterThan(curve.value(at: 0.5), 0.7)
+        XCTAssertGreaterThan(curve.value(at: 0.98), 1)
+        XCTAssertEqual(curve.value(at: 1), 1)
+        XCTAssertEqual(curve.value(at: 1.5), 1)
     }
 }

@@ -15,15 +15,17 @@ struct Radii: Equatable {
     }
 
     init(_ s: ElementStyle, _ size: CGSize) {
-        self.init(Double(s.cornerRadius))
-        if case let .record(r) = s.corners {
-            let all = r["all"]?.asDouble ?? Double(s.cornerRadius)
-            tl = max(0, r["topLeading"]?.asDouble ?? all)
-            tr = max(0, r["topTrailing"]?.asDouble ?? all)
-            bl = max(0, r["bottomLeading"]?.asDouble ?? all)
-            br = max(0, r["bottomTrailing"]?.asDouble ?? all)
+        guard let corners = LoomCornerGeometry(s.corners, fallback: s.cornerRadius) else {
+            self.init(Double(s.cornerRadius))
+            self = clamped(size)
+            return
         }
-        self = clamped(size)
+        self.init()
+        let fitted = corners.fitted(to: size)
+        tl = Double(fitted.topLeading)
+        tr = Double(fitted.topTrailing)
+        bl = Double(fitted.bottomLeading)
+        br = Double(fitted.bottomTrailing)
     }
 
     func clamped(_ size: CGSize) -> Radii {
@@ -85,6 +87,8 @@ struct Canvas {
         return (Area(shape.rect), shape.radii)
     }
 
+    private static let arc = 0.5522847498
+
     func surround(_ rect: CGRect, _ radii: Radii, _ ink: Ink) {
         guard rect.width > 0, rect.height > 0, alpha > 0, ink.a > 0 else { return }
         loom_path_begin()
@@ -100,7 +104,7 @@ struct Canvas {
 
     private func contour(_ r: CGRect, _ radii: Radii) {
         let x0 = Double(r.minX), y0 = Double(r.minY), x1 = Double(r.maxX), y1 = Double(r.maxY)
-        let k = 0.5522847498
+        let k = Self.arc
         move(x0 + radii.tl, y0)
         line(x1 - radii.tr, y0)
         if radii.tr > 0 { cubic(x1 - radii.tr * (1 - k), y0, x1, y0 + radii.tr * (1 - k), x1, y0 + radii.tr) }
@@ -177,7 +181,7 @@ struct Canvas {
             }
             if border > 0 {
                 outline(rect.insetBy(dx: CGFloat(border / 2), dy: CGFloat(border / 2)), radii.map { max(0, $0 - border / 2) })
-                for length in dash where length > 0 { loom_path_dash(Float(length * t.magnitude)) }
+                for length in dash { loom_path_dash(Float(length * t.magnitude)) }
                 loom_path_stroke(borderInk.faded(alpha).packed, Float(border * t.magnitude), 0, 0)
             }
             return
@@ -220,6 +224,44 @@ struct Canvas {
             masked(area) { quad(round, clip.radii, ink, g?.moved(from: view, to: clip.rect)) }
             for edge in edges { masked(edge.intersection(area)) { quad(round, clip.radii, borderInk) } }
         }
+    }
+
+    func backgrounds(of placed: Typesetter.Placed) {
+        let canvas = moved(Double(placed.origin.x), Double(placed.origin.y), opacity: 1)
+        for (figure, ink) in placed.backgrounds {
+            switch figure {
+            case let .rounded(rect, radius): canvas.fill(rect, Radii(Double(radius)), ink)
+            case let .pill(rect): canvas.fill(rect, Radii(Double(rect.height / 2)), ink)
+            case let .block(rects): canvas.fill(block: rects, ink)
+            }
+        }
+    }
+
+    private func fill(block rects: [CGRect], _ ink: Ink) {
+        guard rects.count > 1 else { return rects.forEach { fill($0, Radii(Double($0.height / 2)), ink) } }
+        guard ink.a * alpha > 0 else { return }
+        let corners = LoomBlockCorner.all(rects, outerRadius: LoomBackgroundFigure.blockOuterRadius(rects), innerRadius: LoomBackgroundFigure.blockInnerRadius)
+        let bounds = rects.dropFirst().reduce(rects[0]) { $0.union($1) }
+        var radii = [Radii](repeating: Radii(), count: rects.count)
+        loom_path_begin()
+        for corner in corners {
+            let radius = Double(corner.radius)
+            guard corner.isInner else {
+                let edge: WritableKeyPath<Radii, Double> = corner.isTop ? corner.isLeft ? \.tl : \.tr : corner.isLeft ? \.bl : \.br
+                radii[corner.line][keyPath: edge] = radius
+                continue
+            }
+            guard corner.center.x >= bounds.minX, corner.center.x <= bounds.maxX else { continue }
+            let px = Double(corner.point.x), py = Double(corner.point.y), cx = Double(corner.center.x), cy = Double(corner.center.y)
+            var bend = [(px, cy), (px, cy + (py - cy) * Self.arc), (cx + (px - cx) * Self.arc, py), (cx, py)]
+            if corner.isLeft != corner.isTop { bend.reverse() }
+            move(px, py)
+            line(bend[0].0, bend[0].1)
+            cubic(bend[1].0, bend[1].1, bend[2].0, bend[2].1, bend[3].0, bend[3].1)
+            loom_path_close()
+        }
+        for (rect, radii) in zip(rects, radii) { contour(rect, radii) }
+        loom_path_fill(ink.faded(alpha).packed, false)
     }
 
     enum Rings {
@@ -321,6 +363,13 @@ struct Canvas {
         loom_clip_pop()
     }
 
+    func rim(_ rect: CGRect, _ radii: Radii, _ g: Gradient, width: Double) {
+        guard Double(rect.width) > width, Double(rect.height) > width, alpha > 0 else { return }
+        outline(rect.insetBy(dx: CGFloat(width / 2), dy: CGFloat(width / 2)), radii.map { max(0, $0 - width / 2) })
+        gradient(g)
+        loom_path_stroke(0, Float(width * t.magnitude), 0, 0)
+    }
+
     func shadow(_ rect: CGRect, radius: Double, dx: Double, dy: Double, blur: Double, _ ink: Ink) {
         shadow(rect, Radii(radius), dx: dx, dy: dy, blur: blur, ink)
     }
@@ -347,6 +396,15 @@ struct Canvas {
         let ink = tint?.packed ?? 0, unseen = tint != nil && ink & 0xff == 0
         return loom_image_paint(id, time, Float(r.left), Float(r.top), Float(r.width), Float(r.height), Float(whole.left), Float(whole.top), Float(whole.width), Float(whole.height),
                                 Float(c.tl), Float(c.tr), Float(c.br), Float(c.bl), ink, Float(unseen ? 0 : alpha)) || unseen
+    }
+
+    func pattern(_ id: UInt32, _ blend: Blend, _ rect: CGRect, tile: CGRect, columns: Int, _ radii: Radii, opacity: Double) {
+        guard t.isStraight else { return }
+        let first = t.area(tile), (r, c) = shaped(rect, radii)
+        guard r.width > 0, r.height > 0 else { return }
+        _ = loom_pattern_paint(id, blend.mode, blend.linear, Float(r.left), Float(r.top), Float(r.width), Float(r.height),
+                               Float(first.left), Float(first.top), Float(first.width), Float(first.height), UInt32(columns),
+                               Float(c.tl), Float(c.tr), Float(c.br), Float(c.bl), Float(opacity * alpha))
     }
 
     func pixels(_ bgra: [UInt8], width: Int, _ rect: CGRect, picture: CGRect, _ radii: Radii) {

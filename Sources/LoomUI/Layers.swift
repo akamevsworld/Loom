@@ -158,6 +158,9 @@ class LoomLayer: LoomMotionLayer {
     final var themeBits: ThemeBits = []
     final var animating = false
     final var geometryOnly = false
+    final var shapedCorners = false
+    final var castsShadow = false
+    final var animatesShadowPath = false
     final var animatesFromModel = false
     final var declaresMove = false
     final var surface: LoomSurface?
@@ -508,7 +511,7 @@ final class StreamedText {
     private func keptRows(_ next: TextBox, _ canvas: Canvas) -> (top: CGFloat, rows: Int)? {
         let new = canvas.plan.key
         guard let old = key, let box, pixels.width == canvas.width, old.ink == box.inkVersion, old.mode == new.mode,
-              pixels.height == canvas.height || !box.backgrounds.contains(where: { $0.pill || $0.block }) && !next.backgrounds.contains(where: { $0.pill || $0.block }),
+              pixels.height == canvas.height || !box.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }) && !next.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }),
               old.scale == new.scale, old.color == new.color, old.space == new.space, old.inset == new.inset,
               canvas.origin == TextLayer.origin(box, bounds: CGRect(origin: .zero, size: old.size), inset: old.inset, align: old.align),
               let top = next.unchangedHeight(since: box) else { return nil }

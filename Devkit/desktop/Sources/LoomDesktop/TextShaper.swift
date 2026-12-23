@@ -14,7 +14,7 @@ final class HostTextShaper: LoomTextShaper {
         let font: LoomFont
     }
 
-    private struct Paragraph: Hashable {
+    struct Paragraph: Hashable {
         let text: String
         let face: Int
         let kern: Double
@@ -27,9 +27,17 @@ final class HostTextShaper: LoomTextShaper {
     private var cuts: [Cut] = []
     private var metrics: [Metrics] = []
     private var indices: [Cut: Int] = [:]
-    private var known: [Paragraph: [LoomGlyphCluster]] = [:]
+    private(set) var known: [Paragraph: [LoomGlyphCluster]] = [:]
     private var kept: [Paragraph: [LoomGlyphCluster]] = [:]
+    private var remembers = true
     static let capacity = 1024
+
+    func withoutRemembering<T>(_ body: () -> T) -> T {
+        let before = remembers
+        remembers = false
+        defer { remembers = before }
+        return body()
+    }
 
     func index(_ cut: Cut) -> Int {
         if let index = indices[cut] { return index }
@@ -49,11 +57,12 @@ final class HostTextShaper: LoomTextShaper {
 
     func metrics(_ face: Face) -> Metrics { metrics[index(Cut(face: face, italic: false))] }
 
-    func style(_ face: Face, italic: Bool = false, kern: Double = 0, attachment: Double? = nil) -> LoomClusterStyle {
+    func style(_ face: Face, italic: Bool = false, kern: Double = 0, attachment: Double? = nil, gap: Double = 0) -> LoomClusterStyle {
         let index = index(Cut(face: face, italic: italic))
         var style = LoomClusterStyle(font: metrics[index].font, kern: CGFloat(kern))
         style.face = index
         style.attachment = attachment.map { CGFloat($0) }
+        style.gap = CGFloat(gap)
         return style
     }
 
@@ -82,6 +91,7 @@ final class HostTextShaper: LoomTextShaper {
         guard !key.text.isEmpty else { return [] }
         if let made = known[key] { return made }
         let made = kept[key] ?? shape(key)
+        guard remembers else { return made }
         if known.count >= Self.capacity {
             kept = known
             known = [:]

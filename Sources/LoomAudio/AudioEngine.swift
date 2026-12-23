@@ -28,7 +28,7 @@ struct LoomAudioInputs {
 }
 
 public final class LoomAudioEngine {
-    public static let sampleRate = 48000.0
+    public static let sampleRate = LoomAudioPlayback.sampleRate
     static let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
     static let monoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
 
@@ -285,9 +285,101 @@ public struct LoomAudioStats {
     public init() {}
 }
 
+enum LoomAudioBufferWriter {
+    static func store(_ samples: [Float], count: Int, into buffer: AVAudioPCMBuffer, channel: Int, offset: Int = 0) {
+        guard let data = buffer.floatChannelData, channel >= 0, channel < Int(buffer.format.channelCount),
+              count >= 0, offset >= 0, count <= samples.count, offset <= Int(buffer.frameCapacity) - count else { return }
+        let out = data[channel]
+        for index in 0..<count { out[offset + index] = samples[index] }
+    }
+}
+
+struct LoomAVAudioOutput: LoomAudioOutput {
+    let player: AVAudioPlayerNode
+    let format: AVAudioFormat
+    private var ring: [AVAudioPCMBuffer] = []
+    private var converter: AVAudioConverter?
+    private var input: AVAudioPCMBuffer?
+
+    init(player: AVAudioPlayerNode, format: AVAudioFormat) {
+        self.player = player
+        self.format = format
+    }
+
+    var played: Int64? {
+        guard player.isPlaying, let now = player.lastRenderTime else { return nil }
+        return player.playerTime(forNodeTime: now)?.sampleTime
+    }
+
+    var bufferBytes: Int {
+        let ringBytes = ring.reduce(0) { $0 + Int($1.frameCapacity) * Int($1.format.channelCount) * 4 }
+        let inputBytes = input.map { Int($0.frameCapacity) * Int($0.format.channelCount) * 4 } ?? 0
+        return ringBytes + inputBytes
+    }
+
+    func stop() { player.stop() }
+
+    mutating func prepare(for clip: LoomAudioClip) -> Int {
+        if ring.isEmpty {
+            for _ in 0..<LoomAudioPlayback.slots {
+                if let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: LoomAudioPlayback.chunkFrames) { ring.append(buffer) }
+            }
+        }
+        if let converter, let input, Int(converter.inputFormat.sampleRate) == clip.sourceRate, Int(input.format.channelCount) == clip.channels {
+            converter.reset()
+            return ring.count
+        }
+        guard let source = AVAudioFormat(standardFormatWithSampleRate: Double(clip.sourceRate), channels: AVAudioChannelCount(clip.channels)),
+              let made = AVAudioConverter(from: source, to: format),
+              let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: LoomAudioPlayback.chunkFrames) else {
+            converter = nil
+            input = nil
+            return 0
+        }
+        made.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        made.downmix = clip.channels > Int(format.channelCount)
+        converter = made
+        input = buffer
+        return ring.count
+    }
+
+    func schedule(_ slot: Int, stream: LoomAudioStream<Self>, ticket: Int?) {
+        let buffer = ring[slot]
+        guard let ticket else {
+            player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            return
+        }
+        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak stream] _ in
+            LoomAudioPlayback.queue.async { [weak stream] in stream?.consumed(slot, ticket) }
+        }
+    }
+
+    func fill(_ slot: Int, from stream: LoomAudioStream<Self>) -> (frames: Int, ended: Bool) {
+        let out = ring[slot]
+        out.frameLength = 0
+        guard let converter, let input else { return (0, true) }
+        var error: NSError?
+        var finished = false
+        let status = converter.convert(to: out, error: &error) { requested, state in
+            let n = stream.read(max: Int(min(requested, input.frameCapacity))) { samples, count, channel, offset in
+                LoomAudioBufferWriter.store(samples, count: count, into: input, channel: channel, offset: offset)
+            }
+            input.frameLength = AVAudioFrameCount(n)
+            if n == 0 {
+                finished = true
+                state.pointee = .endOfStream
+                return nil
+            }
+            state.pointee = .haveData
+            return input
+        }
+        return (status == .error ? 0 : Int(out.frameLength), status == .endOfStream || finished)
+    }
+}
+
 final class LoomAudioVoice {
     let player = AVAudioPlayerNode()
-    let stream: LoomAudioStream
+    let stream: LoomAudioStream<LoomAVAudioOutput>
     let spatial: Bool
     var is3D = false
     var active = false
@@ -318,7 +410,7 @@ final class LoomAudioVoice {
 
     init(spatial: Bool, format: AVAudioFormat, offline: Bool) {
         self.spatial = spatial
-        stream = LoomAudioStream(player: player, format: format, offline: offline)
+        stream = LoomAudioStream(output: LoomAVAudioOutput(player: player, format: format), offline: offline)
     }
 
     func halt() {

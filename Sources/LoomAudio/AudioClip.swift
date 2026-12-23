@@ -14,7 +14,7 @@ public final class LoomAudioClip {
     public let sourceRate: Int
     let storage: Storage
 
-    public var frames: Int { Int((Double(sourceFrames) * LoomAudioEngine.sampleRate / Double(sourceRate)).rounded()) }
+    public var frames: Int { Int((Double(sourceFrames) * LoomAudioPlayback.sampleRate / Double(sourceRate)).rounded()) }
     public var duration: Double { Double(sourceFrames) / Double(sourceRate) }
 
     public var byteCost: Int {
@@ -51,7 +51,7 @@ public final class LoomAudioClip {
         let (sampleCount, overflow) = payload.frames.multipliedReportingOverflow(by: payload.channels)
         guard (1...2).contains(payload.channels), payload.frames > 0, payload.frames <= Int(UInt32.max), payload.sampleRate > 0,
               !overflow, payload.samples.count == sampleCount,
-              Double(payload.frames) * LoomAudioEngine.sampleRate / Double(payload.sampleRate) <= Double(UInt32.max - 4096) else {
+              Double(payload.frames) * LoomAudioPlayback.sampleRate / Double(payload.sampleRate) <= Double(UInt32.max - LoomAudioPlayback.chunkFrames) else {
             throw LoomAudioPayloadError.badFormat
         }
         self.init(name: name, samples: payload.samples, channels: payload.channels, sourceRate: payload.sampleRate)
@@ -68,13 +68,13 @@ public final class LoomAudioClip {
     }
 
     public static func mono(name: String, samples: [Float]) -> LoomAudioClip {
-        LoomAudioClip(name: name, samples: samples.isEmpty ? [0] : samples, channels: 1, sourceRate: Int(LoomAudioEngine.sampleRate))
+        LoomAudioClip(name: name, samples: samples.isEmpty ? [0] : samples, channels: 1, sourceRate: Int(LoomAudioPlayback.sampleRate))
     }
 
     public static func stereo(name: String, left: [Float], right: [Float]) -> LoomAudioClip {
         let count = min(left.count, right.count)
-        guard count > 0 else { return LoomAudioClip(name: name, samples: [0, 0], channels: 2, sourceRate: Int(LoomAudioEngine.sampleRate)) }
-        return LoomAudioClip(name: name, samples: Array(left.prefix(count)) + Array(right.prefix(count)), channels: 2, sourceRate: Int(LoomAudioEngine.sampleRate))
+        guard count > 0 else { return LoomAudioClip(name: name, samples: [0, 0], channels: 2, sourceRate: Int(LoomAudioPlayback.sampleRate)) }
+        return LoomAudioClip(name: name, samples: Array(left.prefix(count)) + Array(right.prefix(count)), channels: 2, sourceRate: Int(LoomAudioPlayback.sampleRate))
     }
 
     func read(channel: Int, from frame: Int, count: Int, into output: inout [Float], at offset: Int) {
@@ -125,7 +125,6 @@ public enum LoomAudioLibrary {
     private static var cachedBytes = 0
     private static var referencedBytes = 0
     private static var scopeHolds: [String: Int] = [:]
-    private static var pressure: DispatchSourceMemoryPressure?
     static let maxCachedBytes = 24 << 20
     static let maxReferencedBytes = 128 << 20
     static let syncBuildBytes = 384 << 10
@@ -246,7 +245,9 @@ public enum LoomAudioLibrary {
         guard persistentScopes.contains(key.scope) || scopeHolds[key.scope] != nil else { return }
         let owned = clip.ownedByteCost, referenced = clip.referencedByteCost
         guard owned <= maxCachedBytes, referenced <= maxReferencedBytes else { return }
+        #if canImport(Darwin)
         watchMemoryPressure()
+        #endif
         while cachedBytes + owned > maxCachedBytes || referencedBytes + referenced > maxReferencedBytes, !order.isEmpty {
             let old = order.removeFirst()
             if let removed = cache.removeValue(forKey: old) { forget(removed) }
@@ -261,6 +262,9 @@ public enum LoomAudioLibrary {
         referencedBytes += referenced
     }
 
+    #if canImport(Darwin)
+    private static var pressure: DispatchSourceMemoryPressure?
+
     private static func watchMemoryPressure() {
         guard pressure == nil else { return }
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
@@ -268,4 +272,5 @@ public enum LoomAudioLibrary {
         pressure = source
         source.resume()
     }
+    #endif
 }

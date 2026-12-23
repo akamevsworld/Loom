@@ -126,6 +126,11 @@ package.targets = package.targets.filter { portableTargets.contains($0.name) || 
     package.targets.append(.target(name: "LoomNavigation", path: "Sources/LoomNavigation/Portable",
                                    sources: ["HorizontalScrollConsumer.swift", "SwipeTracker.swift"]))
     package.products.append(.library(name: "LoomNavigation", targets: ["LoomNavigation"]))
+    package.targets.append(.target(name: "LoomAudio", dependencies: ["LoomCore", "LoomAudioPayload"],
+                                   exclude: ["AudioEngine.swift", "AudioPlugin.swift"]))
+    package.products.append(.library(name: "LoomAudio", targets: ["LoomAudio"]))
+    package.targets.append(.testTarget(name: "LoomAudioTests", dependencies: ["LoomAudio", "LoomAudioPayload", "LoomCore", "LoomCompiler"],
+                                       exclude: ["AudioEngineTests.swift", "AudioLiveStartTests.swift", "AudioLostSoundTests.swift", "AudioMemoryTests.swift"]))
     #if os(Linux)
     package.targets.first { $0.name == "LoomAssetCore" }?.dependencies.append("LoomZlib")
     package.targets.first { $0.name == "LoomTiledImport" }?.dependencies.append("LoomZlib")

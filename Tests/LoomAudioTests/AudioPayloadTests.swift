@@ -1,4 +1,4 @@
-import AVFoundation
+import Foundation
 import XCTest
 @testable import LoomAudio
 import LoomAudioPayload
@@ -129,24 +129,19 @@ final class AudioPayloadTests: XCTestCase {
     }
 
     func testBuiltinMusicKeepsItsSamplesAtNoteBoundaries() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let frames: [AVAudioFramePosition] = [11_999, 12_000, 12_001, 24_000, 24_001, 96_000, 96_001]
+        let frames: [Int] = [11_999, 12_000, 12_001, 24_000, 24_001, 96_000, 96_001]
         let tracks: [(String, [Float])] = [
             ("builtin:music1", [0.05341665, 0.05131409, 0.09840129, 0.04079590, 0.01383862, 0.01318817, 0.02085208]),
             ("builtin:music2", [0.03862915, 0.04373150, 0.01191466, 0.04079590, 0.01195571, 0.01318817, 0.02106835]),
         ]
-        for (index, track) in tracks.enumerated() {
-            let (name, expected) = track
+        for (name, expected) in tracks {
             let clip = try XCTUnwrap(LoomAudioSynth.make(name))
             XCTAssertEqual(clip.channels, 2)
             XCTAssertEqual(clip.frames, 384_000)
             XCTAssertEqual(clip.sourceRate, 48_000)
             let channels = (0..<clip.channels).map { clip.samples(channel: $0) }
             for (frame, peak) in zip(frames, expected) {
-                let sample = channels.map { abs($0[Int(frame)]) }.max() ?? 0
+                let sample = channels.map { abs($0[frame]) }.max() ?? 0
                 XCTAssertEqual(sample, peak, accuracy: 0.000001, "\(name) frame \(frame)")
             }
         }

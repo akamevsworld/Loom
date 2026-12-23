@@ -1410,6 +1410,30 @@ final class LoomMetalGlassPipelines {
         return cb.makeRenderCommandEncoder(descriptor: rp)
     }
 
+    func drawsGPUI(_ plan: LoomMetalGlassGroup.Plan, over out: MTLTexture, commandBuffer: MTLCommandBuffer, build: (GlassProgramBuilder) -> Bool) -> Bool {
+        guard let gpui = LoomGlassBackends.shared.gpui else { return false }
+        let builder = GlassProgramBuilder(frame: GlassProgramFrame(originPixels: plan.originPixels, size: [out.width, out.height]))
+        guard build(builder) else { return gpui.missed("the glass has no program") }
+        if builder.steps.isEmpty { return true }
+        guard let bytes = builder.finish()?.encoded() else { return gpui.missed("the program is not valid") }
+        return gpui.encode(Data(bytes), over: out, commandBuffer: commandBuffer) || gpui.missed("the renderer refused the program")
+    }
+
+    private func program(_ builder: GlassProgramBuilder, plan: LoomMetalGlassGroup.Plan, press: [GlassProgramPress], lensed: (MTLTexture, CGRect)?) -> Bool {
+        guard let shape = GlassProgramShape(plan: plan) else { return false }
+        var content: GlassProgramContent?
+        if let (texture, rect) = lensed {
+            guard let copy = device.makeTexture(descriptor: Self.surfaceDescriptor(texture.width, texture.height)),
+                  let cb = queue.makeCommandBuffer(), self.copy(cb, from: texture, to: copy) else { return false }
+            finish(cb)
+            guard cb.error == nil, let image = LoomShaders.readBack(copy), let data = image.dataProvider?.data as Data?,
+                  let pixels = GlassProgramContent(bgra: data, width: image.width, height: image.height,
+                                                   bytesPerRow: image.bytesPerRow, rect: GlassProgramOutline.list(rect)) else { return false }
+            content = pixels
+        }
+        return builder.glass(GlassProgramGlass(plan: plan.core, shape: shape, content: content, press: press))
+    }
+
     func render(_ plan: LoomMetalGlassGroup.Plan, backdrop: MTLTexture, overlay: MTLTexture?, keepComposite: Bool, into target: MTLTexture? = nil,
                 press: [GlassProgramPress] = [], content: ((MTLCommandBuffer, MTLTexture) -> Bool)? = nil, lensed: (MTLTexture, CGRect)? = nil, batch: LoomMetalGlassBatch? = nil, completion: ((Bool, Double) -> Void)? = nil) -> MTLTexture? {
         guard let cb = batch?.commandBuffer ?? queue.makeCommandBuffer() else { return nil }

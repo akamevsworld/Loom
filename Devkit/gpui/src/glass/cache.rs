@@ -1,4 +1,4 @@
-use gpui::EffectImage;
+use gpui::{EffectContents, EffectImage, EffectTexture};
 use std::{collections::HashMap, rc::Rc};
 
 pub const MAX_ENTRIES: usize = 128;
@@ -30,15 +30,24 @@ impl Cache {
         id: u64,
         definition: &[u8],
         dependencies: &[Rc<EffectImage>],
+        pixels: Option<(EffectTexture, &[u8])>,
     ) -> Option<Rc<EffectImage>> {
         let kept = &self.entries.get(&id)?.fresh;
         let same = *kept.definition == *definition
-            && kept.dependencies.len() == dependencies.len()
-            && kept
-                .dependencies
-                .iter()
-                .zip(dependencies)
-                .all(|(a, b)| Rc::ptr_eq(a, b));
+            && match (&kept.image.contents, pixels) {
+                (EffectContents::Pixels(stored), Some((texture, bytes))) => {
+                    kept.image.texture == texture && stored.as_slice() == bytes
+                }
+                (EffectContents::Steps { .. }, None) => {
+                    kept.dependencies.len() == dependencies.len()
+                        && kept
+                            .dependencies
+                            .iter()
+                            .zip(dependencies)
+                            .all(|(a, b)| Rc::ptr_eq(a, b))
+                }
+                _ => false,
+            };
         same.then(|| kept.image.clone())
     }
 
@@ -79,6 +88,11 @@ impl Cache {
         if let Some(kept) = self.entries.remove(&id) {
             self.cost -= kept.fresh.cost;
         }
+    }
+
+    #[cfg(test)]
+    pub fn entry(&self, id: u64) -> &Fresh {
+        &self.entries[&id].fresh
     }
 
     #[cfg(test)]

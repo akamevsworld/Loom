@@ -554,6 +554,62 @@ final class GPUIMirrorTests: XCTestCase {
         XCTAssertEqual(mirror.resources.imageCount, 1)
     }
 
+    func testSwitchingToAnAlreadyPreparedImageReleasesThePreviousOne() throws {
+        let first = box(0, 2000, 40, 40), second = box(0, 2100, 40, 40)
+        let shared = try image(8, 4)
+        first.contents = try image(4, 4)
+        second.contents = shared
+        record()
+        XCTAssertEqual(mirror.resources.imageCount, 2)
+        first.contents = shared
+        record()
+        XCTAssertEqual(mirror.resources.imageCount, 1)
+        first.frame.origin.y = 0
+        second.frame.origin.y = 50
+        record()
+        XCTAssertEqual(sink.uploads.map(\.width), [8])
+        XCTAssertEqual(sink.images.count, 2)
+        let resource = try XCTUnwrap(sink.uploads.first?.resource)
+        first.removeFromSuperlayer()
+        record()
+        XCTAssertTrue(sink.uploads.isEmpty)
+        XCTAssertEqual(sink.images.map(\.resource), [resource])
+    }
+
+    func testARecreatedFrameWithTheSameNameKeepsItsPreparation() throws {
+        let enabled = LoomGPUIHost.enabled
+        LoomGPUIHost.enabled = true
+        defer { LoomGPUIHost.enabled = enabled }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        func frame() throws -> CGImage {
+            let pixels = [UInt8](repeating: 255, count: 4 * 64)
+            return try XCTUnwrap(LoomBitmap.image(pixels, width: 4, height: 4, bytesPerRow: 64, space: space))
+        }
+        let resources = GPUIMirrorResources()
+        let first = try XCTUnwrap(resources.prepare(frame()))
+        let next = try frame()
+        XCTAssertEqual(resources.releasePrepared(first, unlessReusedBy: next), first)
+        XCTAssertEqual(resources.prepare(next, replacing: first), first)
+        resources.releasePrepared(first)
+        XCTAssertEqual(resources.imageCount, 0)
+    }
+
+    func testPreparedImagesLeaveWithTheirLastLayer() throws {
+        let first = box(0, 2000, 40, 40), second = box(0, 2100, 40, 40), shared = try image(4, 4)
+        first.contents = shared
+        second.contents = shared
+        record()
+        first.contentsScale = 2
+        record()
+        second.contents = nil
+        record()
+        XCTAssertEqual(mirror.resources.imageCount, 1)
+        first.removeFromSuperlayer()
+        record()
+        XCTAssertEqual(mirror.resources.imageCount, 0)
+        XCTAssertTrue(sink.uploads.isEmpty)
+    }
+
     func testALayerShowsAnImageAnotherLayerStoppedWaitingFor() throws {
         let first = box(0, 2000, 40, 40), second = box(0, 2100, 40, 40), shared = try image(4, 4)
         first.contents = shared
@@ -561,6 +617,7 @@ final class GPUIMirrorTests: XCTestCase {
         record()
         first.contents = try image(4, 4)
         record()
+        XCTAssertEqual(mirror.resources.imageCount, 2)
         second.frame.origin.y = 0
         record()
         XCTAssertEqual(sink.uploads.count, 1)

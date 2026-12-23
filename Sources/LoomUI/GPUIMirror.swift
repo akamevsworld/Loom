@@ -102,7 +102,7 @@ final class GPUIMirror {
     }
 
     private func forgetTree() {
-        for state in roster { state.detach() }
+        for state in roster { state.detach(in: resources) }
         states.removeAll()
         roster.removeAll()
         rootState = nil
@@ -266,7 +266,7 @@ final class GPUIMirror {
         state.emitted = nil
         for child in state.children { drop(child, from: state) }
         if let mask = state.mask { drop(mask, from: state) }
-        state.detach()
+        state.detach(in: resources)
         dropped.append(state)
     }
 

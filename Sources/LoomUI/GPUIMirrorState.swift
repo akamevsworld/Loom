@@ -323,6 +323,12 @@ final class GPUILayerState {
         geometry = GPUILayerGeometry()
     }
 
+    private func releaseReplacedImage(in resources: GPUIMirrorResources) {
+        if let preparedImage {
+            self.preparedImage = resources.releasePrepared(preparedImage, unlessReusedBy: contents?.image)
+        }
+    }
+
     func read(in mirror: GPUIMirror, delay: Double = 0) {
         if isStale || delay != 0 { isRedrawn = true }
         if delay == 0, isStale ? refresh(in: mirror) : advance(in: mirror) { return }
@@ -340,6 +346,8 @@ final class GPUILayerState {
         isHidden = layer.isHidden && !isRoot
         spill = nil
         guard !isHidden else {
+            contents = nil
+            releaseReplacedImage(in: mirror.resources)
             isAnimated = false
             return
         }
@@ -370,6 +378,8 @@ final class GPUILayerState {
         if !redraws, let old, let contents, old.value === contents.value {
             contents.isPrepared = old.isPrepared
             contents.isRastered = old.isRastered
+        } else {
+            releaseReplacedImage(in: mirror.resources)
         }
         shadowOpacity = shown.shadowOpacity
         guard tracks != nil else { return }
@@ -413,6 +423,7 @@ final class GPUILayerState {
             contents = GPUILayerContents(layer, model: layer)
             drawing = GPUILayerDrawing(layer, shown: layer)
             spill = nil
+            releaseReplacedImage(in: mirror.resources)
         }
         if tracks != nil, !animate(in: mirror) { return false }
         readTree()
@@ -514,7 +525,9 @@ final class GPUILayerState {
         return isRedrawn
     }
 
-    func detach() {
+    func detach(in resources: GPUIMirrorResources) {
+        contents = nil
+        releaseReplacedImage(in: resources)
         parent = nil
         children = []
         mask = nil

@@ -86,6 +86,7 @@ final class GPUIMirrorResources {
         private var upload: GPUIImageUpload?
         private let lock = NSLock()
         private var isClaimed = false
+        var waiters: UInt32 = 1
         fileprivate var batch: Batch?
 
         init(entry: Entry, image: CGImage) {
@@ -362,12 +363,27 @@ final class GPUIMirrorResources {
     }
 
     @discardableResult
-    func prepare(_ image: CGImage, replacing old: GPUIResource? = nil) -> GPUIResource? {
-        let key = Key.of(image)
-        if let conversion = prepared[key] { return conversion.entry.resource }
-        if let entry = old.flatMap(installed), let last = entry.preparedAs {
-            prepared[last] = nil
+    func releasePrepared(_ resource: GPUIResource, unlessReusedBy image: CGImage? = nil) -> GPUIResource? {
+        guard let entry = installed(resource), let key = entry.preparedAs, let conversion = prepared[key] else { return nil }
+        if let image, entry.owner === image || (entry.named && Key.of(image) == key) { return resource }
+        conversion.waiters -= 1
+        if conversion.waiters == 0 {
+            prepared[key] = nil
             remove(entry)
+        }
+        return nil
+    }
+
+    @discardableResult
+    func prepare(_ image: CGImage, replacing old: GPUIResource? = nil) -> GPUIResource? {
+        let key = Key.of(image), shared = prepared[key]
+        if let old {
+            if old == shared?.entry.resource { return old }
+            releasePrepared(old)
+        }
+        if let shared {
+            shared.waiters += 1
+            return shared.entry.resource
         }
         guard image.width * image.height <= asynchronousPixels, known(key, image) == nil, let entry = makeEntry(image, as: key) else { return nil }
         entry.preparedAs = key

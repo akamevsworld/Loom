@@ -1263,6 +1263,15 @@ fn nested_changing_groups_share_leveled_scratch_pages() {
 
 #[test]
 fn narrow_group_reuses_the_previous_scratch_shelf() {
+    check_previous_scratch_shelf(false);
+}
+
+#[test]
+fn nested_group_does_not_hide_the_previous_scratch_shelf() {
+    check_previous_scratch_shelf(true);
+}
+
+fn check_previous_scratch_shelf(nested: bool) {
     let mut warm = surface(2048, 630);
     for step in 0..4 {
         let mut list = List::new();
@@ -1272,6 +1281,12 @@ fn narrow_group_reuses_the_previous_scratch_shelf() {
             list.push(9, &[F(0.5)]);
             list.quad([0., y, width, 200.], RED);
             list.quad([step as f32, y, 24., 24.], BLUE);
+            if nested && i == 0 {
+                list.push(9, &[F(0.5)]);
+                list.quad([0., y, 24., 24.], GREEN);
+                list.quad([step as f32, y, 12., 12.], BLUE);
+                list.push(10, &[]);
+            }
             list.push(10, &[]);
         }
         let frame = list.finish();
@@ -1280,7 +1295,7 @@ fn narrow_group_reuses_the_previous_scratch_shelf() {
         check(&pixels, 2048, 1199, 100, [255, 128, 128, 255]);
         check(&pixels, 2048, 799, 520, [255, 128, 128, 255]);
         check(&pixels, 2048, 800, 520, [255, 255, 255, 255]);
-        assert_eq!(warm.cache.pooled_pages(256), 2);
+        assert_eq!(warm.cache.pooled_pages(256), 2 + usize::from(nested));
     }
 }
 

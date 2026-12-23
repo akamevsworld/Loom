@@ -75,6 +75,7 @@ pub(super) const GUTTER: u32 = crate::budget::GUTTER;
 
 pub(super) struct Page {
     pub level: u32,
+    previous_at_level: Option<usize>,
     pub height: u32,
     owner: Option<usize>,
     pub texture: GpuTexture,
@@ -373,10 +374,7 @@ impl Cache {
         }
         let last = self.pages.iter().rposition(|page| page.level == level);
         if let Some(last) = last {
-            for index in (last.saturating_sub(1)..=last).rev() {
-                if self.pages[index].level != level {
-                    continue;
-                }
+            for index in std::iter::once(last).chain(self.pages[last].previous_at_level) {
                 let Some((x, y)) = self.pages[index].alloc(w, h) else {
                     continue;
                 };
@@ -410,6 +408,7 @@ impl Cache {
         };
         let mut page = Page {
             level,
+            previous_at_level: last,
             height,
             owner: shared,
             texture,

@@ -390,8 +390,8 @@ impl Images<'_> {
                     return None;
                 }
                 let pixels = reader.take(length)?;
-                reader.take(length.next_multiple_of(4) - length)?;
-                Err(pixels)
+                let padding = reader.take(length.next_multiple_of(4) - length)?;
+                Err((pixels, padding))
             }
             1 => {
                 let count = reader.count(MAX_TEXTURES, TEXTURE_BYTES)?;
@@ -417,13 +417,16 @@ impl Images<'_> {
             }
             _ => return None,
         };
-        let definition = &reader.bytes[start..reader.at];
+        let (definition, pixels) = match &contents {
+            Err((bytes, padding)) => (*padding, Some((description, *bytes))),
+            Ok(_) => (&reader.bytes[start..reader.at], None),
+        };
         let image = self
             .cache
-            .find(id, definition, &dependencies)
+            .find(id, definition, &dependencies, pixels)
             .unwrap_or_else(|| {
                 let contents = match contents {
-                    Err(pixels) => EffectContents::Pixels(pixels.to_vec()),
+                    Err((pixels, _)) => EffectContents::Pixels(pixels.to_vec()),
                     Ok((textures, steps)) => EffectContents::Steps { textures, steps },
                 };
                 let image = Rc::new(EffectImage {
@@ -434,7 +437,7 @@ impl Images<'_> {
                     id,
                     definition: definition.into(),
                     dependencies,
-                    cost: definition.len() as u64 + texture_bytes,
+                    cost: (reader.at - start) as u64 + texture_bytes,
                     image: image.clone(),
                 });
                 image

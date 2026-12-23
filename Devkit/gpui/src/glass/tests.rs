@@ -415,8 +415,59 @@ fn images_are_reused_until_the_definition_changes() {
 }
 
 #[test]
+fn pixel_keys_keep_only_padding_and_preserve_the_eviction_cost() {
+    let mut cache = Cache::default();
+    for length in 1..=4u32 {
+        let words = header(0, 1, 0)
+            .words(&[8, 0, length, 1, 3, 1, 0, length])
+            .word(0x04030201);
+        decode(&words.0, &mut cache).unwrap();
+        assert_eq!(cache.totals(), (1, 28 + u64::from(length)));
+        let entry = cache.entry(8);
+        let EffectContents::Pixels(bytes) = &entry.image.contents else {
+            panic!("expected pixels");
+        };
+        assert_eq!(bytes, &[1, 2, 3, 4][..length as usize]);
+        assert_eq!(&*entry.definition, &[1, 2, 3, 4][length as usize..]);
+    }
+}
+
+#[test]
+fn a_pixel_cache_hit_requires_the_same_texture_bytes_and_padding() {
+    let mut cache = Cache::default();
+    let mut load = |image: &Words| {
+        let program = header(0, 1, 0).add(image);
+        decode(&program.0, &mut cache).unwrap();
+        cache.entry(8).image.clone()
+    };
+    let mut changed_padding = pixels(8, 2);
+    *changed_padding.0.last_mut().unwrap() = 1;
+    let resized = Words::default().words(&[8, 0, 3, 2, 3, 1, 0, 6, 0x04030202, 0x01000605]);
+    let rgba = Words::default().words(&[8, 0, 1, 1, 0, 1, 0, 4, 0x04030201]);
+    let float = Words::default().words(&[8, 0, 1, 1, 2, 1, 0, 4, 0x04030201]);
+    let mut last = load(&pixels(8, 1));
+    for image in [
+        pixels(8, 2),
+        changed_padding,
+        resized,
+        rgba,
+        float,
+        field(8),
+        pixels(8, 1),
+    ] {
+        let next = load(&image);
+        assert!(!Rc::ptr_eq(&last, &next));
+        assert!(Rc::ptr_eq(&next, &load(&image)));
+        last = next;
+    }
+    let invalid = header(0, 1, 0).add(&pixels(8, 2)).word(0);
+    assert!(decode(&invalid.0, &mut cache).is_none());
+    assert!(Rc::ptr_eq(&last, &cache.entry(8).image));
+}
+
+#[test]
 fn image_using_a_changed_image_is_rebuilt() {
-    let mask = |value| {
+    let mask = |source: &Words| {
         let step = compute(
             [6, 20],
             [2, 0, 0],
@@ -432,25 +483,23 @@ fn image_using_a_changed_image_is_rebuilt() {
             Some([0., 0., 8., 8.]),
             &[bind(&[0]), bind(&[3, 1]), uniform(4)],
         );
-        header(0, 2, 1)
-            .add(&pixels(1, value))
-            .add(&user)
-            .add(&sampled)
+        header(0, 2, 1).add(source).add(&user).add(&sampled)
     };
     let used = |effect: BackdropEffect| match &effect.steps[0].bindings()[1] {
         EffectBinding::Image(image) => image.clone(),
         _ => panic!("no image"),
     };
     let mut cache = Cache::default();
-    let first = used(decode(&mask(1).0, &mut cache).unwrap());
-    assert!(Rc::ptr_eq(
-        &first,
-        &used(decode(&mask(1).0, &mut cache).unwrap())
-    ));
-    assert!(!Rc::ptr_eq(
-        &first,
-        &used(decode(&mask(2).0, &mut cache).unwrap())
-    ));
+    let mut load = |source: &Words| used(decode(&mask(source).0, &mut cache).unwrap());
+    let first = load(&pixels(1, 1));
+    assert!(Rc::ptr_eq(&first, &load(&pixels(1, 1))));
+    let mut changed = pixels(1, 2);
+    let second = load(&changed);
+    assert!(!Rc::ptr_eq(&first, &second));
+    *changed.0.last_mut().unwrap() = 1;
+    let third = load(&changed);
+    assert!(!Rc::ptr_eq(&second, &third));
+    assert!(Rc::ptr_eq(&third, &load(&changed)));
 }
 
 #[test]

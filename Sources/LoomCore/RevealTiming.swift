@@ -1,6 +1,6 @@
 package enum LoomRevealTiming {
-    package static let duration = 0.35
-    package static let springDuration = 0.5
+    package static let duration = LoomSlideMotion.stripDuration
+    package static let springDuration = LoomSlideMotion.springDuration
     package static let far = LoomTiming.bezier(0.5, 1.0 + 0.4 / 3.0, 1, 1)
 
     case spring

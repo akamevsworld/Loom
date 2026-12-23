@@ -42,9 +42,9 @@ public extension LoomTiming {
 public extension LoomRevealMotion {
     static func spring(_ keyPath: String) -> CASpringAnimation {
         let a = CASpringAnimation(keyPath: keyPath)
-        a.mass = springMass
-        a.stiffness = springStiffness
-        a.damping = springDamping
+        a.mass = LoomSlideMotion.mass
+        a.stiffness = LoomSlideMotion.stiffness
+        a.damping = LoomSlideMotion.damping
         a.initialVelocity = 0
         a.duration = LoomRevealTiming.springDuration
         a.timingFunction = CAMediaTimingFunction(name: .linear)

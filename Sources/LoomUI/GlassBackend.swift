@@ -113,8 +113,17 @@ final class LoomGlassGPUI {
         return false
     }
 
-    func warm(_ program: Data, over texture: MTLTexture, commandBuffer: MTLCommandBuffer) -> Bool {
-        (renderer.transformedValue(["glassWarm", commandBuffer, texture, program]) as? NSNumber)?.boolValue == true
+    func warmUp(using cache: LoomGlassWarmUpCache) -> Bool {
+        guard #available(macOS 10.14, *), let device = MTLCreateSystemDefaultDevice() else { return false }
+        return cache.warm(device.registryID) { side, program in
+            let descriptor = LoomMetalGlassPipelines.surfaceDescriptor(side, side)
+            descriptor.storageMode = .private
+            guard let frame = device.makeTexture(descriptor: descriptor),
+                  let commandBuffer = device.makeCommandQueue()?.makeCommandBuffer() else { return false }
+            let encoded = (renderer.transformedValue(["glassWarm", commandBuffer, frame, program]) as? NSNumber)?.boolValue == true
+            if !encoded { NSLog("Loom glass: the GPUI renderer could not be warmed up") }
+            return encoded
+        }
     }
 
     func encode(_ program: Data, over texture: MTLTexture, commandBuffer: MTLCommandBuffer) -> Bool {

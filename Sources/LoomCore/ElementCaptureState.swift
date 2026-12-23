@@ -76,11 +76,22 @@ public struct LoomCaptureTraversal {
         hasSublayers: Bool,
         localClip: CGRect?
     ) -> (skip: Bool, clip: CGRect?) {
+        excludesLayer(id: id, isHidden: isHidden, bounds: bounds, masksToBounds: masksToBounds, hasSublayers: hasSublayers, localClip: localClip)
+    }
+
+    package func excludesLayer(
+        id: ObjectIdentifier,
+        isHidden: Bool,
+        bounds: @autoclosure () -> CGRect,
+        masksToBounds: @autoclosure () -> Bool,
+        hasSublayers: @autoclosure () -> Bool,
+        localClip: @autoclosure () -> CGRect?
+    ) -> (skip: Bool, clip: CGRect?) {
         if isHidden || skipped.contains(id) { return (true, nil) }
-        guard let localClip else { return (false, nil) }
+        guard let localClip = localClip() else { return (false, nil) }
         if ancestors.contains(id) { return (false, localClip) }
-        let outside = !bounds.insetBy(dx: -Self.reach, dy: -Self.reach).intersects(localClip)
-        return (outside && (masksToBounds || !hasSublayers), localClip)
+        let outside = !bounds().insetBy(dx: -Self.reach, dy: -Self.reach).intersects(localClip)
+        return (outside && (masksToBounds() || !hasSublayers()), localClip)
     }
 }
 

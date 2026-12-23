@@ -6,7 +6,13 @@ final class CaptureTreeTests: XCTestCase {
         let name: String
         weak var superlayer: Layer?
         var mask: Layer?
-        var sublayers: [Layer]?
+        private var children: [Layer]?
+        private(set) var childReads = 0
+        private(set) var conversions = 0
+        var sublayers: [Layer]? {
+            childReads += 1
+            return children
+        }
         var isHidden = false
         var bounds = CGRect(x: 0, y: 0, width: 10, height: 10)
         var masksToBounds = false
@@ -19,14 +25,32 @@ final class CaptureTreeTests: XCTestCase {
 
         func addSublayer(_ layer: Layer) {
             layer.superlayer = self
-            if sublayers == nil { sublayers = [] }
-            sublayers?.append(layer)
+            if children == nil { children = [] }
+            children?.append(layer)
         }
 
         func convert(_ rect: CGRect, from layer: Layer?) -> CGRect {
             XCTAssertTrue(layer === superlayer)
+            conversions += 1
             return rect.offsetBy(dx: -x, dy: 0)
         }
+    }
+
+    func testExclusionReadsOnlyTheLayerPropertiesNeededForTheDecision() {
+        let hidden = Layer("hidden"), skipped = Layer("skipped"), inside = Layer("inside")
+        let masked = Layer("masked"), branch = Layer("branch", Layer("leaf")), outside = Layer("outside")
+        let root = Layer("root", hidden, skipped, inside, masked, branch, outside)
+        hidden.isHidden = true
+        masked.masksToBounds = true
+        for layer in [masked, branch, outside] { layer.x = 500 }
+        let limit = LoomCaptureLimit(stop: Layer("stop"), skipped: [ObjectIdentifier(skipped)], clip: root.bounds)
+        let layers = [hidden, skipped, inside, masked, branch, outside]
+        let results = layers.map { limit.excludes($0, in: root, clip: root.bounds) }
+        XCTAssertEqual(results.map { $0.skip }, [true, true, false, true, false, true])
+        XCTAssertEqual(layers.map(\.conversions), [0, 0, 1, 1, 1, 1])
+        XCTAssertEqual(layers.map(\.childReads), [0, 0, 0, 0, 1, 1])
+        XCTAssertFalse(limit.excludes(outside, in: root, clip: nil).skip)
+        XCTAssertEqual(outside.childReads, 1)
     }
 
     func testMaskHasItsOwnUnrestrictedTreeBeforeOrderedChildren() throws {

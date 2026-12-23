@@ -31,14 +31,13 @@ final class LoomCaptureLimit<Layer: LoomCaptureLayer> where Layer.Related == Lay
     }
 
     func excludes(_ child: Layer, in parent: Layer, clip: CGRect?) -> (skip: Bool, clip: CGRect?) {
-        let local = clip.map { child.convert($0, from: parent) }
-        return state.excludes(
+        state.excludesLayer(
             id: ObjectIdentifier(child),
             isHidden: child.isHidden,
             bounds: child.bounds,
             masksToBounds: child.masksToBounds,
             hasSublayers: child.sublayers?.isEmpty == false,
-            localClip: local
+            localClip: clip.map { child.convert($0, from: parent) }
         )
     }
 }

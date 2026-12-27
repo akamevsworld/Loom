@@ -29,6 +29,23 @@ ZStack {
     }.frame(width: 90, height: 40).contentTransition(direction).clip()
 }.frame(width: 160, height: 80)
 ''')
+    replay_exit(swift, native, "clipped gradient swap", '''state visible = true
+on hide() { visible = false }
+
+ZStack(alignment: .topLeading) {
+    ZStack(alignment: .topLeading) {
+        if visible {
+            ZStack(alignment: .topLeading) {
+                Rect().fill("#ffffff").frame(width: 160, height: 80)
+                Rect().frame(width: 160, height: 24).gradient(colors: ["#ffffff00", "#ffffffff"], angle: 90).offset(y: 56)
+            }.frame(width: 160, height: 80)
+        } else {
+            Rect().fill("#0000ff").frame(width: 160, height: 80)
+        }
+    }.frame(width: 160, height: 80).contentTransition("fade").clip()
+    Rect().fill("#111111").frame(width: 8, height: 8)
+}.frame(width: 160, height: 80)
+''')
 
 
 def group(header, transition):
@@ -48,14 +65,14 @@ ZStack {
 '''
 
 
-def replay_exit(swift, native, name, body):
+def replay_exit(swift, native, name, body, first=()):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         source = root / "exit.loom"
         source.write_text(body)
         source.with_suffix(".mock.json").write_text(json.dumps(dict(
             width=160, height=80,
-            actions=[{"advance": 300}, {"handle": {"name": "hide", "args": []}},
+            actions=[{"advance": 300}, *first, {"handle": {"name": "hide", "args": []}},
                      {"advance": 50}, {"advance": 100}, {"advance": 150}, {"advance": 200}])))
         bundle = root / "0"
         subprocess.run([swift, "prepare", source, bundle], check=True)

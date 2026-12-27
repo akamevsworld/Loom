@@ -1,4 +1,6 @@
+import CLoomBridge
 import Foundation
+import LoomBridge
 
 public struct LoomTextEdits {
     public var text: String { String(utf16Units: units[...]) }
@@ -7,74 +9,26 @@ public struct LoomTextEdits {
 
     public init?(_ text: String, marks: [(range: NSRange, replacement: String?)]) {
         guard text.utf8.count <= VM.stringLimit, marks.count <= VM.collectionLimit else { return nil }
-        let source = Array(text.utf16)
-        func boundary(_ index: Int) -> Int {
-            guard index > 0, index < source.count, UTF16.isTrailSurrogate(source[index]),
-                  UTF16.isLeadSurrogate(source[index - 1]) else { return index }
-            return index - 1
-        }
-        var mapped = marks.map { mark -> NSRange? in
-            let r = mark.range
-            guard r.location >= 0, r.location <= source.count, r.length >= 0 else { return nil }
-            let start = boundary(r.location)
-            let end = boundary(r.location + min(r.length, source.count - r.location))
-            guard start < end || (r.length == 0 && mark.replacement != nil) else { return nil }
-            return NSRange(location: start, length: end - start)
-        }
-        let edits = marks.indices.compactMap { i -> (index: Int, range: NSRange, text: String)? in
-            guard let value = marks[i].replacement, let range = mapped[i] else { return nil }
-            return (i, range, value)
-        }.sorted { ($0.range.location, min(1, $0.range.length), $0.index) < ($1.range.location, min(1, $1.range.length), $1.index) }
-        guard !edits.isEmpty else {
-            units = source
-            ranges = mapped
-            return
-        }
-        var output: [UInt16] = []
-        var changes: [(from: NSRange, to: NSRange)] = []
-        var cursor = 0
-        for edit in edits {
-            let start = edit.range.location
-            guard start >= cursor else {
-                mapped[edit.index] = nil
-                continue
+        var replacements: [UInt8] = []
+        let input = marks.map { mark -> LoomTextEditMark in
+            guard let replacement = mark.replacement else {
+                return LoomTextEditMark(offset: Int64(mark.range.location), length: Int64(mark.range.length), replacement_start: 1, replacement_end: 0)
             }
-            output.append(contentsOf: source[cursor..<start])
-            guard edit.text.utf8.count <= VM.stringLimit - output.count else { return nil }
-            let destination = NSRange(location: output.count, length: edit.text.utf16.count)
-            output.append(contentsOf: edit.text.utf16)
-            mapped[edit.index] = destination.length > 0 ? destination : nil
-            changes.append((edit.range, destination))
-            cursor = NSMaxRange(edit.range)
+            let start = replacements.count
+            replacements.append(contentsOf: replacement.utf8)
+            return LoomTextEditMark(offset: Int64(mark.range.location), length: Int64(mark.range.length), replacement_start: start, replacement_end: replacements.count)
         }
-        output.append(contentsOf: source[cursor...])
-        guard String(utf16Units: output[...]).utf8.count <= VM.stringLimit else { return nil }
-        func position(_ offset: Int, upper: Bool) -> Int {
-            var lo = 0, hi = changes.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                let r = changes[mid].from
-                if NSMaxRange(r) > offset || (upper && r.length == 0 && r.location == offset) {
-                    hi = mid
-                } else {
-                    lo = mid + 1
-                }
-            }
-            if lo < changes.count, offset > changes[lo].from.location {
-                return upper ? NSMaxRange(changes[lo].to) : changes[lo].to.location
-            }
-            guard lo > 0 else { return offset }
-            let prior = changes[lo - 1]
-            return offset + NSMaxRange(prior.to) - NSMaxRange(prior.from)
+        var text = text
+        let answer = text.withUTF8 {
+            loom_text_edits($0.baseAddress, $0.count, input, input.count, replacements, replacements.count)
         }
-        for i in marks.indices where marks[i].replacement == nil {
-            guard let r = mapped[i] else { continue }
-            let start = position(r.location, upper: false)
-            let end = position(NSMaxRange(r), upper: true)
-            mapped[i] = start < end ? NSRange(location: start, length: end - start) : nil
+        guard let result = try? answer.numbers(), let count = result.first,
+              result.count == 1 + Int(count) + 2 * marks.count else { return nil }
+        units = result[1..<(1 + Int(count))].map(UInt16.init)
+        ranges = stride(from: 1 + Int(count), to: result.count, by: 2).map { i in
+            let start = result[i], end = result[i + 1]
+            return start == UInt32.max ? nil : NSRange(location: Int(start), length: Int(end - start))
         }
-        ranges = mapped
-        units = output
     }
 }
 

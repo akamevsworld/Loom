@@ -40,6 +40,7 @@ pub struct ImageRequest<'a> {
     pub inline_emoji: bool,
     pub original_colors: bool,
     pub asked: Option<[f64; 2]>,
+    pub optional: bool,
 }
 
 pub struct PagePaint<'a> {
@@ -172,6 +173,7 @@ impl<'a> PagePaint<'a> {
             inline_emoji: false,
             original_colors: self.text(last(props, 282))? == "original",
             asked: layout.asked_size(layer.element),
+            optional: false,
         })
     }
 
@@ -326,6 +328,14 @@ impl<'a> PagePaint<'a> {
                         }
                     }
                     _ => {}
+                }
+            }
+            for command in &drawing.entering_media {
+                let crate::drawing::Step::Control { frame, .. } = command.step else { continue };
+                let (element, instance) = (command.element, command.instance);
+                let layer = DisplayLayer { element, instance, frame, clip: frame, opacity: 0., ops: 0 };
+                if let Some(slot) = self.media_slot(&layer)? {
+                    found.push(PresentedMedia { layer, slot, transform: crate::geometry::Affine::IDENTITY, opacity: 0. });
                 }
             }
             return Ok(found);

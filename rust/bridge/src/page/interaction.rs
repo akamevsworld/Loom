@@ -145,14 +145,16 @@ pub(crate) fn dispatch(id: u64, data: Option<&[u8]>) -> super::LoomBridgeAnswer 
                 Change::HoverContent(i) => Some((3, i)),
                 _ => None,
             });
+            let changed = prior != snap.revision || !snap.session.effects().is_empty();
             w.byte(changes.contains(&Change::Consumed) as u8)?;
             w.count(looks.clone().count())?;
             for (tag, instance) in looks {
                 w.byte(tag)?;
                 w.u32(instance.unwrap_or(u32::MAX))?;
             }
-            if prior != snap.revision || !snap.session.effects().is_empty() {
-                w.put(&frame::encode(snap)?)?;
+            if changed {
+                live.page.ensure_display().ok()?;
+                w.put(&frame::encode(live.page.snapshot().ok()?)?)?;
             }
             Some(w.0)
         })
@@ -191,7 +193,10 @@ pub(crate) fn accessibility_action(
             .page
             .accessibility_action(revision, row, action, tap, &mut live.metrics)
         {
-            Ok(true) if !live.metrics.missing => frame::encode(live.page.snapshot().ok()?),
+            Ok(true) if !live.metrics.missing => {
+                live.page.ensure_display().ok()?;
+                frame::encode(live.page.snapshot().ok()?)
+            }
             Ok(false) => None,
             _ => {
                 *guard = None;

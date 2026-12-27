@@ -108,12 +108,17 @@ fn read_scroll(tree: &Tree, e: u32, node: &mut HitNode, target: &mut Target) {
 fn read_properties(
     values: Values<'_>,
     props: &[EvaluatedProperty],
+    kind: Element,
     node: &mut HitNode,
     focus: &mut FocusNode,
     target: &mut Target,
 ) -> Result<f64> {
     let control = &mut target.control;
     let mut z = 0.;
+    let mut has_background = false;
+    let mut border_width = 0.;
+    let mut shadow = 0.;
+    let mut has_effects = false;
     let color = |value| -> Result<bool> {
         Ok(
             matches!(value,Value::String(id) if crate::builtins::color::Color::parse(values.string(id)?).is_some()),
@@ -122,20 +127,52 @@ fn read_properties(
     for p in props {
         let v = p.value;
         match p.key {
+            17 => {
+                has_background = match v {
+                    Value::Null => false,
+                    Value::String(id) => !values.string(id)?.is_empty(),
+                    _ => true,
+                };
+            }
+            21 => border_width = values.double(v).filter(|n| n.is_finite()).unwrap_or(0.),
+            22 => {
+                node.invisible = values
+                    .double(v)
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.clamp(0., 1.))
+                    .unwrap_or(1.)
+                    <= 0.;
+            }
+            23 => shadow = values.double(v).filter(|n| n.is_finite()).unwrap_or(0.),
             35 => control.tap = p.action.is_some(),
             36 => control.change = p.action.is_some(),
             37 => control.binding = p.binding.is_some(),
             41 => node.hidden = values.truth(v)?,
-            42 => node.escapes_frame &= !values.truth(v)?,
+            42 => {
+                let clip = values.truth(v)?;
+                node.clips = clip;
+                node.escapes_frame &= !clip;
+            }
             58 => control.disabled = values.truth(v)?,
             61 => target.on_menu = p.action,
             62 => control.tap_on_press = values.truth(v)?,
             69 => focus.silent = matches!(v, Value::String(s) if values.string(s)? == "none"),
             74 => target.on_drag = p.action,
             59 | 288 => target.press_feedback |= color(v)?,
+            75 | 76 | 78 | 82 | 83 | 84 | 85 | 87 | 88 | 89 | 96 | 109 | 110 | 135 | 183 | 249
+            | 250 => has_effects |= v != Value::Null,
+            77 => has_effects |= values.double(v).is_some_and(|n| n.is_finite() && n > 0.),
+            79 => {
+                has_effects |= v != Value::Null
+                    && !matches!(v, Value::String(id) if matches!(values.string(id)?, "row" | "thumb"));
+            }
+            80 | 86 | 90 | 91 | 92 | 251 => has_effects |= !values.text(v)?.is_empty(),
             81 => {
                 target.press_feedback |= values.double(v).is_some_and(|v| v.is_finite() && v != 1.)
             }
+            93 => has_effects |= values.double(v).is_some_and(|n| n.is_finite() && n != 1.),
+            94 | 95 => has_effects |= values.double(v).is_some_and(|n| n.is_finite() && n != 0.),
+            97 | 164 | 182 => has_effects |= values.truth(v)?,
             115 => target.hover_color = color(v)?,
             116 => {
                 target.press_feedback |= values.double(v).is_some_and(|v| v.is_finite() && v < 1.)
@@ -166,8 +203,22 @@ fn read_properties(
                     super::swift_min(1000., values.double(v).unwrap_or_default()),
                 )
             }
+            184 => target.on_drop = p.action.is_some(),
+            185 => target.on_drop_hover = p.action.is_some(),
             188 => control.vertical = values.truth(v)?,
             200 => target.on_double_tap = p.action,
+            201 => {
+                node.above_natives = match v {
+                    Value::Record(id) => {
+                        let (keys, vals) = values.record(id)?;
+                        keys.iter()
+                            .zip(vals)
+                            .find(|&(&key, _)| values.string(key).ok() == Some("value"))
+                            .map_or(Ok(true), |(_, &val)| values.truth(val))?
+                    }
+                    _ => values.truth(v)?,
+                };
+            }
             225 => {
                 let (start, end) = match v {
                     Value::Bool(yes) => (yes, yes),
@@ -182,6 +233,7 @@ fn read_properties(
                 target.scroll_policy.elastic_start = start;
                 target.scroll_policy.elastic_end = end;
             }
+            226 => node.hit_through = values.truth(v)?,
             227 => {
                 target.scroll_policy.horizontal_only = values.truth(v)?;
                 target.scroll_policy.passes_wheel =
@@ -222,6 +274,29 @@ fn read_properties(
     focus.disabled = control.disabled;
     focus.interactive = control.interactive();
     focus.hidden = node.hidden;
+    node.paints_itself = match kind {
+        Element::Spacer => false,
+        Element::VStack
+        | Element::HStack
+        | Element::ZStack
+        | Element::List
+        | Element::HList
+        | Element::Grid
+        | Element::Wrap
+        | Element::Fits => {
+            has_background
+                || border_width > 0.
+                || shadow > 0.
+                || has_effects
+                || target.control.tap
+                || target.on_double_tap.is_some()
+                || target.control.long_press.is_some()
+                || target.on_press.is_some()
+                || target.on_drag.is_some()
+                || target.on_menu.is_some()
+        }
+        _ => true,
+    };
     Ok(z)
 }
 
@@ -292,6 +367,8 @@ impl ControlPage {
                     n.kind,
                     Element::List | Element::HList | Element::Scroll | Element::HScroll
                 ),
+                is_media: n.kind == Element::Media,
+                is_color_picker: n.kind == Element::ColorPicker,
                 ..Default::default()
             };
             target.control.kind = kind(n.kind);
@@ -316,6 +393,7 @@ impl ControlPage {
             self.z.push(read_properties(
                 session.values(),
                 props,
+                n.kind,
                 &mut node,
                 &mut focus,
                 &mut target,
@@ -324,7 +402,21 @@ impl ControlPage {
                 target.control.busy |= self.targets[parent as usize].control.busy;
             }
             let pose = page.pose(e);
-            if pose != crate::display::Pose::default() && !node.transparent {
+            let effects = (!node.transparent).then(|| page.effects.get(&e)).flatten();
+            let own_matrix = effects.and_then(|fx| fx.matrix.as_deref()).copied();
+            let look = effects
+                .and_then(|fx| fx.tilt.as_deref())
+                .map(|tilt| {
+                    page.tilts
+                        .look(e, tilt, [n.frame.width, n.frame.height], page.layout.scale.max(1.))
+                });
+            if look.as_ref().is_some_and(|look| !look.is_visible) {
+                node.hidden = true;
+            }
+            let leaning = look.and_then(|look| look.matrix);
+            if (pose != crate::display::Pose::default() || own_matrix.is_some() || leaning.is_some())
+                && !node.transparent
+            {
                 node.pose = Some(self.poses.len() as u32);
                 self.poses.push(super::pose::project(
                     session.values(),
@@ -334,7 +426,13 @@ impl ControlPage {
                     n.frame,
                     tree.style(e).padding,
                     pose,
+                    own_matrix,
+                    leaning,
                 )?);
+            }
+            if let Some(face) = page.resting_cube_side(e) {
+                node.pose = Some(self.poses.len() as u32);
+                self.poses.push(super::pose::cube_side(face, n.frame));
             }
             match target.control.kind {
                 Kind::Toggle => target.toggled = super::tracking::current(session, props) != 0.,
@@ -449,11 +547,12 @@ impl ControlPage {
     }
 
     pub(crate) fn keeps(&self, session: &Session<'_>, page: &PageLayout) -> bool {
-        self.ready && self.read == Some((session.revision(), page.shape()))
+        self.ready && self.read == Some((session.revision(), page.shape())) && page.tilts.is_empty()
     }
 
     pub(crate) fn is_untouched(&self, session: &Session<'_>, page: &PageLayout) -> bool {
-        self.read.is_some_and(|(read, [serial, laid, shape])| {
+        page.tilts.is_empty()
+            && self.read.is_some_and(|(read, [serial, laid, shape])| {
             let now = session.revision();
             laid == read
                 && now == read + 1
@@ -508,12 +607,18 @@ impl ControlPage {
         self.row_dirty = false;
         let mut scene = self.scene().ok_or(Error::InvalidReference)?;
         let mut dirty = false;
-        if page.row_flights.is_empty() {
+        controls.open_rows.clear();
+        controls.open_rows.extend(page.swiped_rows());
+        if page.row_flights.is_empty() && page.tabs.element().is_none() {
             controls.batch(&mut scene, inputs);
         } else {
             let mut failure = None;
             controls.batch_with(&mut scene, inputs, |walk, scene, input, changes| {
                 if failure.is_some() {
+                    return true;
+                }
+                if super::tab_press::route(page, scene, walk, input, changes) {
+                    dirty = true;
                     return true;
                 }
                 match super::row_press::route(page, session, scene, walk, input, reduces, changes) {
@@ -530,6 +635,11 @@ impl ControlPage {
             if let Some(error) = failure {
                 return Err(error);
             }
+        }
+        if let Some(gesture) = controls.passed_row.take()
+            && let Some(row) = page.element(gesture.instance as usize)
+        {
+            dirty |= page.close_other_rows(row, gesture.time, reduces);
         }
         if controls.changes().is_empty() {
             self.row_dirty = dirty;
@@ -561,15 +671,17 @@ impl ControlPage {
         }
         let captured = controls.capture_instances(session.instances());
         actions.dispatch(session, scene.targets, controls.changes(), tap)?;
+        session.report_tabs(page)?;
         self.row_dirty = dirty;
         if self.revision != session.revision() {
-            for flight in &mut page.row_flights {
-                flight.controls().0.updated();
-            }
             self.ready = false;
             controls.rebind_instances(captured, session.instances());
         }
         Ok(controls.changes())
+    }
+
+    pub(crate) fn targets(&self) -> &[Target] {
+        &self.targets
     }
 
     fn instance(&self, e: u32, parent: usize) -> Result<u32> {
@@ -625,6 +737,64 @@ impl ControlPage {
             focus_order: self.order.items(),
             root: 0,
         })
+    }
+
+    pub fn takes_click(&mut self, point: Point, paints_background: bool) -> bool {
+        let Some(scene) = self.scene() else {
+            return paints_background;
+        };
+        let mut walk = super::hit::HitWalk::default();
+        walk.takes_click(&scene, point, paints_background)
+    }
+
+    pub fn foreground_hit(&mut self, point: Point) -> bool {
+        if !self.ready {
+            return false;
+        }
+        let tree = HitTree {
+            nodes: &mut self.nodes,
+            edges: &self.edges,
+            poses: &self.poses,
+            lazy: &[],
+            offsets: &[],
+            grid_starts: &[],
+            row_edges: &[],
+            content_poses: &[],
+        };
+        let mut walk = super::hit::HitWalk::default();
+        walk.foreground_hit(&tree, 0, point, |i| tree.nodes[i as usize].above_natives)
+    }
+
+    pub fn foreground_hit_where(
+        &mut self,
+        point: Point,
+        is_raised: impl Fn(u32) -> bool,
+    ) -> bool {
+        let Some(scene) = self.scene() else {
+            return false;
+        };
+        let mut walk = super::hit::HitWalk::default();
+        walk.foreground_hit(&scene.tree, scene.root, point, is_raised)
+    }
+
+    pub fn painted_hit(&mut self, root: u32, point: Point) -> bool {
+        let Some(scene) = self.scene() else {
+            return false;
+        };
+        let mut walk = super::hit::HitWalk::default();
+        walk.painted_hit(&scene.tree, root, point)
+    }
+
+    pub fn hides_native(&self, instance: u32, is_raised: impl Fn(u32) -> bool) -> bool {
+        let possible = self.nodes.iter().any(|n| n.above_natives);
+        let mut cover = super::hit::NativeCover::new(possible);
+        for index in 0..self.nodes.len() as u32 {
+            let hidden = cover.hides(&self.nodes, &self.targets, index, &is_raised);
+            if index == instance {
+                return hidden;
+            }
+        }
+        false
     }
 }
 
@@ -715,7 +885,7 @@ mod tests {
             translation: 0.,
             time: 0.,
         };
-        assert!(page.track_row(start, &session, &mut Measure, true).unwrap());
+        assert!(page.track_row(start, &session, &mut Measure, false, true).unwrap().0);
         let (row, layout) = page.row_flights[0].controls();
         row.buttons.tracking = false;
         row.run.motion.settle(
@@ -811,7 +981,9 @@ mod tests {
         page.display_at(stage, size, grid, &mut display);
         page.focus_outline(&session, Some(row), &mut view).unwrap();
         assert!(page.display_at(stage, size, grid, &mut display));
-        let last = display.drawing().unwrap().commands.last().unwrap();
+        let drawing = display.drawing().unwrap();
+        assert_eq!(drawing.body() + 1, drawing.commands.len());
+        let last = drawing.commands.last().unwrap();
         assert_eq!(last.instance, row);
         assert!(matches!(&last.step, Step::Border { stroke, .. } if stroke.width == 2.));
         page.focus_outline(&session, Some(row), &mut view).unwrap();

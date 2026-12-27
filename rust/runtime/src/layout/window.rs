@@ -2,6 +2,7 @@ use super::box_model::Size;
 use super::page::{PageLayout, TextHost};
 use super::style::flag;
 use super::tree::{EMPTY_REVEAL, Kind, NIL, Tree, bit};
+use crate::hashing::Map;
 use crate::identity::InstanceId;
 use crate::model::Value;
 use crate::session::{Event, Session};
@@ -520,6 +521,7 @@ impl PageLayout {
     fn survivor(
         &self,
         pin: &Pin,
+        moved: &[InstanceId],
         places: &mut Vec<(usize, f64)>,
         starts: &mut Vec<f64>,
     ) -> Option<(usize, f64)> {
@@ -527,6 +529,7 @@ impl PageLayout {
             .rows
             .iter()
             .enumerate()
+            .filter(|(_, row)| !moved.contains(&row.identity))
             .filter_map(|(i, row)| self.row_top(row, pin.scroll).map(|y| (i, y)));
         if pin.rows.len() == 1 || is_grid(&self.layout.tree, pin.rows.first()?.list) {
             return iter.into_iter().next();
@@ -555,13 +558,14 @@ impl PageLayout {
     fn restore_with(
         &mut self,
         pin: &mut Pin,
+        moved: &[InstanceId],
         places: &mut Vec<(usize, f64)>,
         starts: &mut Vec<f64>,
     ) -> bool {
         if pin.edge || !self.layout.tree.is_live(pin.scroll) {
             return false;
         }
-        let Some((index, y)) = self.survivor(pin, places, starts) else { return false };
+        let Some((index, y)) = self.survivor(pin, moved, places, starts) else { return false };
         let tree = &mut self.layout.tree;
         let limit = furthest(tree, pin.scroll);
         let across = tree.n(pin.scroll).kind == Kind::HScroll;
@@ -596,6 +600,19 @@ impl PageLayout {
         let first = first_row(tree, rows, seen.top);
         let end = tree.rows(rows).offsets.partition_point(|&o| o < seen.top + seen.length);
         first as u32..end.max(first) as u32
+    }
+
+    pub(crate) fn shows_row(&self, row: u32, viewport: Size, shown: &mut Map<u32, Range<u32>>) -> bool {
+        let tree = &self.layout.tree;
+        let rows = tree.n(row).parent;
+        if rows == NIL || !tree.is_lazy(rows) {
+            return true;
+        }
+        let range = shown.entry(rows).or_insert_with(|| {
+            let seen = self.window(rows, viewport);
+            seen.map_or(0..0, |seen| self.shown_rows(rows, &seen))
+        });
+        range.contains(&tree.n(row).row)
     }
 
     pub(super) fn rows_within(&self, rows: u32, seen: &Window, ahead: f64) -> Range<u32> {
@@ -778,6 +795,7 @@ impl PageLayout {
         let mut places = std::mem::take(&mut self.scratch.survivor_places);
         let mut starts = std::mem::take(&mut self.scratch.survivor_starts);
         let mut pins = std::mem::take(&mut self.scratch.pins);
+        let moved = session.take_moved_rows();
         let result = (|| -> Result<()> {
             if !calm {
                 self.flights.built = false;
@@ -790,7 +808,7 @@ impl PageLayout {
                 self.movers.updates.rearranged |= self.movers.updates.restructured || self.layout.rows_resized;
             }
             held.retain_mut(|pin| {
-                if self.restore_with(pin, &mut places, &mut starts) {
+                if self.restore_with(pin, &moved, &mut places, &mut starts) {
                     true
                 } else {
                     pin.rows.clear();
@@ -832,7 +850,7 @@ impl PageLayout {
                 self.fill_pins(viewport, 1, &held, &mut pins, &mut pool);
                 self.layout(session, host, viewport)?;
                 for pin in held.iter_mut().chain(pins.iter_mut()) {
-                    self.restore_with(pin, &mut places, &mut starts);
+                    self.restore_with(pin, &[], &mut places, &mut starts);
                 }
             }
             Err(Error::Limit("row rounds"))

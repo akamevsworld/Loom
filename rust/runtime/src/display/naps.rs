@@ -74,8 +74,10 @@ impl PageLayout {
         let effects = self.effects.get(&e);
         let transparent = node.kind.transparent();
         let unbounded = effects.is_some_and(|fx| {
-            fx.physics.is_some() || fx.matrix.is_some() || fx.replicas.is_some_and(|copies| copies.count > 1)
-                || fx.original_size && fx.motions.as_ref().and_then(|m| m.keyframes.as_ref()).is_some_and(|keys| keys.path.is_some())
+            fx.physics.is_some() || fx.matrix.is_some() || fx.cube.is_some() || fx.replicas.is_some_and(|copies| copies.count > 1)
+                || fx.motions.as_ref().and_then(|m| m.keyframes.as_ref()).is_some_and(|keys| {
+                    keys.turns() || fx.original_size && keys.path.is_some()
+                })
         });
         let strays = self.poses.get(&e).is_some_and(|pose| {
             pose.rotation % 180.0 != 0.0 || self.layout.right_to_left && pose.offset[0] != 0.0
@@ -304,6 +306,19 @@ impl PageLayout {
                 (!motion.lent || effects.motions.is_some()) && motion.rests_at(&model, &self.traits(e, kind))
             })
         })
+    }
+
+    #[inline(always)]
+    pub(super) fn prepare_nap(&mut self, e: u32) -> bool {
+        if self.movers.naps.listens && self.movers.lag == 0.0 && self.movers.tail == 0.0 {
+            let node = self.layout.tree.n(e);
+            if !node.has(bit::REACHED) && !self.layout.tree.style(e).has(flag::HIDDEN) {
+                self.reached(e, 0);
+            }
+            const MOVES: u16 = bit::REACHED | bit::ROAMS;
+            return self.layout.tree.n(e).bits & MOVES == MOVES;
+        }
+        false
     }
 
     #[inline(always)]

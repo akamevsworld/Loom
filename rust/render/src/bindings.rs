@@ -69,8 +69,8 @@ impl Bindings for Prepared<'_> {
     fn mask_image(&self, operand: u32) -> Option<&crate::page_images::ImageAsset> {
         self.image_rows?.0.masks.get(&operand)
     }
-    fn segment_icon(&self, element: u32, tab: usize, index: usize) -> Option<&crate::page_images::ImageAsset> {
-        self.image_rows?.0.segment_icons.get(&(element, tab, index))
+    fn segment_icon(&self, element: u32, index: usize) -> Option<&crate::page_images::ImageAsset> {
+        self.image_rows?.0.segment_icons.get(&(element, index))
     }
 
     fn step_fills(&self, instance: u32) -> Option<DisplayList<'_>> {
@@ -192,6 +192,11 @@ impl Bindings for Prepared<'_> {
         let Some((rows, expected)) = self.text_rows else { return Ok(None) };
         if rows.revision() != Some(expected) { return Err(Error::Resource); }
         rows.quote(layer)
+    }
+    fn text_icons(&self, layer: &DisplayLayer) -> Result<&[crate::search_icon::IconMark], Error> {
+        let Some((rows, expected)) = self.text_rows else { return Ok(&[]) };
+        if rows.revision() != Some(expected) { return Err(Error::Resource); }
+        rows.icons(layer)
     }
     fn attachments(&self, layer: &DisplayLayer) -> Result<&[Picture], Error> {
         if let Some((rows, expected)) = self.text_rows {

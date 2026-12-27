@@ -793,6 +793,17 @@ impl<'a> Writer<'a> {
         Self { buf }
     }
 
+    fn points(&mut self, values: &[V3]) {
+        self.u32(values.len() as u32);
+        let start = self.buf.len();
+        self.buf.resize(start + values.len() * 12, 0);
+        for (slot, p) in self.buf[start..].chunks_exact_mut(12).zip(values) {
+            slot[..4].copy_from_slice(&p.x.to_le_bytes());
+            slot[4..8].copy_from_slice(&p.y.to_le_bytes());
+            slot[8..].copy_from_slice(&p.z.to_le_bytes());
+        }
+    }
+
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
@@ -1645,6 +1656,31 @@ pub fn world_exec_decoded(
     decoded: Result<Vec<WorldCommand>, i32>,
     emit: impl FnOnce(&[u8]) -> i32,
 ) -> i32 {
+    run_world(handle, decoded, |bytes, _, _| emit(bytes))
+}
+
+pub fn world_update(handle: u64, input: &[u8], output: &mut [u8]) -> usize {
+    let mut length = 0;
+    run_world(handle, decode_world_batch(input), |bytes, records, dirty| {
+        length = bytes.len();
+        if let Some(out) = output.get_mut(..length) {
+            out[..records.start].copy_from_slice(&bytes[..records.start]);
+            if !dirty.is_empty() {
+                let changed = records.start + dirty.start..records.start + dirty.end;
+                out[changed.clone()].copy_from_slice(&bytes[changed]);
+            }
+            out[records.end..].copy_from_slice(&bytes[records.end..]);
+        }
+        LOOM_PHYSICS_OK
+    });
+    length
+}
+
+fn run_world(
+    handle: u64,
+    decoded: Result<Vec<WorldCommand>, i32>,
+    emit: impl FnOnce(&[u8], Range<usize>, Range<usize>) -> i32,
+) -> i32 {
     let session_arc = {
         let Ok(table) = worlds().lock() else {
             return LOOM_PHYSICS_ERR_PANIC;
@@ -1678,6 +1714,7 @@ pub fn world_exec_decoded(
         && edits.iter().all(|cmd| edited_body(cmd).is_some())
     {
         let (dt, substeps) = (*dt, *substeps);
+        let mut dirty = world.sims.len() * BODY_BYTES..0;
         for cmd in cmds.into_iter().take(count - 1) {
             let body = edited_body(&cmd);
             execute_world_cmd(world, cmd, &mut overlap_buf, &mut w);
@@ -1685,21 +1722,26 @@ pub fn world_exec_decoded(
                 && world.is_valid(id)
                 && !world.is_awake(id)
             {
-                update_body(world, &mut w.buf[range.clone()], id);
+                update_body(world, &mut w.buf[range.clone()], id, &mut dirty);
             }
         }
         let before = world.step_count;
         world.step(dt, substeps);
         let reusable = previous.filter(|_| world.step_count != before);
-        *step_records = Some(write_step_snapshot(world, reusable, count, &mut w));
-        return emit(last_out);
+        let records = write_step_snapshot(world, reusable.as_ref(), count, &mut w, &mut dirty);
+        let kept = reusable.filter(|range| *range == records);
+        *step_records = Some(records);
+        return match kept {
+            Some(range) => emit(last_out, range, dirty),
+            None => emit(last_out, 0..0, 0..0),
+        };
     }
     w.buf.clear();
     w.u32(count as u32);
     for cmd in cmds {
         execute_world_cmd(world, cmd, &mut overlap_buf, &mut w);
     }
-    emit(last_out)
+    emit(last_out, 0..0, 0..0)
 }
 
 pub fn world_read_out(handle: u64, emit: impl FnOnce(&[u8]) -> i32) -> i32 {
@@ -2388,11 +2430,12 @@ fn edited_body(cmd: &WorldCommand) -> Option<i32> {
 
 fn write_step_snapshot(
     world: &World,
-    previous: Option<Range<usize>>,
+    previous: Option<&Range<usize>>,
     count: usize,
     w: &mut Writer<'_>,
+    dirty: &mut Range<usize>,
 ) -> Range<usize> {
-    w.buf.truncate(previous.as_ref().map_or(0, |r| r.end));
+    w.buf.truncate(previous.map_or(0, |r| r.end));
     let end = w.buf.len();
     w.u32(count as u32);
     write_snapshot_header(world, SNAP_ALL, w);
@@ -2401,7 +2444,7 @@ fn write_step_snapshot(
     if previous.is_some_and(|r| r.start == start) {
         w.buf.truncate(end);
         if !world.awake.is_empty() {
-            update_bodies(world, &mut w.buf[start..]);
+            update_bodies(world, &mut w.buf[start..], dirty);
         }
     } else {
         w.buf.truncate(start);
@@ -2412,7 +2455,14 @@ fn write_step_snapshot(
     records
 }
 
-fn update_bodies(world: &World, records: &mut [u8]) {
+fn update_bodies(world: &World, records: &mut [u8], dirty: &mut Range<usize>) {
+    if world.awake.len() == world.sims.len() {
+        *dirty = 0..world.sims.len() * BODY_BYTES;
+        for (i, slot) in records[..dirty.end].chunks_exact_mut(BODY_BYTES).enumerate() {
+            slot.copy_from_slice(&body_record(world, i));
+        }
+        return;
+    }
     let contacts = world.solved_contacts.iter().map(|&id| {
         let c = &world.contacts[id as usize];
         [c.body_a, c.body_b]
@@ -2425,13 +2475,15 @@ fn update_bodies(world: &World, records: &mut [u8]) {
         !world.is_awake(id) && world.sims[id as usize].is_dynamic()
     });
     for body in world.awake.iter().copied().chain(sleeping) {
-        update_body(world, records, body);
+        update_body(world, records, body, dirty);
     }
 }
 
-fn update_body(world: &World, records: &mut [u8], body: i32) {
+fn update_body(world: &World, records: &mut [u8], body: i32, dirty: &mut Range<usize>) {
     let i = body as usize;
     let offset = i * BODY_BYTES;
+    dirty.start = dirty.start.min(offset);
+    dirty.end = dirty.end.max(offset + BODY_BYTES);
     records[offset..offset + BODY_BYTES].copy_from_slice(&body_record(world, i));
 }
 
@@ -2959,6 +3011,32 @@ pub fn deformable_read_out(handle: u64, emit: impl FnOnce(&[u8]) -> i32) -> i32 
     emit(&session.last_out)
 }
 
+#[inline(never)]
+fn plain_substeps(
+    body: &mut ParticleBody,
+    gravity: V3,
+    substeps: u32,
+    [min_x, min_y, max_x, max_y]: [f32; 4],
+) -> usize {
+    let (lo_x, lo_y) = (min_x + body.radius, min_y + body.radius);
+    let hi_x = (max_x - body.radius).max(lo_x);
+    let hi_y = (max_y - body.radius).max(lo_y);
+    let mut torn = 0;
+    for _ in 0..substeps {
+        body.step_with(
+            gravity,
+            |_, _| V3::ZERO,
+            |mut point, _, _| {
+                point.x = point.x.clamp(lo_x, hi_x);
+                point.y = point.y.clamp(lo_y, hi_y);
+                point
+            },
+        );
+        torn += body.torn;
+    }
+    torn
+}
+
 fn execute_deformable_cmd(
     body: &mut ParticleBody,
     pinned: &[bool],
@@ -3007,41 +3085,49 @@ fn execute_deformable_cmd(
             } else {
                 Vec::new()
             };
+            let plain = per_particle_accel.is_none() && !has_obs && !has_surfs;
             let mut total_torn: usize = 0;
-            for _ in 0..substeps {
-                let mut cursor: usize = 0;
-                body.step_with(
-                    gravity,
-                    |_, _| {
-                        if let Some(acc) = &per_particle_accel {
-                            let idx = unpinned_indices.get(cursor).copied();
-                            cursor += 1;
-                            idx.and_then(|i| acc.get(i).copied()).unwrap_or(V3::ZERO)
-                        } else {
-                            V3::ZERO
-                        }
-                    },
-                    |point, previous, radius| {
-                        let mut p = if has_obs {
-                            obs.project(point, previous)
-                        } else {
-                            point
-                        };
-                        if has_surfs {
-                            p = surfs.project(p);
-                        }
-                        if let Some([min_x, min_y, max_x, max_y]) = rect_clamp {
-                            let lo_x = min_x + radius;
-                            let hi_x = (max_x - radius).max(lo_x);
-                            let lo_y = min_y + radius;
-                            let hi_y = (max_y - radius).max(lo_y);
-                            p.x = p.x.clamp(lo_x, hi_x);
-                            p.y = p.y.clamp(lo_y, hi_y);
-                        }
-                        p
-                    },
-                );
-                total_torn += body.torn;
+            match rect_clamp {
+                Some(bounds) if plain => {
+                    total_torn = plain_substeps(body, gravity, substeps, bounds);
+                }
+                _ => {
+                    for _ in 0..substeps {
+                        let mut cursor: usize = 0;
+                        body.step_with(
+                            gravity,
+                            |_, _| {
+                                if let Some(acc) = &per_particle_accel {
+                                    let idx = unpinned_indices.get(cursor).copied();
+                                    cursor += 1;
+                                    idx.and_then(|i| acc.get(i).copied()).unwrap_or(V3::ZERO)
+                                } else {
+                                    V3::ZERO
+                                }
+                            },
+                            |point, previous, radius| {
+                                let mut p = if has_obs {
+                                    obs.project(point, previous)
+                                } else {
+                                    point
+                                };
+                                if has_surfs {
+                                    p = surfs.project(p);
+                                }
+                                if let Some([min_x, min_y, max_x, max_y]) = rect_clamp {
+                                    let lo_x = min_x + radius;
+                                    let hi_x = (max_x - radius).max(lo_x);
+                                    let lo_y = min_y + radius;
+                                    let hi_y = (max_y - radius).max(lo_y);
+                                    p.x = p.x.clamp(lo_x, hi_x);
+                                    p.y = p.y.clamp(lo_y, hi_y);
+                                }
+                                p
+                            },
+                        );
+                        total_torn += body.torn;
+                    }
+                }
             }
             if substeps == 0 {
                 total_torn = body.torn;
@@ -3226,31 +3312,23 @@ fn write_deformable_step_snapshot(
     let (lower, upper) = body.bounds();
     w.v3(lower);
     w.v3(upper);
-    w.u32(body.positions.len() as u32);
-    for &p in &body.positions {
-        w.v3(p);
-    }
-    w.u32(body.previous.len() as u32);
-    for &p in &body.previous {
-        w.v3(p);
-    }
+    w.points(&body.positions);
+    w.points(&body.previous);
     let edge_count = body.edges.len();
     let byte_len = edge_count.div_ceil(8);
     w.u32(edge_count as u32);
     w.u32(byte_len as u32);
-    for byte_idx in 0..byte_len {
+    for chunk in body.edges.chunks(8) {
         let mut bits: u8 = 0;
-        for bit in 0..8 {
-            let idx = byte_idx * 8 + bit;
-            if idx < edge_count && body.edges[idx].intact {
-                bits |= 1 << bit;
-            }
+        for (bit, edge) in chunk.iter().enumerate() {
+            bits |= u8::from(edge.intact) << bit;
         }
         w.u8(bits);
     }
-    let active = body.active_triangles();
+    let torn_cloth = (body.kind == ParticleKind::Cloth).then(|| body.active_triangles());
+    let active = torn_cloth.as_deref().unwrap_or(&body.triangles);
     w.u32(active.len() as u32);
-    for t in &active {
+    for t in active {
         w.u32(t[0] as u32);
         w.u32(t[1] as u32);
         w.u32(t[2] as u32);

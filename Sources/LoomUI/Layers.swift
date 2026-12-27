@@ -912,6 +912,7 @@ final class TextRasterizer {
         let scale: CGFloat
         let streamed: StreamedText?
         let banded: Bool
+        let store: Bool
         let completion: (Drawing?) -> Void
 
         func draw() -> Drawing? {
@@ -1002,7 +1003,7 @@ final class TextRasterizer {
         if taken.count == 1, live.isEmpty {
             let job = taken[0]
             let drawing = LoomParallel.mapOffMain(1, queue: queue) { _ in job.draw() }[0]
-            keep(drawing, job.plan.key, box: job.box)
+            if job.store { keep(drawing, job.plan.key, box: job.box) }
             job.completion(drawing)
             return
         }
@@ -1033,7 +1034,7 @@ final class TextRasterizer {
             k < shared ? jobs[first[k]].draw() : live[firstLive[k - shared]].raster.draw().map(Drawing.image)
         }
         let drawings = LoomParallel.mapOffMain(count, queue: queue, draw)
-        for (k, i) in first.enumerated() {
+        for (k, i) in first.enumerated() where jobs[i].store {
             keep(drawings[k], jobs[i].plan.key, box: jobs[i].box)
         }
         for (i, j) in jobs.enumerated() { j.completion(drawings[slot[i]]) }
@@ -1076,10 +1077,10 @@ final class TextRasterizer {
         }
     }
 
-    func draw(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat, async: Bool, streamed: StreamedText? = nil, banded: Bool = false, completion: @escaping (Drawing?) -> Void) {
+    func draw(_ plan: Plan, box: TextBox, color: CGColor, scale: CGFloat, async: Bool, streamed: StreamedText? = nil, banded: Bool = false, store: Bool = true, completion: @escaping (Drawing?) -> Void) {
         rendered += 1
         _ = takeAhead(plan.key)
-        let job = Job(plan: plan, box: box, color: color, scale: scale, streamed: streamed, banded: banded, completion: completion)
+        let job = Job(plan: plan, box: box, color: color, scale: scale, streamed: streamed, banded: banded, store: store, completion: completion)
         let background = async && !box.rastersOnMain
         if !background && syncDepth > 0 && !box.rastersOnMain {
             var jobs: [Job] = []
@@ -1090,7 +1091,7 @@ final class TextRasterizer {
         }
         if !background {
             let drawing = job.draw()
-            keep(drawing, plan.key, box: box)
+            if store { keep(drawing, plan.key, box: box) }
             completion(drawing)
             return
         }
@@ -1116,7 +1117,7 @@ final class TextRasterizer {
                 i < shared ? jobs[first[i]].draw() : live[i - shared].raster.draw().map(Drawing.image)
             }
             DispatchQueue.main.async {
-                for (k, i) in first.enumerated() {
+                for (k, i) in first.enumerated() where jobs[i].store {
                     self.keep(drawings[k], jobs[i].plan.key, box: jobs[i].box)
                 }
                 for job in jobs { self.drawing.remove(job.plan.key) }
@@ -2498,7 +2499,7 @@ final class LiveTextLayer: LoomMotionLayer {
 
 final class ImageLayer: LoomLayer {
     static let placeholderName = "loom.imagePlaceholder"
-    private static let fullCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
+    static let fullCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
     private static let iconFadeKey = "loomIconFadeIn"
 
     weak var imageRenderer: Renderer?
@@ -2665,7 +2666,7 @@ final class ImageLayer: LoomLayer {
         return ordinaryGravity(mode)
     }
 
-    private static func ordinaryGravity(_ mode: String) -> CALayerContentsGravity {
+    static func ordinaryGravity(_ mode: String) -> CALayerContentsGravity {
         switch mode {
         case "center": return .center
         case "fill", "aspectFill": return .resizeAspectFill
@@ -2682,15 +2683,12 @@ final class ImageLayer: LoomLayer {
         return LoomImageOptions(contentMode: s.contentMode.isEmpty ? "fill" : s.contentMode, topLeft: r.topLeading, topRight: r.topTrailing, bottomLeft: r.bottomLeading, bottomRight: r.bottomTrailing, blur: s.blur)
     }
 
-    static func renderKey(_ name: String, size: CGSize, color: UInt64, scale: CGFloat, element: Element) -> RenderKey {
-        let symbol = LoomSymbolStyle.of(element, name: name)
-        let weight = isSymbolName(name) ? (symbol?.weight ?? element.effectiveFont.weight) : nil
-        var k = RenderKey(name: name, width: size.width, height: size.height, color: color, scale: scale, weight: weight == "regular" ? nil : weight)
-        if let symbol {
-            k.symbolSize = symbol.size
-            k.hidesMissingSymbol = symbol.fallback == nil
-        }
-        return k
+    static func renderKey(_ name: String, size: CGSize, color: UInt64, scale: CGFloat, style s: borrowing Style, font: FontSpec, theme: LoomTheme? = nil, symbolFallback: Bool = false, raster: Bool = false) -> RenderKey {
+        let img = s.leafImage, symbol = LoomSymbolStyle.of(img.symbol, name: name), weight = isSymbolName(name) ? (symbol?.weight ?? font.weight) : nil
+        return RenderKey(name: name, width: size.width, height: size.height, color: color, scale: scale, weight: weight == "regular" ? nil : weight,
+                         imageScale: theme?.resolvedImageScale(fallback: scale) ?? 0, symbolsOnly: theme?.symbolsOnly ?? false, symbolSize: symbol?.size ?? 0,
+                         symbolRaster: raster, symbolFallback: symbolFallback, hidesMissingSymbol: symbol.map { $0.fallback == nil } ?? false,
+                         gray: theme != nil && img.linearGray, original: theme != nil && img.originalColors, greyTint: theme != nil && img.greyTint, icons: theme?.icons?.identity ?? 0)
     }
 
     private func load(_ e: Element, from source: LoomImageSource, tint: CGColor?) {
@@ -2814,31 +2812,18 @@ final class ImageLayer: LoomLayer {
     }
 
     static func image(for e: Element, size frame: CGSize, theme: LoomTheme, scale: CGFloat) -> CGImage? {
-        let color = theme.color(e.effectiveForeground, default: "accent")
-        let fallback = LoomSymbolStyle.fallback(e, name: e.style.image)
-        let name = fallback ?? e.style.image
-        let raster = fallback == nil ? LoomSymbolStyle.rasterSize(e, mode: e.style.contentMode, scale: scale) : nil
-        let size = raster ?? frame
-        var k = renderKey(name, size: size, color: colorKey(color), scale: scale, element: e)
-        k.symbolRaster = raster != nil
-        k.gray = e.style.linearGray
-        k.original = e.style.originalColors
-        k.greyTint = e.style.greyTint
-        k.imageScale = theme.resolvedImageScale(fallback: scale)
-        k.symbolsOnly = theme.symbolsOnly
-        k.symbolFallback = fallback != nil
-        k.icons = theme.icons?.identity ?? 0
-        guard let tint = ownTint(e, theme: theme) else { return untinted(name, key: k, color: color, size: size, theme: theme, scale: scale) }
-        var tintedKey = k
-        tintedKey.tint = colorKey(tint)
-        if let c = cache.get(tintedKey) { return c }
-        if let direct = directlyTinted(name, key: k, tint: tint, size: size, scale: scale, theme: theme) {
-            cache.set(tintedKey, direct)
-            return direct
+        e.withStyle { s in
+            let img = s.leafImage, color = theme.color(e.effectiveForeground, default: "accent"), fallback = LoomSymbolStyle.fallback(img.symbol, name: s.image), name = fallback ?? s.image, font = e.effectiveFont
+            let raster = fallback == nil ? LoomSymbolStyle.rasterSize(s, font: font, mode: img.mode, scale: scale) : nil, size = raster ?? frame
+            let k = renderKey(name, size: size, color: colorKey(color), scale: scale, style: s, font: font, theme: theme, symbolFallback: fallback != nil, raster: raster != nil)
+            guard let tint = ownTint(s, theme: theme) else { return untinted(name, key: k, color: color, size: size, theme: theme, scale: scale) }
+            var tintedKey = k; tintedKey.tint = colorKey(tint)
+            if let c = cache.get(tintedKey) { return c }
+            if let direct = directlyTinted(name, key: k, tint: tint, size: size, scale: scale, theme: theme) { cache.set(tintedKey, direct); return direct }
+            let image = untinted(name, key: k, color: color, size: size, theme: theme, scale: scale).flatMap { tinted($0, tint, grey: k.greyTint) }
+            if image != nil { cache.set(tintedKey, image) }
+            return image
         }
-        let image = untinted(name, key: k, color: color, size: size, theme: theme, scale: scale).flatMap { tinted($0, tint, grey: k.greyTint) }
-        if image != nil { cache.set(tintedKey, image) }
-        return image
     }
 
     private static func untinted(_ name: String, key k: RenderKey, color: CGColor, size: CGSize, theme: LoomTheme, scale: CGFloat) -> CGImage? {
@@ -2864,9 +2849,42 @@ final class ImageLayer: LoomLayer {
         return resolve(name, size: size, color: tint, scale: scale, weight: k.weight, symbolSize: k.symbolSize, symbolRaster: k.symbolRaster, symbolsOnly: theme.symbolsOnly, hidesMissingSymbol: k.hidesMissingSymbol, icons: theme.icons).image
     }
 
-    static func ownTint(_ e: Element, theme: LoomTheme) -> CGColor? {
-        guard let ref = e.style.tint else { return nil }
-        return theme.colorOrNil(ref)
+    static func ownTint(_ e: Element, theme: LoomTheme) -> CGColor? { e.withStyle { ownTint($0, theme: theme) } }
+    static func ownTint(_ s: borrowing Style, theme: LoomTheme) -> CGColor? { s.tint.flatMap(theme.colorOrNil) }
+
+    static func resolvePlain(_ s: borrowing Style, font: FontSpec, foreground: ColorRef?, name: String, symbolFallback: String?, size: CGSize, scale: CGFloat, theme: LoomTheme, space: CGColorSpace?, tint: CGColor?, existing: RenderKey? = nil) -> (image: CGImage?, key: RenderKey, tint: UInt64?, center: CGRect, themed: Bool)? {
+        let mode = s.leafImage.mode, color = theme.color(foreground, default: "accent"), colorKey = colorKey(color), tintKey = tint.map(ImageLayer.colorKey)
+        let imageScale = theme.resolvedImageScale(fallback: scale)
+        let raster = symbolFallback == nil ? LoomSymbolStyle.rasterSize(s, font: font, mode: mode, scale: scale) : nil
+        let target = raster ?? (size == .zero ? CGSize(width: 20, height: 20) : size)
+        var base = renderKey(name, size: target, color: colorKey, scale: scale, style: s, font: font, theme: theme, symbolFallback: symbolFallback != nil, raster: raster != nil)
+        base.space = space
+        if mode.hasPrefix("slice") || mode.hasPrefix("nine") { base.mode = mode }
+        var k = base; k.tint = tintKey
+        guard k != existing else { return nil }
+        let image: CGImage?
+        if let cached = cache.get(k) {
+            image = cached
+        } else if let tint, let direct = directlyTinted(name, key: k, tint: tint, size: target, scale: scale, theme: theme) {
+            image = space.map { LoomRasterSpace.drawn(direct, space: $0) } ?? direct
+            cache.set(k, image)
+        } else {
+            let plain: CGImage?; var found = true
+            if tintKey != nil, let c = cache.get(base) {
+                plain = c
+            } else {
+                let themed = theme.images?(name).map { symbolFallback == nil ? $0 : tinted($0, color) ?? $0 }
+                noteThemed(name, themed != nil)
+                let resolved: (image: CGImage?, found: Bool) = themed.map { ($0, true) } ?? (!theme.symbolsOnly && LoomImageNames.isWatched(name) ? (nil, true) : (placeholders.get(base).map { ($0, false) } ?? resolve(name, size: target, color: color, scale: scale, weight: k.weight, symbolSize: k.symbolSize, symbolRaster: k.symbolRaster, symbolsOnly: theme.symbolsOnly, hidesMissingSymbol: k.hidesMissingSymbol, original: k.original, icons: theme.icons)))
+                plain = resolved.image.map { k.gray ? LoomLinearGray.image($0) : $0 }.map { img in space.map { LoomRasterSpace.drawn(img, space: $0) } ?? img }.map { img in LoomImageTransform.nine(mode).flatMap { nine(img, insets: $0, size: target, scale: scale) } ?? img }
+                found = resolved.found
+                if found { cache.set(base, plain) } else { placeholders.set(base, resolved.image) }
+            }
+            image = tint.flatMap { t in plain.flatMap { tinted($0, t, grey: k.greyTint) } } ?? plain
+            if tint != nil, found { cache.set(k, image) }
+        }
+        let center = LoomImageTransform.slice(mode).flatMap { insets in image.map { LoomImageTransform.contentsCenter(insets, imageSize: CGSize(width: CGFloat($0.width) / imageScale, height: CGFloat($0.height) / imageScale)) } } ?? fullCenter
+        return (image, k, tintKey, center, image != nil && symbolFallback == nil && LoomImageTransform.nine(mode) == nil && themedNames[name] == true)
     }
 
     override func configure(_ e: Element, theme: LoomTheme) {
@@ -2888,13 +2906,10 @@ final class ImageLayer: LoomLayer {
             removeAnimation(forKey: "contents")
             reset()
         }
-        let mode = e.style.contentMode
-        let gravity = ImageLayer.gravity(mode)
+        let mode = e.style.contentMode, gravity = ImageLayer.gravity(mode)
         if appliedGravity != gravity { contentsGravity = gravity }
         if ImageLayer.clips(mode), !masksToBounds { masksToBounds = true }
-        let requested = stateImage ?? e.style.image
-        let symbolFallback = LoomSymbolStyle.fallback(e, name: requested)
-        let name = symbolFallback ?? requested
+        let requested = stateImage ?? e.style.image, symbolFallback = LoomSymbolStyle.fallback(e, name: requested), name = symbolFallback ?? requested
         if !theme.symbolsOnly, !LoomImageNames.watched.isEmpty, LoomImageNames.watched[name] != nil { LoomImageNames.note(self, name: name, theme: theme) }
         guard !name.isEmpty else {
             if plainKey != nil, contents != nil, e.style.crossfade > 0 { crossfade(e.style.crossfade) }
@@ -2903,67 +2918,21 @@ final class ImageLayer: LoomLayer {
             contents = nil
             return
         }
-        let color = theme.color(e.effectiveForeground, default: "accent")
-        let scale = contentsScale
-        let space: CGColorSpace? = rasterSpace !== LoomRasterSpace.sRGB && LoomRasterSpace.inRowGroup(e) ? rasterSpace : nil
-        let colorKey = ImageLayer.colorKey(color)
-        let tint = stateTint ?? ImageLayer.ownTint(e, theme: theme)
-        let tintKey = tint.map { ImageLayer.colorKey($0) }
-        let imageScale = theme.resolvedImageScale(fallback: scale)
-        let icons = theme.icons?.identity ?? 0
+        let scale = contentsScale, space: CGColorSpace? = rasterSpace !== LoomRasterSpace.sRGB && LoomRasterSpace.inRowGroup(e) ? rasterSpace : nil
+        let tint = stateTint ?? ImageLayer.ownTint(e, theme: theme), tintKey = tint.map(ImageLayer.colorKey)
+        let colorKey = ImageLayer.colorKey(theme.color(e.effectiveForeground, default: "accent")), imageScale = theme.resolvedImageScale(fallback: scale), icons = theme.icons?.identity ?? 0
         if symbolFallback == nil, let f = fixed, contents != nil, plainKey?.name == name, f.mode == mode, f.color == colorKey, f.scale == scale, f.imageScale == imageScale, f.space === space, f.tint == tintKey, f.gray == e.style.linearGray, f.greyTint == e.style.greyTint, f.icons == icons { return }
         fixed = nil
-        let raster = symbolFallback == nil ? LoomSymbolStyle.rasterSize(e, mode: mode, scale: scale) : nil
-        let size = raster ?? (bounds.size == .zero ? CGSize(width: 20, height: 20) : bounds.size)
-        var base = ImageLayer.renderKey(name, size: size, color: colorKey, scale: scale, element: e)
-        base.symbolRaster = raster != nil
-        base.imageScale = imageScale
-        base.symbolsOnly = theme.symbolsOnly
-        base.space = space
-        base.symbolFallback = symbolFallback != nil
-        base.gray = e.style.linearGray
-        base.original = e.style.originalColors
-        base.greyTint = e.style.greyTint
-        base.icons = icons
-        if mode.hasPrefix("slice") || mode.hasPrefix("nine") { base.mode = mode }
-        var k = base
-        k.tint = tintKey
-        guard k != plainKey else { return }
-        let changed = plainKey != nil && (plainKey?.name != name || shownTint != tintKey)
+        guard let resolved = e.withStyle({ ImageLayer.resolvePlain($0, font: e.effectiveFont, foreground: e.effectiveForeground, name: name, symbolFallback: symbolFallback, size: bounds.size, scale: scale, theme: theme, space: space, tint: tint, existing: plainKey) }) else { return }
+        let changed = plainKey != nil && (plainKey?.name != name || shownTint != tintKey), hadImage = contents != nil
         shownTint = tintKey
-        let hadImage = contents != nil
-        plainKey = k
-        let image: CGImage?
-        if let cached = ImageLayer.cache.get(k) {
-            image = cached
-        } else if let tint, let direct = ImageLayer.directlyTinted(name, key: k, tint: tint, size: size, scale: scale, theme: theme) {
-            image = space.map { LoomRasterSpace.drawn(direct, space: $0) } ?? direct
-            ImageLayer.cache.set(k, image)
-        } else {
-            let plain: CGImage?
-            var found = true
-            if tintKey != nil, let c = ImageLayer.cache.get(base) {
-                plain = c
-            } else {
-                let themed = theme.images?(name).map { image in symbolFallback == nil ? image : ImageLayer.tinted(image, color) ?? image }
-                ImageLayer.noteThemed(name, themed != nil)
-                let resolved: (image: CGImage?, found: Bool) = themed.map { ($0, true) } ?? (!theme.symbolsOnly && LoomImageNames.isWatched(name) ? (nil, true) : (ImageLayer.placeholders.get(base).map { ($0, false) } ?? ImageLayer.resolve(name, size: size, color: color, scale: scale, weight: k.weight, symbolSize: k.symbolSize, symbolRaster: k.symbolRaster, symbolsOnly: theme.symbolsOnly, hidesMissingSymbol: k.hidesMissingSymbol, original: k.original, icons: theme.icons)))
-                plain = resolved.image.map { image in k.gray ? LoomLinearGray.image(image) : image }.map { image in space.map { LoomRasterSpace.drawn(image, space: $0) } ?? image }.map { image in LoomImageTransform.nine(mode).flatMap { ImageLayer.nine(image, insets: $0, size: size, scale: scale) } ?? image }
-                found = resolved.found
-                if found { ImageLayer.cache.set(base, plain) } else { ImageLayer.placeholders.set(base, resolved.image) }
-            }
-            image = tint.flatMap { tint in plain.flatMap { ImageLayer.tinted($0, tint, grey: k.greyTint) } } ?? plain
-            if tint != nil, found { ImageLayer.cache.set(k, image) }
-        }
-        if changed, e.style.crossfade > 0, image != nil, imageRenderer?.rescaling != true {
+        plainKey = resolved.key
+        if changed, e.style.crossfade > 0, resolved.image != nil, imageRenderer?.rescaling != true {
             if hadImage { crossfade(e.style.crossfade) } else { fadeIn(e.style.crossfade) }
         }
-        contents = image
-        if image != nil, symbolFallback == nil, LoomImageTransform.nine(mode) == nil, ImageLayer.themedNames[name] == true {
-            fixed = Fixed(mode: mode, color: colorKey, scale: scale, imageScale: imageScale, space: space, tint: tintKey, gray: e.style.linearGray, greyTint: e.style.greyTint, icons: icons)
-        }
-        let center = LoomImageTransform.slice(mode).flatMap { insets in image.map { LoomImageTransform.contentsCenter(insets, imageSize: CGSize(width: CGFloat($0.width) / imageScale, height: CGFloat($0.height) / imageScale)) } } ?? ImageLayer.fullCenter
-        if contentsCenter != center { contentsCenter = center }
+        contents = resolved.image
+        if resolved.themed { fixed = Fixed(mode: mode, color: colorKey, scale: scale, imageScale: imageScale, space: space, tint: tintKey, gray: e.style.linearGray, greyTint: e.style.greyTint, icons: icons) }
+        if contentsCenter != resolved.center { contentsCenter = resolved.center }
     }
 
     private static func inRGB(_ image: CGImage) -> CGImage? {
@@ -3014,7 +2983,7 @@ final class ImageLayer: LoomLayer {
 
     static func checkboxImage(_ name: String, _ e: Element, size: CGSize, theme: LoomTheme, scale: CGFloat) -> CGImage? {
         let color = theme.color(e.effectiveForeground, default: "accent")
-        let key = renderKey(name, size: size, color: colorKey(color), scale: scale, element: e)
+        let key = e.withStyle { renderKey(name, size: size, color: colorKey(color), scale: scale, style: $0, font: e.effectiveFont) }
         if let cached = cache.get(key) { return cached }
         let image = render(name, size: size, color: color, scale: scale, weight: key.weight, symbolSize: key.symbolSize, hidesMissingSymbol: key.hidesMissingSymbol)
         cache.set(key, image)

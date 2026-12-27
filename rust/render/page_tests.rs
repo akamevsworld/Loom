@@ -1,7 +1,7 @@
 use super::*;
 use loom_render::{
     bindings::{PageResources, Prepared},
-    runtime::{AccessHost, Page, PageSurface, Size},
+    runtime::{AccessHost, Page, PageSurface, Scroll, Size},
     text::{FirstLineIndent, LineGrid, TextAnswer, TextHost, TextItem},
 };
 use std::collections::HashMap;
@@ -327,4 +327,110 @@ fn released_page_handle_refuses_before_preparing_window_resources() {
         ),
         Err(Error::Resource)
     ));
+}
+
+#[test]
+fn exiting_shadow_fades_before_alpha_is_packed() {
+    use loom_render::runtime::PageEvent;
+
+    let hex = concat!(
+        "4c4f4f4d06000a000573686f776e072366663030666605636f6c6f72076f70616369747906726164",
+        "69757301780179072330303030303004686964650105030405060700010102000201010001000101",
+        "0106c8010100000104110004110005020a0003280b0003284c000800050804000000000000d03f03",
+        "04033c03020013000001000f000126010001010200000102030109000000070000",
+    );
+    let bytes: Vec<_> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let _guard = media::tests::exclusive();
+    let mut host = NativeHost::default();
+    let surface = PageSurface {
+        viewport: Size {
+            width: 96.,
+            height: 96.,
+        },
+        ..Default::default()
+    };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+    let screen = Surface {
+        width: 96.,
+        height: 96.,
+        scale: 1.,
+        effects: false,
+    };
+    let resources = PageResources::default();
+    let mut presenter = Presenter::default();
+    let mut draw = |snapshot: loom_render::runtime::Snapshot<'_, '_>| {
+        let scene = resources.scene(&snapshot, Prepared::default());
+        presenter
+            .update(screen, scene.revision(), scene.frame())
+            .unwrap();
+        presenter
+            .scene
+            .as_ref()
+            .unwrap()
+            .items()
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Shadow(_, _, shadow) => Some((shadow.color.a * 255.).round() as u8),
+                _ => None,
+            })
+    };
+    assert_eq!(draw(page.snapshot().unwrap()), Some(64));
+    let hide = PageEvent::Handler("hide", &[]);
+    assert_eq!(
+        draw(page.step(&[hide], &[], surface, &mut host).unwrap()),
+        Some(64)
+    );
+    let tick = PageSurface {
+        now: 1. / 60.,
+        ..surface
+    };
+    assert_eq!(
+        draw(page.step(&[], &[], tick, &mut host).unwrap()),
+        Some(58)
+    );
+}
+
+#[test]
+fn symbols_keep_their_picture_while_a_page_scrolls() {
+    let _guard = media::tests::exclusive();
+    let hex = include_str!("../runtime/tests/fixtures/kept-symbols.txt").trim();
+    let bytes: Vec<_> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let mut host = DesktopMeasurer::new(1.);
+    let mut surface = PageSurface { viewport: Size { width: 100., height: 100. }, ..Default::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+    let (mut native, mut presenter) = (NativePage::default(), Presenter::default());
+    let mut show = |surface: PageSurface, distance: f64| {
+        let instance = {
+            let s = page.snapshot().unwrap();
+            let scrolls = |&i: &usize| s.layout.element(i).is_some_and(|e| s.layout.layout.tree.n(e).kind == loom_render::Kind::Scroll);
+            (0..s.session.instances().len()).find(scrolls).unwrap() as u32
+        };
+        let snapshot = page.step(&[], &[Scroll { instance, distance }], surface, &mut host).unwrap();
+        let scene = native.proof_scene(&snapshot).unwrap();
+        let screen = Surface { width: 100., height: 100., scale: surface.grid.backing as f32, effects: false };
+        presenter.update(screen, scene.revision(), scene.frame()).unwrap();
+        let shown: std::collections::HashSet<_> = presenter.scene.as_ref().unwrap().items().iter().filter_map(|item| match &item.shape {
+            Shape::Image(draw) => Some(draw.data.id),
+            _ => None,
+        }).collect();
+        shown
+    };
+    let first = show(surface, 0.);
+    assert_eq!(first.len(), 2);
+    for _ in 0..4 {
+        assert_eq!(show(surface, 5.), first);
+    }
+    surface.dark = true;
+    let dark = show(surface, 1.);
+    assert_eq!((dark.len(), dark.is_disjoint(&first)), (2, true));
+    surface.grid.backing = 2.;
+    let sharp = show(surface, 1.);
+    assert_eq!((sharp.len(), sharp.is_disjoint(&dark)), (2, true));
+    let away = show(surface, 200.);
+    assert!(away.len() == 1 && away.is_subset(&sharp));
+    let back = show(surface, -200.);
+    assert_eq!((back.len(), back.intersection(&sharp).count()), (2, 1));
 }

@@ -1,5 +1,6 @@
 use super::{
     choice::{ChoiceInput, Steps},
+    segments::Touch,
     Point,
     gesture::{DragGesture, DragReport, FingerDrag, FingerEvent, FingerStep, Reach},
     hit::{Hit, HitTree, HitWalk},
@@ -45,6 +46,10 @@ pub struct Target {
     pub on_double_tap: Option<ActionId>,
     pub on_magnify: Option<ActionId>,
     pub on_rotate: Option<ActionId>,
+    pub on_drop: bool,
+    pub on_drop_hover: bool,
+    pub is_media: bool,
+    pub is_color_picker: bool,
     pub drag_threshold: Option<f64>,
     pub yields_to_controls: bool,
     pub is_scroll_control: bool,
@@ -223,9 +228,9 @@ pub enum Change {
         instance: u32,
         index: usize,
     },
-    ScrollTitles {
+    TouchTitles {
         instance: u32,
-        offset: f64,
+        touch: Touch,
     },
     ContextMenu {
         instance: u32,
@@ -342,6 +347,7 @@ pub struct Controls {
     dynamics: super::stretch::Dynamics,
     scrub: super::seek::ScrubState,
     steps: Steps,
+    pub(crate) reduces_motion: bool,
     walk: HitWalk,
     press: Option<Press>,
     hover: Option<u32>,
@@ -355,6 +361,8 @@ pub struct Controls {
     wheel_owner: Option<u32>,
     view_swipe: Option<(u32, f64)>,
     row_swipe: Option<super::reveal::Gesture>,
+    pub(super) open_rows: Vec<(crate::identity::InstanceId, [super::swipe::Resume; 2])>,
+    pub(super) passed_row: Option<super::reveal::Gesture>,
     streaming_row: bool,
     row_stream: super::swipe::Stream,
     scroll_point: Point,
@@ -439,7 +447,9 @@ impl Controls {
         self.pending_field = None;
         self.follow_steps(scene, events);
         for (position, input) in events.iter().enumerate() {
-            if intercept(&mut self.walk, scene, input, &mut self.changes) {
+            let swiping = self.view_swipe.is_some()
+                && matches!(input.event, Input::Wheel { phase, .. } if phase != Phase::Began);
+            if !swiping && intercept(&mut self.walk, scene, input, &mut self.changes) {
                 continue;
             }
             match input.event {
@@ -537,7 +547,7 @@ impl Controls {
                                 let p = mirrored(scene, hit.instance, t.control, hit.point);
                                 match choice {
                                     Some(c) if t.control.kind == Kind::StepSlider => {
-                                        if self.steps.press(t.identity, c, p, input.time) {
+                                        if self.steps.press(t.identity, c, p, self.reduces_motion, input.time) {
                                             Tracking::Steps
                                         } else {
                                             Tracking::None
@@ -551,6 +561,8 @@ impl Controls {
                                         Tracking::None
                                     }
                                     Some(c) => c.press(p).map_or(Tracking::None, |titles| {
+                                        let (instance, touch) = (hit.instance, Touch::Press(p));
+                                        self.changes.push(Change::TouchTitles { instance, touch });
                                         Tracking::Titles(Box::new(titles))
                                     }),
                                     None => Tracking::None,
@@ -600,10 +612,11 @@ impl Controls {
                             if let Tracking::Titles(titles) = &mut press.tracking {
                                 let p = mirrored(scene, id, t.control, p);
                                 if !press.state.held
-                                    && let Some(offset) = choice.and_then(|c| c.drag(titles, p))
+                                    && let Some(choice) = choice
                                 {
-                                    let instance = id;
-                                    self.changes.push(Change::ScrollTitles { instance, offset });
+                                    choice.drag(titles, p);
+                                    let (instance, touch) = (id, Touch::Drag(p));
+                                    self.changes.push(Change::TouchTitles { instance, touch });
                                 }
                             } else if let Tracking::Steps = press.tracking {
                                 let p = mirrored(scene, id, t.control, p);
@@ -710,7 +723,7 @@ impl Controls {
                         if cancelled || c.busy || c.disabled {
                             self.steps.cancel();
                         } else {
-                            self.steps.release(t.identity, input.time);
+                            self.steps.release(t.identity, self.reduces_motion, input.time);
                         }
                         continue;
                     }
@@ -730,13 +743,10 @@ impl Controls {
                                 self.walk.local_point(&scene.tree, scene.root, id, point)
                         {
                             choice.follow(&mut titles);
-                            let (instance, before) = (id, titles.scroll_offset);
-                            let pick = titles.release(mirrored(scene, id, c, p)).0;
-                            let offset = titles.scroll_offset;
-                            if offset != before {
-                                self.changes.push(Change::ScrollTitles { instance, offset });
-                            }
-                            if let Some(pick) = pick {
+                            let p = mirrored(scene, id, c, p);
+                            let (instance, touch) = (id, Touch::Release(p));
+                            self.changes.push(Change::TouchTitles { instance, touch });
+                            if let Some(pick) = titles.release(p).0 {
                                 let index = pick.index;
                                 self.changes.push(Change::Pick { instance, index });
                             }
@@ -1003,6 +1013,10 @@ impl Controls {
                     inverted,
                 } => {
                     self.scroll_point = point;
+                    if phase == Phase::Began {
+                        self.wheel_router.reset();
+                        self.wheel_owner = None;
+                    }
                     if precise
                         && momentum == Phase::None
                         && (self.continue_row_swipe(dx, inverted, phase, input.time)
@@ -1273,8 +1287,21 @@ impl Controls {
         next.map(|index| Change::Pick { instance, index })
     }
 
-    pub fn reports_at(&self) -> Option<f64> {
-        self.steps.wakes_at()
+    pub fn holds_steps(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
+    pub fn steps_move(&self, time: f64) -> bool {
+        self.steps.moving(time)
+    }
+
+    pub fn thumbs(&self, time: f64) -> Vec<(InstanceId, f64)> {
+        self.steps.places(time)
+    }
+
+    pub fn held_titles(&self) -> Option<u32> {
+        let press = self.press.as_ref()?;
+        matches!(press.tracking, Tracking::Titles(_)).then_some(press.instance)
     }
 
     fn follow_steps(&mut self, scene: &Scene<'_>, events: &[TimedInput<'_>]) {
@@ -1450,18 +1477,26 @@ impl Controls {
             let t = &scene.targets[hit.instance as usize];
             let turned = if inverted { dx } else { -dx };
             let leading = (turned > 0.) != t.rtl;
-            if t.reveal_sides & (if leading { 1 } else { 2 }) != 0 {
-                let start = super::reveal::Gesture {
-                    instance: hit.instance,
-                    identity: t.identity,
-                    rtl: t.rtl,
-                    phase: Phase::Began,
-                    time,
-                    direction: if turned > 0. { 1. } else { -1. },
-                    translation: 0.,
-                };
+            let start = super::reveal::Gesture {
+                instance: hit.instance,
+                identity: t.identity,
+                rtl: t.rtl,
+                phase: Phase::Began,
+                time,
+                direction: if turned > 0. { 1. } else { -1. },
+                translation: 0.,
+            };
+            let open = self.open_rows.iter().find(|(id, _)| *id == t.identity);
+            let offers = t.reveal_sides & (if leading { 1 } else { 2 }) != 0;
+            use super::swipe::Resume;
+            if match open.map_or(Resume::Ended, |(_, resumes)| resumes[usize::from(turned > 0.)]) {
+                Resume::Refused => false,
+                Resume::Continues => true,
+                Resume::Ended => offers,
+            } {
                 self.streaming_row = t.reveal_drag;
                 if self.streaming_row {
+                    self.passed_row = Some(start);
                     self.row_stream.samples.clear();
                     self.row_stream.width = scene.tree.nodes[hit.instance as usize].frame.width;
                     let report = self.row_stream.begin(time, t.rtl);
@@ -1475,6 +1510,9 @@ impl Controls {
                 self.row_swipe = Some(start);
                 self.wheel_owner = None;
                 return self.continue_row_swipe(dx, inverted, Phase::Changed, time);
+            }
+            if !t.reveal_drag {
+                self.passed_row = Some(start);
             }
         }
         let Some(hit) = self.hit(scene, point, |_, t| {

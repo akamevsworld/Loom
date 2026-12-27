@@ -1,6 +1,7 @@
 use super::defaults::{Defaults, Named};
 use super::paint::Paint;
 use super::theme::{Ink, Rgba};
+use crate::identity::InstanceId;
 use crate::layout::box_model::{Insets, Size};
 use crate::layout::page::PageLayout;
 use crate::layout::style::{Align, flag};
@@ -156,7 +157,11 @@ pub struct Display {
     pub layers: Vec<DisplayLayer>,
     pub ops: Vec<Op>,
     drawing: Option<Box<super::Scene>>,
+    thumbs: Vec<(InstanceId, f64)>,
     pub(super) presenting: bool,
+    pub(crate) scene_only: bool,
+    pub(crate) skip_exits: bool,
+    pub(crate) flat_dirty: bool,
     pub(crate) skip_field_labels: bool,
     places: Vec<Place>,
     seen: Vec<Seen>,
@@ -198,10 +203,18 @@ impl Display {
         self.drawing.as_deref()
     }
 
-    pub(crate) fn scroll_titles(&mut self, id: crate::identity::InstanceId, offset: f64) {
-        if let Some(scene) = &mut self.drawing {
-            scene.scroll_titles(id, offset);
-        }
+    pub(crate) fn drawing_mut(&mut self) -> Option<&mut super::Scene> {
+        self.drawing.as_deref_mut()
+    }
+
+    pub(crate) fn show_thumbs(&mut self, thumbs: Vec<(InstanceId, f64)>) -> bool {
+        let changed = self.thumbs != thumbs;
+        self.thumbs = thumbs;
+        changed
+    }
+
+    pub fn thumb(&self, id: InstanceId) -> Option<f64> {
+        self.thumbs.iter().find(|t| t.0 == id).map(|t| t.1)
     }
 
     pub fn ops(&self, layer: usize) -> &[Op] {
@@ -490,32 +503,67 @@ impl PageLayout {
         if flights {
             into.shown = None;
         }
-        let flat = self.write_display(viewport, grid, into, true) | self.text_morphs.tick(stage) | self.counters.tick(stage) | self.text_paths.tick(stage) | self.image_fades.tick(stage)
+        let skip_flat = into.scene_only && !self.matching.watches();
+        let ticks = self.text_morphs.tick(stage)
+            | self.counters.tick(stage)
+            | self.text_paths.tick(stage)
+            | self.image_fades.tick(stage)
             | self.step_scales.tick(&self.layout.tree, stage);
+        let flat = if skip_flat {
+            let shown = Some((self.stamp(), viewport, grid));
+            if into.shown != shown || !into.presenting {
+                into.presenting = true;
+                into.shown = shown;
+                into.layers.clear();
+                into.ops.clear();
+                into.flights.clear();
+                into.overflow = false;
+                into.flat_dirty = true;
+            }
+            ticks
+        } else {
+            into.flat_dirty = false;
+            self.write_display(viewport, grid, into, true) | ticks
+        };
         self.matching.end();
-        let transformed_container = self.poses.keys().any(|&e| {
-            let node = self.layout.tree.n(e);
-            node.kids.count != 0 && self.posed(e, node.frame).is_some()
-        });
-        if self.outline.is_none() && !self.text_morphing() && self.watched.is_empty() && !self.has_exit_styles() && !drawing.as_ref().is_some_and(|s| s.exits.holds_items()) && self.effects.is_empty() && !transformed_container && !into.layers.iter().any(|layer| {
-            let node = self.layout.tree.n(layer.element);
-            let paint = &self.paints[layer.element as usize];
-            matches!(node.kind, Kind::CodeField | Kind::StepSlider | Kind::TimePicker | Kind::Spinner | Kind::Scene3D | Kind::Chart | Kind::ChartPreview | Kind::ChartLegend)
-                || (node.kind == Kind::Text && self.layout.tree.style(layer.element).has(flag::FRACTIONAL))
-                || (node.kids.count != 0 && (paint.opacity != 1.
-                    || paint.border > 0.
-                    || (paint.radius > 0. && self.clips_children(layer.element, node.kind))))
-        }) {
-            return flat || drawing.is_some();
+        if !skip_flat {
+            let transformed_container = self.poses.keys().any(|&e| {
+                let node = self.layout.tree.n(e);
+                node.kids.count != 0 && self.posed(e, node.frame).is_some()
+            });
+            if self.outline.is_none() && self.tabs.element().is_none() && !self.text_morphing() && self.watched.is_empty() && !self.has_exit_styles() && !drawing.as_ref().is_some_and(|s| s.exits.holds_items()) && self.effects.is_empty() && !transformed_container && !into.layers.iter().any(|layer| {
+                let node = self.layout.tree.n(layer.element);
+                let paint = &self.paints[layer.element as usize];
+                matches!(node.kind, Kind::CodeField | Kind::StepSlider | Kind::TimePicker | Kind::Spinner | Kind::Scene3D | Kind::Chart | Kind::ChartPreview | Kind::ChartLegend)
+                    || (node.kind == Kind::Text && self.layout.tree.style(layer.element).has(flag::FRACTIONAL))
+                    || (node.kids.count != 0 && (paint.opacity != 1.
+                        || paint.border > 0.
+                        || (paint.radius > 0. && self.clips_children(layer.element, node.kind))))
+            }) {
+                return flat || drawing.is_some();
+            }
         }
         let scene = drawing.get_or_insert_with(Default::default);
-        let changed = self.stage_scene(Some(stage), viewport, grid, scene, Some(entrance_wake), flights);
+        let changed = self.stage_scene(Some(stage), viewport, grid, scene, Some(entrance_wake), flights, !into.skip_exits);
         into.drawing = drawing;
         changed || flat
     }
 
     pub fn display(&mut self, viewport: Size, grid: Grid, into: &mut Display) -> bool {
+        into.flat_dirty = false;
         self.write_display(viewport, grid, into, false)
+    }
+
+    pub(crate) fn ensure_flat_display(&mut self, viewport: Size, grid: Grid, into: &mut Display) -> bool {
+        if !into.flat_dirty {
+            return false;
+        }
+        let drawing = into.drawing.take();
+        into.shown = None;
+        into.flat_dirty = false;
+        let changed = self.write_display(viewport, grid, into, true);
+        into.drawing = drawing;
+        changed
     }
 
     fn write_display(&mut self, viewport: Size, grid: Grid, into: &mut Display, presenting: bool) -> bool {
@@ -1074,7 +1122,7 @@ impl PageLayout {
     }
 
     #[inline(always)]
-    fn reached(&mut self, e: u32, depth: usize) -> &Reach {
+    pub(super) fn reached(&mut self, e: u32, depth: usize) -> &Reach {
         if !self.layout.tree.n(e).has(bit::REACHED) {
             self.reach(e, depth);
         }

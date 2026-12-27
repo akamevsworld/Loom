@@ -8,8 +8,9 @@ use crate::{
     charts, clock, find, free, glass, gltf,
     grid_path::{self, LoomGridPath, LoomGridQuestion},
     nav_grid::{self, LoomNavAnswer, LoomNavFrame, LoomNavSegment},
-    physics_2d, pixels, radial, raster, read, regex, shader, signatures, spelling, svg, text_tools,
-    tile_gids, tiled, wire_bytes,
+    physics_2d::{self, LoomPhysicsBody},
+    pixels, radial, raster, read, regex, shader, signatures, spelling, svg, text_tools, tile_gids,
+    tiled, wire_bytes,
 };
 use loom_physics_2d::Kernels;
 use loom_physics_ffi::{
@@ -294,6 +295,22 @@ extern "C" fn loom_bridge_read(id: u64, buffer: *mut u8, length: usize) -> bool 
             return false;
         };
         fill(bytes.as_ptr(), bytes.len(), buffer, length, read) == DONE
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_bridge_read_numbers(id: u64, buffer: *mut u32, count: usize) -> bool {
+    guard(false, || {
+        let Some(bytes) = find::<Vec<u8>>(id).filter(|bytes| bytes.len() / 4 == count) else {
+            return false;
+        };
+        fill(
+            bytes.as_ptr(),
+            bytes.len(),
+            buffer,
+            count,
+            crate::read_numbers,
+        ) == DONE
     })
 }
 
@@ -1130,6 +1147,68 @@ extern "C" fn loom_text_pairs(
     )
 }
 
+impl Number for text_tools::LoomTextEditMark {}
+
+fn lend_optional<T: Number, R>(
+    data: *const T,
+    length: usize,
+    work: impl FnOnce(Option<&[T]>) -> R,
+) -> R {
+    if length == 0 {
+        work(Some(&[]))
+    } else {
+        lend(data, length, work)
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_text_edits(
+    text: *const u8,
+    length: usize,
+    marks: *const text_tools::LoomTextEditMark,
+    count: usize,
+    replacements: *const u8,
+    replacement_count: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        crate::bytes(|| {
+            lend_optional(text, length, |text| {
+                lend_optional(marks, count, |marks| {
+                    lend_optional(replacements, replacement_count, |replacements| {
+                        text_tools::edits(text?, marks?, replacements?)
+                    })
+                })
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_field_text_runs(
+    text: *const u8,
+    length: usize,
+    starts: *const i64,
+    count: usize,
+    context: *mut std::ffi::c_void,
+    direction: Option<extern "C" fn(*mut std::ffi::c_void, usize, usize, usize) -> bool>,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        crate::bytes(|| {
+            let direction = direction?;
+            if context.is_null() {
+                return None;
+            }
+            lend_optional(text, length, |text| {
+                lend_optional(starts, count, |starts| {
+                    text_tools::field_runs(text?, starts?, |line, range| {
+                        direction(context, line, range.start, range.end)
+                    })
+                })
+            })
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn loom_text_links(
     text: *const u16,
@@ -1186,11 +1265,16 @@ extern "C" fn loom_grid_path_find(
     blocked: *const u8,
     length: usize,
     question: LoomGridQuestion,
+    cells: *mut i32,
+    capacity: usize,
 ) -> LoomGridPath {
     guard(LoomGridPath::default(), || {
-        lend(blocked, length, |blocked| {
-            grid_path::find_path(id, blocked, &question)
-        })
+        let mut found = LoomGridPath::default();
+        fill(blocked, length, cells, capacity, |blocked, cells| {
+            found = grid_path::find_path(id, blocked, &question, cells);
+            true
+        });
+        found
     })
 }
 
@@ -1324,6 +1408,10 @@ extern "C" fn loom_svg_compile(
             lend(limits, count, |limits| svg::compile(source, limits))
         })
     })
+}
+
+crate::border! {
+    fill loom_tiled_cells = crate::tiled::cells;
 }
 
 #[unsafe(no_mangle)]
@@ -1783,6 +1871,20 @@ extern "C" fn loom_page_element(id: u64, instance: u32) -> LoomBridgeAnswer {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn loom_page_element_into(
+    id: u64,
+    instance: u32,
+    buffer: *mut u8,
+    capacity: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend_written(buffer, capacity, |dst| {
+            dst.map_or(REFUSED_ANSWER, |dst| crate::page::element_into(id, instance, dst))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn loom_ca_route(handle: u64, page: u64, index: u32, node: u32, ordinal: u32) -> bool {
     guard(false, || {
         let element = (node != u32::MAX).then_some((node, ordinal));
@@ -1808,6 +1910,11 @@ extern "C" fn loom_ca_slide(
     guard(false, || {
         sink.and_then(|sink| crate::mac_display::slide(handle, page, scroll, distance, scale, context, sink)) == Some(true)
     })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_ca_inside(handle: u64, page: u64, node: u32, ordinal: u32, context: usize, sink: Option<crate::mac_display::Sink>) -> bool {
+    guard(false, || sink.and_then(|sink| crate::mac_display::inside(handle, page, node, ordinal, context, sink)).is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -1944,9 +2051,32 @@ extern "C" fn loom_physics_2d_run(
     answer: *mut u32,
     length: usize,
 ) -> u32 {
-    fill(commands, count, answer, length, |commands, answer| {
-        physics_2d::run(id, commands, answer)
-    })
+    change(
+        (commands, count),
+        (no_input(), 0),
+        (no_input(), 0),
+        (answer, length),
+        |commands, _, _, answer| physics_2d::run(id, commands, answer),
+    )
+}
+
+numbers!(LoomPhysicsBody);
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_physics_2d_bodies(
+    id: u64,
+    commands: *const u32,
+    count: usize,
+    bodies: *mut LoomPhysicsBody,
+    slots: usize,
+) -> u32 {
+    change(
+        (commands, count),
+        (no_input(), 0),
+        (no_input(), 0),
+        (bodies, slots),
+        |commands, _, _, bodies| physics_2d::bodies(id, commands, bodies),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1995,6 +2125,27 @@ pub extern "C" fn loom_physics_world_exec(
                 protocol::world_exec_decoded(id, protocol::decode_world_batch(input), write)
             },
         )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_world_update(
+    id: u64,
+    input: *const u8,
+    count: usize,
+    snapshot: *mut u8,
+    capacity: usize,
+) -> usize {
+    guard(0, || {
+        if overlaps(input, count, snapshot, capacity) {
+            return 0;
+        }
+        lend_short(input, count, |input| {
+            let Some(input) = input else { return 0 };
+            lend_written(snapshot, capacity, |output| {
+                output.map_or(0, |out| protocol::world_update(id, input, out))
+            })
+        })
     })
 }
 
@@ -3840,6 +3991,28 @@ mod tests {
     }
 
     #[test]
+    fn round_meshes_outside_their_limits_are_empty() {
+        let wrong = [isize::MIN, -1, 0, 1, 2, 257, isize::MAX];
+        let spheres = wrong.map(|segments| loom_3d_sphere(segments, 16));
+        let rings = wrong.map(|rings| loom_3d_sphere(24, if rings == 2 { 1 } else { rings }));
+        let cylinders = wrong.map(|segments| loom_3d_cylinder(segments));
+        for answer in [spheres, rings, cylinders].into_iter().flatten() {
+            assert_eq!(answer.state, DONE);
+            assert_eq!(*find::<Vec<u8>>(answer.id).unwrap(), [0; 32]);
+            assert!(loom_bridge_free(answer.id));
+        }
+        for answer in [
+            loom_3d_sphere(3, 2),
+            loom_3d_sphere(256, 256),
+            loom_3d_cylinder(3),
+            loom_3d_cylinder(256),
+        ] {
+            assert!(answer.length > 32);
+            assert!(loom_bridge_free(answer.id));
+        }
+    }
+
+    #[test]
     fn invalid_scene_inputs_are_refused_without_a_handle() {
         let empty = std::ptr::dangling();
         let codes = std::ptr::dangling();
@@ -3876,6 +4049,45 @@ mod tests {
         assert!(loom_bridge_free(answer.id));
         assert!(!loom_bridge_free(answer.id));
         assert!(!loom_bridge_read(answer.id, buffer.as_mut_ptr(), 8));
+    }
+
+    #[test]
+    fn an_answer_is_read_as_its_whole_little_endian_numbers() {
+        let pattern = [0xff, 0x00, 0x80, 0x01, 0x7f, 0xfe, 0x00];
+        for length in 0..=1025 {
+            let sent = (0..length)
+                .map(|at| pattern[at % 7] ^ (at / 7) as u8)
+                .collect::<Vec<u8>>();
+            let expected = (0..length / 4)
+                .map(|at| {
+                    (0..4).fold(0, |number, byte| {
+                        number | u32::from(sent[at * 4 + byte]) << (8 * byte)
+                    })
+                })
+                .collect::<Vec<u32>>();
+            let answer = bytes(|| Some(sent));
+            let count = expected.len();
+            let mut numbers = vec![7; count + 1];
+            let start = numbers.as_mut_ptr();
+            assert!(!loom_bridge_read_numbers(answer.id, null_mut(), count));
+            for other in [count + 1, count.wrapping_sub(1), usize::MAX] {
+                assert!(!loom_bridge_read_numbers(answer.id, start, other));
+            }
+            assert!(numbers.iter().all(|&number| number == 7));
+            assert!(loom_bridge_read_numbers(
+                answer.id,
+                numbers.as_mut_ptr(),
+                count
+            ));
+            assert_eq!(numbers[..count], expected);
+            assert_eq!(numbers[count], 7);
+            assert!(loom_bridge_free(answer.id));
+            assert!(!loom_bridge_read_numbers(
+                answer.id,
+                numbers.as_mut_ptr(),
+                count
+            ));
+        }
     }
 
     #[test]

@@ -1,3 +1,6 @@
+import CLoomBridge
+import LoomBridge
+
 public struct LoomFieldTextRuns: Equatable, Sendable {
     public struct Run: Equatable, Sendable {
         public let line: Int
@@ -33,59 +36,51 @@ public struct LoomFieldTextRuns: Equatable, Sendable {
     public let runs: [Run]
 
     public init(_ text: String, lineStarts: [Int], isBackwards: (_ line: Int, _ bytes: Range<Int>) -> Bool = { _, _ in false }) {
-        var runs: [Run] = []
-        var line = 0, byte = 0, offset = 0
-        var opensLine = true, followsWord = false
-
-        func open(backwards: Bool) {
-            runs.append(Run(line: line, joinsPrevious: !opensLine, isBackwards: backwards, bytes: byte..<byte, offset: offset))
-            opensLine = false
-        }
-        func reachLine() {
-            while line + 1 < lineStarts.count, lineStarts[line + 1] <= byte {
-                line += 1
-                opensLine = true
+        let starts = lineStarts.map(Int64.init)
+        var text = text
+        let answer = withoutActuallyEscaping(isBackwards) { direction in
+            var direction = direction
+            return withUnsafeMutablePointer(to: &direction) { context in
+                text.withUTF8 {
+                    loom_field_text_runs($0.baseAddress, $0.count, starts, starts.count, context) {
+                        context, line, start, end in
+                        context.assumingMemoryBound(to: Direction.self).pointee(line, start..<end)
+                    }
+                }
             }
         }
-
-        for index in text.indices {
-            let character = text[index], isBreak = character == "\n" || character == "\r\n"
-            reachLine()
-            var backwards = runs.last?.isBackwards ?? false
-            if !isBreak { backwards = isBackwards(line, byte..<byte + character.utf8.count) }
-            let isWord = LoomTextEdit.isWord(text, index), startsWord = isWord && !followsWord
-            followsWord = isWord
-            for (piece, size) in Self.pieces(character).enumerated() {
-                if opensLine || runs.last?.isBackwards != backwards || runs.last?.characters.count == Self.longestRun { open(backwards: backwards) }
-                let last = runs.count - 1
-                if startsWord, piece == 0 { runs[last].words.append(UInt8(runs[last].characters.count)) }
-                runs[last].characters.append(UInt8(size.bytes))
-                runs[last].units.append(UInt8(size.units))
-                byte += size.bytes
-                offset += size.units
-                runs[last].bytes = runs[last].bytes.lowerBound..<byte
-                runs[last].endsWithBreak = isBreak
-            }
-            if isBreak { opensLine = true }
-        }
-        reachLine()
-        if opensLine { open(backwards: false) }
-        self.runs = runs
+        runs = (try? answer.bytes()).flatMap(Self.decode) ?? [
+            Run(line: 0, joinsPrevious: false, isBackwards: false, bytes: 0..<0, offset: 0)
+        ]
     }
 
-    private static func pieces(_ character: Character) -> [(bytes: Int, units: Int)] {
-        let whole = (bytes: character.utf8.count, units: character.utf16.count)
-        guard whole.bytes > longestRun else { return [whole] }
-        var pieces: [(bytes: Int, units: Int)] = [(0, 0)]
-        for scalar in character.unicodeScalars {
-            let bytes = UTF8.width(scalar), last = pieces.count - 1
-            if pieces[last].bytes + bytes > longestRun {
-                pieces.append((bytes, UTF16.width(scalar)))
-            } else {
-                pieces[last] = (pieces[last].bytes + bytes, pieces[last].units + UTF16.width(scalar))
+    private typealias Direction = (Int, Range<Int>) -> Bool
+
+    private static func decode(_ data: [UInt8]) -> [Run]? {
+        var runs: [Run] = []
+        var cursor = 0
+        while cursor < data.count {
+            guard data.count - cursor >= 28 else { return nil }
+            let header = data.withUnsafeBytes { bytes in
+                (0..<7).map { Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: cursor + 4 * $0, as: UInt32.self))) }
             }
+            cursor += 28
+            let characters = header[5], words = header[6]
+            guard header[2] >= header[1], characters <= longestRun, words <= characters,
+                  2 * characters + words <= data.count - cursor else { return nil }
+            let charactersEnd = cursor + characters
+            let unitsEnd = charactersEnd + characters
+            let wordsEnd = unitsEnd + words
+            let flags = header[4]
+            runs.append(Run(
+                line: header[0], joinsPrevious: flags & 1 != 0, isBackwards: flags & 2 != 0,
+                bytes: header[1]..<header[2], characters: Array(data[cursor..<charactersEnd]),
+                words: Array(data[unitsEnd..<wordsEnd]), endsWithBreak: flags & 4 != 0,
+                offset: header[3], units: Array(data[charactersEnd..<unitsEnd])
+            ))
+            cursor = wordsEnd
         }
-        return pieces
+        return runs.isEmpty ? nil : runs
     }
 
     public func position(of offset: Int, line: Int? = nil) -> Position {

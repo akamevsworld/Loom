@@ -591,6 +591,64 @@ fn inline_image_uses_its_shaped_run_and_only_one_appearance_fade() {
 }
 
 #[test]
+fn a_tab_marker_is_drawn_by_the_lens_program_and_flat_without_transparency() {
+    use super::super::super as host;
+    use loom_render::drawing::{Command as SceneCommand, Scene, Shell, Step, TabLook};
+    use loom_render::list::Trust;
+    use loom_render::runtime::{Page, PageSurface, Size};
+    let hex = include_str!("../runtime/tests/fixtures/tab-group.txt").trim();
+    let data: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let mut measure = DesktopMeasurer::new(1.);
+    let surface = PageSurface {
+        viewport: Size { width: 440., height: 100. },
+        now: 0.,
+        ..PageSurface::default()
+    };
+    let page = Page::open_bytes(&data, Trust::App, &[], &[], surface, &mut measure).unwrap();
+    let snapshot = page.snapshot().unwrap();
+    let frame = Frame { x: 24., y: 14., width: 98., height: 40. };
+    let mut scene = Scene::default();
+    scene.commands.push(SceneCommand {
+        element: 0,
+        instance: 0,
+        step: Step::Fill {
+            shell: Shell { frame, radii: [20.; 4], smooth: true },
+            color: [0., 0., 0., 0.08],
+        },
+    });
+    let look = TabLook {
+        command: 0,
+        frame,
+        bar: Frame { x: 20., y: 10., width: 400., height: 48. },
+        size: [frame.width, frame.height],
+        optics: 0.,
+        lift: 0.,
+        opacity: 1.,
+        dark: false,
+        whole: false,
+    };
+    let mut drawn = |looks: &[TabLook], alpha, reduced| {
+        scene.tabs = looks.to_vec();
+        scene.set_reduced_transparency(reduced);
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        host::begin(rect(0., 0., 440., 100.), 1.);
+        let mut batch = Batch::new(DisplayList::default(), true);
+        let frame = RuntimeFrame { display: snapshot.display, resources: &Fixture::default() };
+        scene_batch::page(&mut batch, frame, &scene, Affine::IDENTITY, alpha).unwrap();
+        let built = host::end();
+        host::swap(&mut local);
+        let is_glass: Vec<_> = built.items().iter().map(|item| matches!(item.shape, Shape::Glass(_))).collect();
+        is_glass
+    };
+    assert_eq!(drawn(&[look], 1., false), [true]);
+    assert_eq!(drawn(&[TabLook { optics: 1., lift: 1., ..look }], 1., false), [true, true]);
+    assert_eq!(drawn(&[], 1., false), [false]);
+    assert_eq!(drawn(&[look], 1., true), [false]);
+    assert_eq!(drawn(&[look], 0.5, false), [false]);
+}
+
+#[test]
 fn flat_glass_respects_the_view_corners_and_force_blur_tint() {
     use loom_render::{glass::Panel, runtime::Theme};
     let _guard = media::tests::exclusive();
@@ -790,6 +848,7 @@ fn path_mask_keeps_child_fills_grouped_like_swift() {
     let build = |child_element: u32| {
         let mut scene = Scene::default();
         scene.masks.push(MaskOperand::Path {
+            trim: None,
             data: "M0 3C0 1.34314575 1.34314575 0 3 0L3 40C1.34314575 40 0 38.65685425 0 37Z".into(),
             outline: Vec::new(),
             stroke: 0.,
@@ -998,6 +1057,7 @@ fn moving_masked_fill_uses_a_mask_group() {
     let grouped = |layout: &PageLayout, element: u32| {
         let mut scene = Scene::default();
         scene.masks.push(MaskOperand::Path {
+            trim: None,
             data: "M0 0L16 0L16 16L0 16Z".into(),
             outline: Vec::new(),
             stroke: 0.,
@@ -1154,6 +1214,7 @@ fn bare_path_mask_fill_applies_canvas_alpha() {
     let bounds = Frame { x: 0., y: 0., width: 20., height: 20. };
     let mut scene = Scene::default();
     scene.masks.push(MaskOperand::Path {
+        trim: None,
         data: "M 2 2 L 18 2 L 18 18 L 2 18 Z".into(),
         outline: Vec::new(),
         stroke: 0.,
@@ -1348,6 +1409,81 @@ fn fractional_scene3d_control_draws_through_a_turned_layer() {
 }
 
 #[test]
+fn opaque_fill_masked_by_one_stroke_draws_the_clipped_path_directly() {
+    use super::super::super as host;
+    use loom_render::drawing::{Cap, Command as SceneCommand, Effect, Join, MaskKind, MaskOperand, Scene, Shell, Step};
+    use loom_render::runtime::PageLayout;
+    struct Layout(Option<PageLayout>);
+    impl loom_render::runtime::Bindings for Layout {
+        fn layout(&self) -> Option<&PageLayout> {
+            self.0.as_ref()
+        }
+    }
+    let bounds = Frame { x: 4., y: 3., width: 14., height: 14. };
+    let draw = |alpha, outline: Vec<f64>, element, layout| {
+        let mut scene = Scene::default();
+        scene.masks.push(MaskOperand::Path {
+            trim: None,
+            data: "M7 2.5L7 11.5M-2 7L16 7".into(),
+            stroke: 1.25,
+            outline,
+            cap: Cap::Round,
+            join: Join::Miter,
+            even_odd: false,
+        });
+        scene.commands.push(SceneCommand {
+            element: 0,
+            instance: 0,
+            step: Step::Group {
+                effect: Effect::Mask { kind: MaskKind::Path, bounds, stencil: u32::MAX, operand: 0 },
+                end: 2,
+            },
+        });
+        scene.commands.push(SceneCommand {
+            element,
+            instance: element,
+            step: Step::Fill {
+                shell: Shell { frame: bounds, radii: [0.; 4], smooth: false },
+                color: [1., 1., 1., alpha],
+            },
+        });
+        let display = Display::default();
+        let resources = Layout(layout);
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        host::begin(rect(0., 0., 30., 30.), 1.);
+        let mut batch = Batch::new(DisplayList::default(), false);
+        scene_batch::page(
+            &mut batch,
+            RuntimeFrame { display: &display, resources: &resources },
+            &scene,
+            Affine::IDENTITY,
+            1.,
+        )
+        .unwrap();
+        let built = host::end();
+        host::swap(&mut local);
+        built
+    };
+    let direct = draw(1., vec![], 0, None);
+    assert_eq!(direct.items().len(), 1);
+    assert_eq!(direct.items()[0].clip, rect(4., 3., 14., 14.));
+    assert!(matches!(direct.items()[0].shape, Shape::Path(_, Fill::Solid(_))));
+    assert!(matches!(draw(1., vec![1.25], 0, None).items()[0].shape, Shape::Path(..)));
+    let mut layout = PageLayout::default();
+    assert_eq!(layout.layout.tree.create_default(loom_render::Kind::Rect), 0);
+    assert!(!layout.is_bare_fill(0));
+    for grouped in [
+        draw(0.5, vec![], 0, None),
+        draw(1., vec![1., 2.], 0, None),
+        draw(1., vec![], 1, None),
+        draw(1., vec![], 0, Some(layout)),
+    ] {
+        assert!(grouped.items().iter().any(|item| matches!(item.shape, Shape::Group(..))));
+    }
+}
+
+#[test]
 fn picture_mask_tints_a_bare_fill_without_a_group_like_swift() {
     use super::super::super as host;
     use loom_render::drawing::{Command as SceneCommand, Effect, MaskKind, MaskOperand, Scene, Shell, Step};
@@ -1437,4 +1573,66 @@ fn picture_mask_tints_a_bare_fill_without_a_group_like_swift() {
     assert!(!layout.is_bare_fill(0));
     resources.1 = Some(layout);
     assert!(drawn(&resources, 0, bounds, 0., color, false).1 > 0);
+}
+
+#[test]
+fn built_in_shader_fills_draw_without_a_document_picture() {
+    use super::super::super as host;
+    use loom_render::drawing::{Command as SceneCommand, Scene, SceneShader, Shell, Step};
+    let frame = Frame { x: 2., y: 3., width: 20., height: 18. };
+    let mut scene = Scene::default();
+    let mut shader = SceneShader {
+        name: "meshGradient".into(),
+        arguments: [[0.; 4]; 8],
+        seconds: 0.,
+        moving: false,
+        blurs: Vec::new(),
+        starts: Vec::new(),
+        columns: 0,
+        textures: [None, None],
+        instances: None,
+        glyph_atlas: None,
+    };
+    shader.arguments[0] = [1., 0., 0., 1.];
+    shader.arguments[1] = [0., 0., 1., 1.];
+    scene.shaders.push(shader);
+    scene.commands.push(SceneCommand {
+        element: 0,
+        instance: 0,
+        step: Step::Shader { shell: Shell { frame, radii: [3.; 4], smooth: false }, shader: 0 },
+    });
+    let display = Display::default();
+    let paint = |scene: &Scene| {
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        host::begin(rect(0., 0., 64., 64.), 1.);
+        let mut batch = Batch::new(DisplayList::default(), false);
+        scene_batch::page(
+            &mut batch,
+            RuntimeFrame { display: &display, resources: &() },
+            scene,
+            Affine { tx: 4., ty: 5., ..Affine::IDENTITY },
+            0.5,
+        )
+        .unwrap();
+        let built = host::end();
+        host::swap(&mut local);
+        built
+    };
+    for name in ["gradient", "aurora", "meshGradient"] {
+        scene.shaders[0].name = name.into();
+        let built = paint(&scene);
+        assert_eq!(built.items().len(), 1, "{name}");
+        let Shape::Image(draw) = &built.items()[0].shape else { panic!("{name}") };
+        assert_eq!(draw.bounds, rect(6., 8., 20., 18.));
+        assert_eq!(draw.image, draw.bounds);
+        assert_eq!(f32::from(draw.radii.top_left), 3.);
+    }
+    scene.shaders[0].name = "blob".into();
+    assert!(paint(&scene).items().iter().any(|i| matches!(i.shape, Shape::Path(..))));
+    scene.shaders[0].name = "custom".into();
+    assert!(paint(&scene).items().is_empty());
+    scene.shaders[0].name = "meshGradient".into();
+    scene.shaders[0].instances = Some([].into());
+    assert!(paint(&scene).items().is_empty());
 }

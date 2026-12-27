@@ -2,11 +2,13 @@ mod border;
 #[cfg(test)]
 mod card_tests;
 #[cfg(test)]
+mod copy_tests;
+#[cfg(test)]
 mod shader_tests;
 mod places;
 mod slide;
 mod tree;
-pub(crate) use slide::slide;
+pub(crate) use slide::{inside, slide};
 use places::Change;
 use tree::{Place, Tree};
 use crate::{LoomBridgeAnswer, find, keep, with_page_snapshot};
@@ -75,6 +77,67 @@ impl Style {
     }
 }
 
+#[derive(Clone, Default)]
+enum PathRows {
+    #[default]
+    Empty,
+    Shared(std::sync::Arc<[[f64; 7]]>),
+    Owned(Vec<[f64; 7]>),
+}
+
+impl PathRows {
+    fn as_slice(&self) -> &[[f64; 7]] {
+        match self {
+            Self::Empty => &[],
+            Self::Shared(rows) => rows,
+            Self::Owned(rows) => rows,
+        }
+    }
+
+    fn as_ptr(&self) -> *const [f64; 7] {
+        self.as_slice().as_ptr()
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn push(&mut self, row: [f64; 7]) {
+        match self {
+            Self::Owned(rows) => rows.push(row),
+            Self::Shared(rows) => {
+                let mut owned = Vec::with_capacity(rows.len() + 1);
+                owned.extend_from_slice(rows);
+                owned.push(row);
+                *self = Self::Owned(owned);
+            }
+            Self::Empty => *self = Self::Owned(vec![row]),
+        }
+    }
+
+    fn extend<I: IntoIterator<Item = [f64; 7]>>(&mut self, iter: I) {
+        match self {
+            Self::Owned(rows) => rows.extend(iter),
+            Self::Shared(rows) => {
+                let mut owned = rows.to_vec();
+                owned.extend(iter);
+                *self = Self::Owned(owned);
+            }
+            Self::Empty => *self = Self::Owned(iter.into_iter().collect()),
+        }
+    }
+}
+
+impl PartialEq for PathRows {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Shared(a), Self::Shared(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+            _ => self.as_slice() == other.as_slice(),
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct Node {
     style: Style,
@@ -87,7 +150,7 @@ struct Node {
     rgba: Option<std::sync::Arc<[u8]>>,
     stops: Vec<[f64; 5]>,
     operands: Vec<f64>,
-    path: Vec<[f64; 7]>,
+    path: PathRows,
     pixels: Option<std::sync::Arc<loom_runtime::display::Pixels>>,
 }
 
@@ -117,7 +180,9 @@ struct Presenter {
     first_child: Map<(usize, u32), (usize, u64)>,
     by_place: Map<tree::Key, usize>,
     by_id: Map<u64, usize>,
-    inside: HashMap<u64, bool>,
+    inside: Map<u64, bool>,
+    inherited_look: Map<u32, Option<(u64, u16)>>,
+    look_trail: Vec<u32>,
 }
 
 fn recycle<K, V, S: Default>(map: &mut HashMap<K, V, S>) {
@@ -134,6 +199,10 @@ fn open() -> LoomBridgeAnswer {
 
 pub(crate) type Sink =
     extern "C" fn(usize, u32, u64, u64, u32, &Style, *const u8, usize, *const u64, usize) -> bool;
+
+fn send_style(sink: Sink, context: usize, event: u32, id: u64, style: &Style) -> bool {
+    sink(context, event, id, 0, 0, style, [].as_ptr(), 0, [].as_ptr(), 0)
+}
 
 fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
     let (bytes, length) = if let Some(rgb) = node.rgba.as_deref().filter(|_| event == 2) {
@@ -248,15 +317,33 @@ fn apply_uniform_span(
     }
 }
 
-fn mac_path(data: Outline<'_>) -> Option<Vec<[f64; 7]>> {
+const MAC_PATH_CACHE_SETS: usize = 64;
+const MAC_PATH_CACHE_MAX_BYTES: usize = 4096;
+
+struct CachedMacPath {
+    hash: u64,
+    text: Box<str>,
+    rows: Option<PathRows>,
+}
+
+#[derive(Default)]
+struct MacPathCache {
+    sets: Vec<[Option<CachedMacPath>; 2]>,
+    next: u64,
+}
+
+std::thread_local! {
+    static MAC_PATHS: std::cell::RefCell<MacPathCache> = std::cell::RefCell::new(MacPathCache::default());
+}
+
+fn build_mac_rows(verbs: &[u8], points: &[[f64; 2]], whole: bool) -> Option<Vec<[f64; 7]>> {
     use loom_vectors::path::{CLOSE, CUBIC, LINE, MOVE, QUAD};
-    let (path, whole) = data.prefix()?;
     if !whole {
         return Some(Vec::new());
     }
-    let mut rows = Vec::with_capacity(path.verbs.len());
-    let mut points = path.points.iter();
-    for verb in path.verbs {
+    let mut rows = Vec::with_capacity(verbs.len());
+    let mut points = points.iter();
+    for &verb in verbs {
         let count = match verb {
             MOVE | LINE => 1,
             QUAD => 2,
@@ -276,6 +363,61 @@ fn mac_path(data: Outline<'_>) -> Option<Vec<[f64; 7]>> {
         rows.push(row);
     }
     Some(rows)
+}
+
+fn mac_path_rows(data: Outline<'_>) -> Option<PathRows> {
+    if let Outline::Text(text) = data
+        && text.len() <= MAC_PATH_CACHE_MAX_BYTES
+    {
+        use std::hash::Hasher;
+        let mut hasher = loom_runtime::hashing::WordHasher::default();
+        hasher.write(text.as_bytes());
+        let hash = hasher.finish();
+        let set = (hash as usize) & (MAC_PATH_CACHE_SETS - 1);
+        return MAC_PATHS.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let MacPathCache { sets, next } = &mut *cache;
+            if sets.is_empty() {
+                *sets = (0..MAC_PATH_CACHE_SETS).map(|_| [None, None]).collect();
+            }
+            let pair = &mut sets[set];
+            if let Some(entry) = pair[0].as_ref().filter(|e| e.hash == hash && e.text.as_ref() == text) {
+                return entry.rows.clone();
+            }
+            if let Some(entry) = pair[1].as_ref().filter(|e| e.hash == hash && e.text.as_ref() == text) {
+                return entry.rows.clone();
+            }
+            let built = data
+                .with_prefix(build_mac_rows)
+                .flatten()
+                .map(|rows| {
+                    if rows.is_empty() {
+                        PathRows::Empty
+                    } else {
+                        PathRows::Shared(std::sync::Arc::from(rows))
+                    }
+                });
+            let way = if pair[0].is_none() {
+                0
+            } else if pair[1].is_none() {
+                1
+            } else {
+                let pick = ((*next >> set) & 1) as usize;
+                *next ^= 1_u64 << set;
+                pick
+            };
+            let entry = pair[way].insert(CachedMacPath { hash, text: text.into(), rows: built });
+            entry.rows.clone()
+        });
+    }
+    data.with_prefix(build_mac_rows).flatten().map(|rows| {
+        if rows.is_empty() { PathRows::Empty } else { PathRows::Owned(rows) }
+    })
+}
+
+#[cfg(test)]
+fn mac_path(data: Outline<'_>) -> Option<Vec<[f64; 7]>> {
+    mac_path_rows(data).map(|rows| rows.as_slice().to_vec())
 }
 
 fn read_shimmer_band(
@@ -457,6 +599,34 @@ impl Planes {
     }
 }
 
+const COPY_SHIFT: u32 = 32;
+const MOST_COPIES: u32 = (1 << 15) - 1;
+
+#[derive(Default)]
+struct Copies {
+    open: Vec<(usize, u32)>,
+    last: Option<(u32, usize, u32)>,
+}
+
+impl Copies {
+    fn at(&mut self, index: usize) -> u32 {
+        while self.open.last().is_some_and(|copy| copy.0 <= index) {
+            self.open.pop();
+        }
+        self.open.last().map_or(0, |copy| copy.1)
+    }
+
+    fn open(&mut self, element: u32, start: usize, end: usize) {
+        let outer = self.at(start);
+        let number = match self.last {
+            Some((same, stop, number)) if same == element && stop == start => number + 1,
+            _ => 1,
+        };
+        self.last = Some((element, end, number));
+        self.open.push((end, outer.wrapping_mul(1021).wrapping_add(number) & MOST_COPIES));
+    }
+}
+
 #[derive(Default)]
 struct Pins {
     known: HashMap<u32, Option<u32>>,
@@ -618,7 +788,6 @@ impl Presenter {
             width: size.width,
             height: size.height,
         };
-        let mut look = Vec::with_capacity(4096);
         let mut tree = std::mem::take(&mut self.spare);
         for (index, id) in roots(self.routes.len()).enumerate() {
             tree.add(id, Node::default(), self.previous.root(index));
@@ -645,6 +814,9 @@ impl Presenter {
         self.counts.clear();
         let mut near = tree.nodes.len();
         let mut all = std::mem::take(&mut self.by_place);
+        let mut inherited_look = std::mem::take(&mut self.inherited_look);
+        let mut look_trail = std::mem::take(&mut self.look_trail);
+        let mut copies = Copies::default();
         let mut reserve = |identity: u64, kind: u32| -> Option<(Place, u64)> {
             let ordinal = self.counts.entry((identity, kind)).or_insert(0);
             let key = (identity, kind, *ordinal);
@@ -690,10 +862,14 @@ impl Presenter {
             while groups.last().is_some_and(|p| p.0 == i) {
                 groups.pop();
             }
+            let copy = u64::from(copies.at(i)) << COPY_SHIFT;
             if i < painted || clip_borders.remove(&i) {
                 continue;
             }
-            let mut panel = None;
+            let mut panel = match cmd.step {
+                Step::Backdrop { shell, filter } if filter.plate.is_some() => Some(shell),
+                _ => None,
+            };
             if let Some(&end) = glass.get(&i) {
                 painted = end;
                 panel = scene.commands[i..end].iter().find_map(|c| match c.step {
@@ -759,8 +935,9 @@ impl Presenter {
                 groups.push((end, parent, plane));
             }
             let item = s.session.instances().get(cmd.instance as usize)?;
+            debug_assert_eq!(item.identity.0 >> COPY_SHIFT, 0);
             let mut node = Node {
-                identity: item.identity.0,
+                identity: item.identity.0 | copy,
                 instance: cmd.instance,
                 ..Node::default()
             };
@@ -1101,11 +1278,6 @@ impl Presenter {
                     if let Some(fade) = filter.fade {
                         let edge = fade.edge.min(shell.frame.height).max(0.);
                         style.args[3] = if fade.rises { -edge } else { edge };
-                    }
-                    if filter.plate.is_some() {
-                        node.operands.extend(filter.tone);
-                        node.operands.extend(filter.darken);
-                        node.operands.extend(filter.tint);
                     }
                 }
                 Step::Shade { shell, .. } if gradient_tracks.contains(&cmd.element) => {
@@ -1686,6 +1858,7 @@ impl Presenter {
                                 data,
                                 even_odd,
                                 outline,
+                                trim,
                                 stroke,
                                 cap,
                                 join,
@@ -1694,15 +1867,16 @@ impl Presenter {
                                 style.kind = 21;
                                 style.rect(bounds);
                                 style.flags = u32::from(*even_odd) << 1;
-                                if *stroke > 0. {
+                                if *stroke > 0. || trim.is_some() {
                                     style.flags |= 8 | (*cap as u32) << 4 | (*join as u32) << 6;
                                     style.radii = [1.; 4];
-                                    style.args = [*stroke, 0., 1., 0., 0., 0.];
+                                    let [start, end] = trim.unwrap_or([0., 1.]);
+                                    style.args = [*stroke, start, end, 0., 0., 0.];
                                 } else {
                                     style.flags |= 4;
                                     style.color = [1.; 4];
                                 }
-                                node.path = mac_path(Outline::Text(data))?;
+                                node.path = mac_path_rows(Outline::Text(data))?;
                                 if !outline.is_empty() {
                                     style.flags |= (*cap as u32) << 4 | (*join as u32) << 6;
                                     node.path.extend(outline.iter().map(|&width| [6., width, 0., 0., 0., 0., 0.]));
@@ -1765,7 +1939,15 @@ impl Presenter {
                                 node.operands.extend(stage);
                             }
                         }
-                        Effect::Replica { .. } | Effect::Shader { .. } => return None,
+                        Effect::Replica { transform: t, opacity } => {
+                            style.kind = 6;
+                            style.args = [t.a, t.b, t.c, t.d, t.tx, t.ty];
+                            style.flags = 64;
+                            style.color[3] = opacity;
+                            copies.open(cmd.element, i, stop as usize);
+                            shimmer_done.clear();
+                        }
+                        Effect::Shader { .. } => return None,
                         Effect::Mix(mode) => {
                             style.kind = 27;
                             node.name = match mode {
@@ -1836,15 +2018,16 @@ impl Presenter {
                                 width: (frame.width - pad.horizontal()).max(0.),
                                 height: (frame.height - pad.vertical()).max(0.),
                             }));
-                            let (label, spans) = match shown_letters {
+                            node.name = tree.labels.pop().unwrap_or_default();
+                            let spans = match shown_letters {
                                 Some((text, copy)) => {
                                     node.instance = crate::page::host::lettered(cmd.instance, copy)?;
                                     node.identity |= u64::from(copy) << 48;
-                                    (text.to_string(), Value::Null)
+                                    node.name.push_str(text);
+                                    Value::Null
                                 }
-                                None => s.layout.content(s.session, cmd.instance).ok()?,
+                                None => s.layout.content_into(s.session, cmd.instance, &mut node.name).ok()?,
                             };
-                            node.name = label;
                             let values = s.session.values();
                             let text = |key| match last(key) {
                                 Value::String(i) => values.string(i).unwrap_or(""),
@@ -1992,7 +2175,7 @@ impl Presenter {
                     stroke,
                 } => {
                     let data = scene.outline(path)?;
-                    node.path = mac_path(data)?;
+                    node.path = mac_path_rows(data)?;
                     style.kind = 20;
                     style.rect(snap_frame(frame));
                     style.flags =
@@ -2056,12 +2239,7 @@ impl Presenter {
             }
             if matches!(style.kind, 9..=13 | 29 | 40 | 41) {
                 style.args[5] = scale;
-                use std::hash::{DefaultHasher, Hash, Hasher};
-                let mut hasher = DefaultHasher::new();
-                crate::page::host::element_into(s.session, cmd.instance, &mut look)
-                    .map(|()| look.as_slice())
-                    .hash(&mut hasher);
-                node.look = hasher.finish();
+                node.look = crate::page::host::element_look(&s, cmd.instance, &mut inherited_look, &mut look_trail);
             }
             if let Some(panel) = gradient_clip {
                 let (place, id) = reserve(node.identity, style.kind)?;
@@ -2135,6 +2313,14 @@ impl Presenter {
         self.first_child = first_child;
         recycle(&mut all);
         self.by_place = all;
+        recycle(&mut inherited_look);
+        self.inherited_look = inherited_look;
+        if look_trail.capacity() > 512 {
+            look_trail = Vec::new();
+        } else {
+            look_trail.clear();
+        }
+        self.look_trail = look_trail;
         Some(tree)
     }
 }
@@ -2251,6 +2437,9 @@ fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option
             }
         }
         send(sink, ctx, 1, 0, &empty);
+        for id in gone {
+            send(sink, ctx, 4, id, &empty);
+        }
         for (id, n) in changes {
             send(sink, ctx, 2, id, n);
         }
@@ -2262,9 +2451,6 @@ fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option
         }
         for (id, n) in orders {
             send(sink, ctx, 3, id, n);
-        }
-        for id in gone {
-            send(sink, ctx, 4, id, &empty);
         }
         send(sink, ctx, 5, 0, &empty);
     }
@@ -2418,6 +2604,22 @@ fn content_below_and_above_natives_has_its_own_root_and_a_pattern_holds_its_pape
         assert_eq!([UPPER_ROOT - 1, UPPER_ROOT - 2].map(children), if roots[0] == 0 { [3, 2] } else { [0, 0] });
     }
     assert!(route(id.id, page, MOST_ROUTES, Some((whole, 0))).is_none());
+    assert!(crate::free(id.id) && crate::free(page));
+}
+
+#[test]
+fn named_materials_use_the_mac_surface_while_plain_and_variable_blur_keep_their_filters() {
+    extern "C" fn accept(_: usize, _: u32, _: u64, _: u64, _: u32, _: &Style, _: *const u8, _: usize, _: *const u64, _: usize) -> bool {
+        true
+    }
+    let page = crate::page::motion_tests::page("4c4f4f4d06000700076368616e676564086d6174657269616c09756c7472614461726b04626c7572086564676553697a650c7661726961626c65426c7572030102010402050200010101000000040200030a000380010b00038001570008000503000200030a000380010b00038001570008010308000200030a000380010b0003800157000802031405060000000003000102030000070000");
+    let id = open();
+    assert_eq!(present(id.id, page, 2., 0, accept), Some(1));
+    let state = find::<Mutex<Presenter>>(id.id).unwrap();
+    let state = state.lock().unwrap();
+    let kinds: Vec<_> = state.previous.nodes.iter().filter(|(id, _)| !is_root(*id)).map(|(_, node)| node.style.kind).collect();
+    assert_eq!(kinds, [40, 23, 23]);
+    drop(state);
     assert!(crate::free(id.id) && crate::free(page));
 }
 

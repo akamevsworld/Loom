@@ -29,6 +29,15 @@ fn sized(out: &mut Vec<u8>, bytes: &[u8], left: &mut usize) -> Result<()> {
     put(out, bytes, left)
 }
 
+pub(crate) fn encoded(values: Values<'_>, parts: &[Value]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut left = 1 << 20;
+    for &part in parts {
+        encode(values, part, &mut out, &mut left, 0)?;
+    }
+    Ok(out)
+}
+
 fn encode(
     values: Values<'_>,
     value: Value,
@@ -118,6 +127,7 @@ struct Known {
 }
 
 pub(crate) struct Waiting {
+    key: Vec<u8>,
     rows: HashMap<Vec<u8>, usize>,
     moved: Option<(InstanceId, NodeId)>,
 }
@@ -200,6 +210,39 @@ impl Identities {
         Ok(ids)
     }
 
+    pub(crate) fn resume_ranges(
+        next: u64,
+        prior: &[Instance],
+        ranges: &[std::ops::Range<u32>],
+        values: Values<'_>,
+        spare: Option<Self>,
+    ) -> Result<Self> {
+        let mut ids = spare.unwrap_or_else(|| Self::new(next));
+        ids.next = next;
+        let total: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+        ids.known.reserve(total);
+        let mut left = STATE_BYTES;
+        for range in ranges {
+            for i in &prior[range.start as usize..range.end as usize] {
+                let row = match i.row_key {
+                    Some(key) => {
+                        let start = ids.keys.len() as u32;
+                        encode(values, key, &mut ids.keys, &mut left, 0)?;
+                        Some((start, ids.keys.len() as u32))
+                    }
+                    None => None,
+                };
+                ids.known.push(Known {
+                    parent: i.parent.map(|p| (p, prior[p as usize].identity)),
+                    node: i.node,
+                    row,
+                    identity: i.identity,
+                });
+            }
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn next(&self) -> u64 {
         self.next
     }
@@ -231,6 +274,7 @@ impl Identities {
         let mut rows = HashMap::new();
         if self.indexed {
             return Waiting {
+                key: Vec::new(),
                 rows,
                 moved: Some((parent, node)),
             };
@@ -252,7 +296,7 @@ impl Identities {
                 }
             }
         }
-        Waiting { rows, moved: None }
+        Waiting { key: Vec::new(), rows, moved: None }
     }
 
     pub(crate) fn assign(
@@ -303,14 +347,16 @@ impl Identities {
 
 impl Waiting {
     pub(crate) fn claims(&mut self, ids: &Identities, key: Value, values: Values<'_>) -> bool {
-        let (mut row, mut left) = (Vec::new(), STATE_BYTES);
+        let row = &mut self.key;
+        row.clear();
+        let mut left = STATE_BYTES;
         if self.moved.is_none() && self.rows.is_empty()
-            || encode(values, key, &mut row, &mut left, 0).is_err()
+            || encode(values, key, row, &mut left, 0).is_err()
         {
             return false;
         }
         if let Some((parent, node)) = self.moved
-            && !self.rows.contains_key(&row)
+            && !self.rows.contains_key(row)
         {
             let address = Address {
                 parent: Some(parent),
@@ -325,7 +371,7 @@ impl Waiting {
                 });
             self.rows.insert(row.clone(), count);
         }
-        match self.rows.get_mut(&row) {
+        match self.rows.get_mut(row) {
             Some(count) if *count > 0 => {
                 *count -= 1;
                 true
@@ -368,6 +414,25 @@ mod tests {
             path.push(id);
         }
         all
+    }
+
+    #[test]
+    fn a_failed_key_leaves_the_next_waiting_claim_intact() {
+        let values = Values {
+            constants: &Constants::default(),
+            arena: &Arena::default(),
+        };
+        let ids = Identities::new(1);
+        let mut waiting = ids.waiting(InstanceId(1), NodeId(0));
+        let key = Value::Double(0.0);
+        let mut row = Vec::new();
+        let mut left = STATE_BYTES;
+        encode(values, key, &mut row, &mut left, 0).unwrap();
+        waiting.rows.insert(row, 2);
+        assert!(waiting.claims(&ids, key, values));
+        assert!(!waiting.claims(&ids, Value::Double(f64::NAN), values));
+        assert!(waiting.claims(&ids, Value::Double(-0.0), values));
+        assert!(!waiting.claims(&ids, key, values));
     }
 
     #[test]

@@ -21,13 +21,15 @@ pub struct ImageAsset {
 #[derive(Default)]
 pub struct PageImages {
     revision: Option<(Revision, Affine)>,
+    session: Option<u64>,
+    has_segments: bool,
     instances: Vec<(u32, Option<usize>)>,
     drawings: Vec<ImageDrawing>,
     inline: Option<Vec<ImageRequest<'static>>>,
     assets: Vec<Option<ImageAsset>>,
     pub(crate) masks: std::collections::BTreeMap<u32, ImageAsset>,
     pub(crate) arts: Vec<Option<ImageAsset>>,
-    pub(crate) segment_icons: std::collections::BTreeMap<(u32, usize, usize), ImageAsset>,
+    pub(crate) segment_icons: std::collections::BTreeMap<(u32, usize), ImageAsset>,
 }
 
 impl PageImages {
@@ -93,6 +95,16 @@ impl PageImages {
         self.segment_icons.clear();
         self.masks.clear();
         self.arts.clear();
+        if self.session != Some(snapshot.session_id) {
+            self.session = Some(snapshot.session_id);
+            self.has_segments = snapshot
+                .session
+                .document()
+                .tree
+                .nodes
+                .iter()
+                .any(|node| node.kind == crate::Kind::Segments as u8);
+        }
         if let Some(scene) = snapshot.display.drawing() {
             total += scene.arts.len();
             if total > MAX_COMMANDS {
@@ -116,10 +128,12 @@ impl PageImages {
                     inline_emoji: false,
                     original_colors: false,
                     asked: None,
+                    optional: false,
                 };
                 self.arts.push(resolve(&mut request, None)?);
             }
-            for command in &scene.commands {
+            if !scene.masks.is_empty() || self.has_segments {
+                for command in &scene.commands {
                 use loom_runtime::display::{Effect, MaskOperand, Step};
                 if let Step::Group { effect: Effect::Mask { bounds, operand, .. }, .. } = command.step
                     && let MaskOperand::Image { name, slice, .. } = scene.masks.get(operand as usize).ok_or(Error::Index)?
@@ -146,6 +160,7 @@ impl PageImages {
                         inline_emoji: false,
                         original_colors: true,
                         asked: None,
+                        optional: false,
                     };
                     if let Some(asset) = resolve(&mut request, None)? {
                         self.masks.insert(operand, asset);
@@ -165,41 +180,41 @@ impl PageImages {
                     continue;
                 };
                 let color = |token| crate::runtime::packed(snapshot.layout.theme.token(token), 1.);
-                for (tab, icons) in titles.icons.iter().enumerate() {
-                    for (index, name) in icons.iter().enumerate() {
-                        total += 1;
-                        if total > MAX_COMMANDS {
-                            return Err(Error::Limit);
-                        }
-                        let mut request = ImageRequest {
-                            identity: Default::default(),
-                            name: name.as_str().into(),
-                            shape: crate::list::BoxShape {
-                                frame: crate::Frame {
-                                    width: 18.,
-                                    height: 18.,
-                                    ..Default::default()
-                                },
+                let icons = scene.segment_icons(snapshot.layout, command.element);
+                for (index, icon) in icons.iter().enumerate() {
+                    total += 1;
+                    if total > MAX_COMMANDS {
+                        return Err(Error::Limit);
+                    }
+                    let mut request = ImageRequest {
+                        identity: Default::default(),
+                        name: icon.name.as_str().into(),
+                        shape: crate::list::BoxShape {
+                            frame: crate::Frame {
+                                width: 18.,
+                                height: 18.,
                                 ..Default::default()
                             },
-                            placement: crate::placement::Placement::Fit,
-                            sampling: Default::default(),
-                            mode: "fit".into(),
-                            tint_rgba: None,
-                            current_rgba: color(if titles.white { "white" } else { "text" }),
-                            accent_rgba: color("accent"),
-                            tint: loom_runtime::model::Value::Null,
-                            symbol: loom_runtime::model::Value::Null,
-                            grayscale: false,
-                            inline_emoji: false,
-                            original_colors: false,
-                            asked: None,
-                        };
-                        if let Some(asset) = resolve(&mut request, None)? {
-                            self.segment_icons
-                                .insert((command.element, tab, index), asset);
-                        }
+                            ..Default::default()
+                        },
+                        placement: crate::placement::Placement::Fit,
+                        sampling: Default::default(),
+                        mode: "fit".into(),
+                        tint_rgba: None,
+                        current_rgba: color(if titles.white { "white" } else { "text" }),
+                        accent_rgba: color("accent"),
+                        tint: loom_runtime::model::Value::Null,
+                        symbol: loom_runtime::model::Value::Null,
+                        grayscale: false,
+                        inline_emoji: false,
+                        original_colors: false,
+                        asked: None,
+                        optional: false,
+                    };
+                    if let Some(asset) = resolve(&mut request, None)? {
+                        self.segment_icons.insert((command.element, index), asset);
                     }
+                }
                 }
             }
         }

@@ -637,6 +637,11 @@ fn focused_editor_draws_preedit_without_committing_and_restarts_the_clock() {
         .unwrap();
     assert_eq!(label.text, "文字");
     assert_eq!(view.layout.content(view.session, instance).unwrap().0, "ab");
+    let mut buffer = String::from("previous value");
+    let storage = buffer.as_ptr();
+    view.layout.content_into(view.session, instance, &mut buffer).unwrap();
+    assert_eq!(buffer, "ab");
+    assert_eq!(buffer.as_ptr(), storage);
     let edit = TextEdit::new("ab", 0, false);
     surface.now = 1.1;
     let (view, _) = page
@@ -810,4 +815,126 @@ fn a_dragged_pager_shows_the_neighbor_and_glides_back_when_it_is_let_go() {
     assert!(x > 0. && x < 160., "{x}");
     assert!(!page.step(&[], &[], time(6.), &mut host).unwrap().moves_on);
     assert_eq!(place(&page).1, 0.);
+}
+
+#[test]
+fn a_field_is_as_high_as_the_lines_typed_in_it() {
+    use loom_runtime::{layout::tree::Kind, model::SlotId, session::{EvaluatedProperty, Input, Session}};
+
+    struct Lines;
+    impl AccessHost for Lines {}
+    impl TextHost for Lines {
+        fn text(&mut self, item: TextItem<'_>, width: f64) -> TextAnswer {
+            let limit = if item.line_limit > 0 { item.line_limit as usize } else { usize::MAX };
+            let height = item.text.lines().count().min(limit) as f64 * 16.;
+            TextAnswer { size: Size { width, height }, reusable: true }
+        }
+        fn image(&mut self, _: &str) -> Size {
+            Size::default()
+        }
+        fn field_prompt(&mut self, item: TextItem<'_>, width: f64, _: &Session<'_>, _: &[EvaluatedProperty]) -> Option<TextAnswer> {
+            Some(self.text(item, width))
+        }
+    }
+    let hex = "4c4f4f4d04000900056472616674074d65737361676505410a420a4305486f75727302310a020a68084f6e65206c696e65076c656164696e67000101050000000005090003210005022502001b00030a00090004210005032502001b0003049700030000090005210005042502001b00030aa6000505af000506000900022100050725020000000002010003000200050804000102030400000700";
+    let data: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let mut surface = surface();
+    surface.viewport.height = 600.;
+    let mut page = Page::open_bytes(&data, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    for (draft, heights) in [
+        ("", [28., 60., 60., 28.]),
+        ("a\nb\nc", [60., 60., 92., 28.]),
+        ("1\n2\n3\n4\n5\n6\n7", [92., 60., 92., 28.]),
+        ("a", [28., 60., 60., 28.]),
+        ("a\n\n", [60., 60., 92., 28.]),
+    ] {
+        let event = Event::Set(SlotId(0), Input::Text(draft));
+        let view = page.step(&[event], &[], surface, &mut Lines).unwrap();
+        let nodes = &view.layout.layout.tree.nodes;
+        let shown: Vec<_> = nodes.iter().filter(|n| n.kind == Kind::TextField).map(|n| n.frame.height).collect();
+        assert_eq!(shown, heights, "{draft:?}");
+    }
+}
+
+#[test]
+fn scene_only_skips_flat_display_and_materializes_layers_on_demand() {
+    let hex = "4c4f4f4d040004000470616765072366663030303008696e66696e697479000101030000000007110003110005020a0003140b000314000200020d0005030f0005030100110003110005020a0003140b000314000200020d0005030f0005030102110003110005020a0003140b000314000200020d0005030f00050301041e0002c00002250200030103050600000700";
+    let data: Vec<_> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let mut host = Host::default();
+    let mut full = Page::open_owned_with_environment(&data, Trust::App, &[], &[], Default::default(), surface(), &mut host).unwrap();
+    let mut scene_only = Page::open_scene_only_with_environment(&data, Trust::App, &[], &[], Default::default(), surface(), &mut host).unwrap();
+    assert!(scene_only.snapshot().unwrap().display.layers.is_empty());
+    assert!(scene_only.snapshot().unwrap().display.drawing().is_some());
+    scene_only.ensure_display().unwrap();
+    assert!(scene_only.snapshot().unwrap().display.drawing().is_some());
+    assert_eq!(
+        scene_only.snapshot().unwrap().display.layers,
+        full.snapshot().unwrap().display.layers
+    );
+    assert_eq!(
+        scene_only.snapshot().unwrap().display.ops,
+        full.snapshot().unwrap().display.ops
+    );
+    let instance = (0..scene_only.snapshot().unwrap().session.instances().len())
+        .find(|&at| {
+            let s = scene_only.snapshot().unwrap();
+            s.layout.element(at).is_some_and(|e| s.layout.layout.tree.n(e).kind == loom_runtime::layout::tree::Kind::HScroll)
+        })
+        .unwrap() as u32;
+    let time = |now| Surface { now, ..surface() };
+    full.step(&[], &[Scroll { instance, distance: 160. }], time(1.), &mut host).unwrap();
+    scene_only.step(&[], &[Scroll { instance, distance: 160. }], time(1.), &mut host).unwrap();
+    assert!(scene_only.snapshot().unwrap().display.layers.is_empty());
+    full.step(&[], &[Scroll { instance, distance: -160. }], time(2.), &mut host).unwrap();
+    scene_only.step(&[], &[Scroll { instance, distance: -160. }], time(2.), &mut host).unwrap();
+    assert_eq!(scene_only.slide_targets(), full.slide_targets());
+    scene_only.ensure_display().unwrap();
+    assert_eq!(
+        scene_only.snapshot().unwrap().display.layers,
+        full.snapshot().unwrap().display.layers
+    );
+    assert_eq!(
+        scene_only.snapshot().unwrap().display.ops,
+        full.snapshot().unwrap().display.ops
+    );
+}
+
+#[test]
+fn open_hosted_applies_insets_wallpaper_and_native_loops_in_one_present() {
+    let hex = "4c4f4f4d040004000470616765072366663030303008696e66696e697479000101030000000007110003110005020a0003140b000314000200020d0005030f0005030100110003110005020a0003140b000314000200020d0005030f0005030102110003110005020a0003140b000314000200020d0005030f00050301041e0002c00002250200030103050600000700";
+    let data: Vec<_> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let backdrop = (loom_runtime::display::HostWallpaper::Color([0.1, 0.2, 0.3, 1.0]), 3);
+    let mut host = Host::default();
+    let mut two_step = Page::open_scene_only_with_environment(&data, Trust::App, &[], &[], Default::default(), surface(), &mut host).unwrap();
+    two_step.set_native_loops();
+    two_step.set_host_insets(Some([48., 32.])).unwrap();
+    two_step.set_wallpaper(backdrop.0.clone(), backdrop.1);
+    two_step.step(&[], &[], surface(), &mut host).unwrap();
+
+    let mut one_step = Page::open_hosted_with_environment(
+        &data,
+        Trust::App,
+        &[],
+        &[],
+        Default::default(),
+        surface(),
+        Some([48., 32.]),
+        backdrop,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(one_step.snapshot().unwrap().revision, 1);
+    one_step.ensure_display().unwrap();
+    two_step.ensure_display().unwrap();
+    assert_eq!(
+        one_step.snapshot().unwrap().display.layers,
+        two_step.snapshot().unwrap().display.layers
+    );
+    assert_eq!(
+        one_step.snapshot().unwrap().display.ops,
+        two_step.snapshot().unwrap().display.ops
+    );
 }

@@ -15,6 +15,7 @@ struct Travel {
 
 #[derive(Default)]
 pub(crate) struct Matches {
+    pub(super) matches_views: bool,
     ids: Map<u32, Arc<str>>,
     shown: Map<u32, Frame>,
     radii: Map<u32, [f64; 4]>,
@@ -27,6 +28,10 @@ pub(crate) struct Matches {
 }
 
 impl Matches {
+    pub fn set_matches_views(&mut self, matches_views: bool) {
+        self.matches_views = matches_views;
+    }
+
     pub fn name(&mut self, e: u32, id: &str) {
         if id.is_empty() && self.ids.is_empty() {
             return;

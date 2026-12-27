@@ -1,7 +1,16 @@
 use super::frame::Writer;
-use loom_runtime::{layout::tree::Kind, page::Snapshot, session::Session};
+use loom_runtime::{
+    controls::step_slider::StepSlider,
+    hashing::{Map, WordHasher},
+    layout::tree::Kind,
+    model::Value,
+    page::Snapshot,
+    session::Session,
+    values::Values,
+};
 use std::{
     collections::BTreeMap,
+    hash::Hasher,
     sync::{Mutex, PoisonError},
 };
 
@@ -19,10 +28,165 @@ const SHOWN_LETTERS: u32 = 1 << 31;
 const COPY_SHIFT: u32 = 24;
 const TEXT_KEY: u16 = 0;
 const INK_KEY: u16 = 18;
+const VALUE_KEY: u16 = 30;
 const KEYFRAMES_KEY: u16 = 72;
+const POSITION_KEY: u16 = 193;
 const OWN_TEXT: [u16; 5] = [TEXT_KEY, 37, 67, 125, 244];
 
-const INHERITED: [u16; 9] = [18, 24, 25, 26, 53, 107, 108, 172, 256];
+fn is_inherited(key: u16) -> bool {
+    matches!(key, 18 | 24 | 25 | 26 | 53 | 107 | 108 | 172 | 256)
+}
+
+fn hash_value(values: Values<'_>, value: Value, depth: usize, h: &mut WordHasher) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    match value {
+        Value::Null => h.write_u8(0),
+        Value::Bool(b) => h.write_u8(if b { 2 } else { 1 }),
+        Value::Int(n) => {
+            h.write_u8(3);
+            h.write_u64(n as u64);
+        }
+        Value::Double(n) => {
+            h.write_u8(4);
+            h.write_u64(n.to_bits());
+        }
+        Value::String(id) => {
+            h.write_u8(5);
+            h.write(values.string(id).ok()?.as_bytes());
+        }
+        Value::List(range) => {
+            let items = values.list(range).ok()?;
+            h.write_u8(6);
+            h.write_usize(items.len());
+            for &item in items {
+                hash_value(values, item, depth + 1, h)?;
+            }
+        }
+        Value::Record(id) => {
+            let (keys, items) = values.record(id).ok()?;
+            h.write_u8(7);
+            h.write_usize(keys.len());
+            for (&key, &item) in keys.iter().zip(items) {
+                h.write(values.string(key).ok()?.as_bytes());
+                hash_value(values, item, depth + 1, h)?;
+            }
+        }
+        Value::Spans(id) => {
+            let spans = values.spans(id).ok()?;
+            h.write_u8(8);
+            h.write(values.string(spans.text).ok()?.as_bytes());
+            h.write_u8(spans.plain as u8);
+            h.write_usize(spans.runs.len());
+            for run in spans.runs {
+                h.write_u32(run.location);
+                h.write_u32(run.length);
+                hash_value(values, run.attributes, depth + 1, h)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn inherited_hash(
+    page: &Session<'_>,
+    start: Option<u32>,
+    cache: &mut Map<u32, Option<(u64, u16)>>,
+    trail: &mut Vec<u32>,
+) -> Option<u64> {
+    trail.clear();
+    let mut next = start;
+    let (mut base, mut depth) = (0u64, 0u16);
+    while let Some(at) = next {
+        if let Some(&known) = cache.get(&at) {
+            let (hash, known_depth) = known?;
+            if usize::from(known_depth) + trail.len() > 511 {
+                return None;
+            }
+            (base, depth) = (hash, known_depth);
+            break;
+        }
+        if trail.len() >= 511 {
+            return None;
+        }
+        trail.push(at);
+        next = page.instances().get(at as usize)?.parent;
+    }
+    for &at in trail.iter().rev() {
+        let item = page.instances().get(at as usize)?;
+        let props = item.properties.slice(page.properties())?;
+        depth += 1;
+        let mut h = WordHasher::default();
+        let mut count = 0u32;
+        for p in props {
+            if p.action.is_none() && is_inherited(p.key) {
+                if count == 0 {
+                    h.write_u8(item.kind);
+                }
+                count += 1;
+                h.write_u16(p.key);
+                if hash_value(page.values(), p.value, 0, &mut h).is_none() {
+                    cache.insert(at, None);
+                    return None;
+                }
+            }
+        }
+        if count > 0 {
+            h.write_u32(count);
+            h.write_u64(base);
+            base = h.finish().max(1);
+        }
+        cache.insert(at, Some((base, depth)));
+    }
+    Some(base)
+}
+
+pub(crate) fn element_look(
+    page: &Snapshot<'_, '_>,
+    instance: u32,
+    inherited: &mut Map<u32, Option<(u64, u16)>>,
+    trail: &mut Vec<u32>,
+) -> u64 {
+    let mut h = WordHasher::default();
+    let ok = (|| -> Option<()> {
+        let item = page.session.instances().get(instance as usize)?;
+        let is_drawn_still = matches!(Kind::from_code(item.kind), Some(Kind::Text | Kind::Image));
+        h.write_u8(item.kind);
+        let mut count = 0u32;
+        for p in item.properties.slice(page.session.properties())? {
+            if p.action.is_none() && !(is_drawn_still && p.key == KEYFRAMES_KEY) {
+                count += 1;
+                h.write_u16(p.key);
+                hash_value(page.session.values(), p.value, 0, &mut h)?;
+            }
+        }
+        match Kind::from_code(item.kind) {
+            Some(Kind::Segments) => {
+                let element = page.layout.element(instance as usize)?;
+                if let Some(p) = page.display.drawing().and_then(|s| s.moved_selection(page.layout, element)) {
+                    count += 1;
+                    h.write_u16(POSITION_KEY);
+                    hash_value(page.session.values(), Value::Double(p), 0, &mut h)?;
+                }
+            }
+            Some(Kind::StepSlider) => {
+                if let Some(p) = page.display.thumb(item.identity) {
+                    count += 1;
+                    h.write_u16(VALUE_KEY);
+                    hash_value(page.session.values(), Value::Int(StepSlider::index(p, usize::MAX) as i64), 0, &mut h)?;
+                }
+            }
+            _ => {}
+        }
+        h.write_u32(count);
+        let ancestors = inherited_hash(page.session, item.parent, inherited, trail)?;
+        h.write_u64(ancestors);
+        Some(())
+    })();
+    h.write_u8(u8::from(ok.is_some()));
+    h.finish().max(1)
+}
 
 static ANSWERS: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
@@ -66,10 +230,8 @@ pub(crate) fn answer(request: u64, bytes: Option<&[u8]>) -> bool {
     true
 }
 
-pub(crate) fn element(page: &Session<'_>, instance: u32) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(512);
-    element_into(page, instance, &mut bytes)?;
-    Some(bytes)
+pub(crate) fn append_element(page: &Session<'_>, instance: u32, bytes: &mut Vec<u8>) -> Option<()> {
+    append_rows(page, instance, None, None, bytes)
 }
 
 pub(crate) fn lettered(instance: u32, copy: u8) -> Option<u32> {
@@ -77,67 +239,117 @@ pub(crate) fn lettered(instance: u32, copy: u8) -> Option<u32> {
 }
 
 pub(crate) fn shown_element(page: &Snapshot<'_, '_>, instance: u32) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(512);
+    shown_element_into(page, instance, &mut bytes)?;
+    Some(bytes)
+}
+
+pub(crate) fn shown_element_into(
+    page: &Snapshot<'_, '_>,
+    instance: u32,
+    bytes: &mut Vec<u8>,
+) -> Option<()> {
     if instance & SHOWN_LETTERS == 0 {
-        return element(page.session, instance);
+        return element_into(page, instance, bytes);
     }
     let copy = (instance & !SHOWN_LETTERS) >> COPY_SHIFT;
     let instance = instance & ((1 << COPY_SHIFT) - 1);
     let letters = page.layout.letters(page.layout.element(instance as usize)?)?;
     let color = if copy == 0 { None } else { Some(&*letters.color.as_ref()?.0) };
-    let mut bytes = Vec::with_capacity(512);
-    rows_into(page.session, instance, Some((&letters.text, color)), &mut bytes)?;
-    Some(bytes)
+    bytes.clear();
+    append_rows(page.session, instance, Some((&letters.text, color)), None, bytes)
 }
 
-pub(crate) fn element_into(page: &Session<'_>, instance: u32, bytes: &mut Vec<u8>) -> Option<()> {
-    rows_into(page, instance, None, bytes)
+pub(crate) fn element_into(page: &Snapshot<'_, '_>, instance: u32, bytes: &mut Vec<u8>) -> Option<()> {
+    let item = page.session.instances().get(instance as usize)?;
+    let moved = match Kind::from_code(item.kind) {
+        Some(Kind::Segments) => {
+            let element = page.layout.element(instance as usize)?;
+            let position = page.display.drawing().and_then(|s| s.moved_selection(page.layout, element));
+            position.map(|p| (POSITION_KEY, Value::Double(p)))
+        }
+        Some(Kind::StepSlider) => {
+            let place = page.display.thumb(item.identity);
+            place.map(|p| (VALUE_KEY, Value::Int(StepSlider::index(p, usize::MAX) as i64)))
+        }
+        _ => None,
+    };
+    bytes.clear();
+    append_rows(page.session, instance, None, moved, bytes)
 }
 
-fn rows_into(page: &Session<'_>, instance: u32, letters: Option<(&str, Option<&str>)>, bytes: &mut Vec<u8>) -> Option<()> {
+fn append_rows(
+    page: &Session<'_>,
+    instance: u32,
+    letters: Option<(&str, Option<&str>)>,
+    moved: Option<(u16, Value)>,
+    bytes: &mut Vec<u8>,
+) -> Option<()> {
     let replaced = |key: u16| {
         letters.is_some_and(|(_, color)| OWN_TEXT.contains(&key) || key == INK_KEY && color.is_some())
     };
     let shown = letters.map_or([None, None], |(text, color)| [Some((TEXT_KEY, text)), color.map(|color| (INK_KEY, color))]);
-    bytes.clear();
     let mut w = Writer(std::mem::take(bytes));
-    let mut next = Some(instance);
-    let mut depth = 0;
-    while let Some(at) = next {
-        depth += 1;
-        if depth > 512 {
-            return None;
+    let result = (|| -> Option<()> {
+        let mut next = Some(instance);
+        let mut depth = 0;
+        while let Some(at) = next {
+            depth += 1;
+            if depth > 512 {
+                return None;
+            }
+            let item = page.instances().get(at as usize)?;
+            let own = at == instance;
+            let is_drawn_still = matches!(Kind::from_code(item.kind), Some(Kind::Text | Kind::Image));
+            let slice = item.properties.slice(page.properties())?;
+            next = item.parent;
+            let mut count = 0u32;
+            let mut count_pos = 0usize;
+            if own {
+                w.byte(item.kind)?;
+                count_pos = w.0.len();
+                w.u32(0)?;
+                for p in slice {
+                    if p.action.is_none() && !replaced(p.key) && !(is_drawn_still && p.key == KEYFRAMES_KEY) {
+                        count = count.checked_add(1)?;
+                        w.put(&p.key.to_le_bytes())?;
+                        w.value(page.values(), p.value, 0)?;
+                    }
+                }
+                for (key, text) in shown.into_iter().flatten() {
+                    count = count.checked_add(1)?;
+                    w.put(&key.to_le_bytes())?;
+                    w.byte(5)?;
+                    w.string(text)?;
+                }
+                if let Some((key, value)) = moved {
+                    count = count.checked_add(1)?;
+                    w.put(&key.to_le_bytes())?;
+                    w.value(page.values(), value, 0)?;
+                }
+                w.0[count_pos..count_pos + 4].copy_from_slice(&count.to_le_bytes());
+            } else {
+                for p in slice {
+                    if p.action.is_none() && is_inherited(p.key) {
+                        if count == 0 {
+                            w.byte(item.kind)?;
+                            count_pos = w.0.len();
+                            w.u32(0)?;
+                        }
+                        count = count.checked_add(1)?;
+                        w.put(&p.key.to_le_bytes())?;
+                        w.value(page.values(), p.value, 0)?;
+                    }
+                }
+                if count > 0 {
+                    w.0[count_pos..count_pos + 4].copy_from_slice(&count.to_le_bytes());
+                }
+            }
         }
-        let item = page.instances().get(at as usize)?;
-        let own = at == instance;
-        let is_drawn_still = matches!(Kind::from_code(item.kind), Some(Kind::Text | Kind::Image));
-        let props = item
-            .properties
-            .slice(page.properties())?
-            .iter()
-            .filter(|p| {
-                p.action.is_none()
-                    && if own { !replaced(p.key) && !(is_drawn_still && p.key == KEYFRAMES_KEY) } else { INHERITED.contains(&p.key) }
-            });
-        let shown = shown.into_iter().flatten().filter(|_| own);
-        let count = props.clone().count() + shown.clone().count();
-        next = item.parent;
-        if !own && count == 0 {
-            continue;
-        }
-        w.byte(item.kind)?;
-        w.count(count)?;
-        for p in props {
-            w.put(&p.key.to_le_bytes())?;
-            w.value(page.values(), p.value, 0)?;
-        }
-        for (key, text) in shown {
-            w.put(&key.to_le_bytes())?;
-            w.byte(5)?;
-            w.string(text)?;
-        }
-    }
+        Some(())
+    })();
     *bytes = w.0;
-    Some(())
+    result
 }
 
 pub(crate) fn named(name: &str) -> Option<Vec<u8>> {
@@ -146,19 +358,23 @@ pub(crate) fn named(name: &str) -> Option<Vec<u8>> {
     Some(w.0)
 }
 
-pub(crate) fn title(title: &str, size: f32) -> Option<Vec<u8>> {
-    let mut w = Writer(Vec::with_capacity(64));
-    w.byte(3)?;
-    w.count(3)?;
-    for (key, text) in [(0u16, title), (26, "medium")] {
-        w.put(&key.to_le_bytes())?;
-        w.byte(5)?;
-        w.string(text)?;
-    }
-    w.put(&25u16.to_le_bytes())?;
-    w.byte(4)?;
-    w.floats(&[size.into()])?;
-    Some(w.0)
+pub(crate) fn append_title(title: &str, size: f32, weight: Option<&str>, bytes: &mut Vec<u8>) -> Option<()> {
+    let mut w = Writer(std::mem::take(bytes));
+    let result = (|| -> Option<()> {
+        w.byte(3)?;
+        w.count(2 + usize::from(weight.is_some()))?;
+        for (key, text) in [Some((0u16, title)), weight.map(|name| (26, name))].into_iter().flatten() {
+            w.put(&key.to_le_bytes())?;
+            w.byte(5)?;
+            w.string(text)?;
+        }
+        w.put(&25u16.to_le_bytes())?;
+        w.byte(4)?;
+        w.floats(&[size.into()])?;
+        Some(())
+    })();
+    *bytes = w.0;
+    result
 }
 
 #[cfg(test)]
@@ -190,7 +406,7 @@ pub(crate) mod tests {
         }
         w.byte(6).unwrap();
         w.count(2).unwrap();
-        for side in [40., 16.] {
+        for side in [if host == 4 { 8. } else { 40. }, 16.] {
             w.byte(4).unwrap();
             w.floats(&[side]).unwrap();
         }
@@ -260,7 +476,24 @@ pub(crate) mod tests {
         assert!(ASKED.load(Ordering::Relaxed) > 0);
         assert_eq!(REFUSED.load(Ordering::Relaxed), 0);
         assert!(super::super::motion(page.id).length >= 9);
-        assert!(super::super::element(page.id, 0).length > 0);
+        let expected = super::super::element(page.id, 0);
+        assert!(expected.length > 0);
+        let expected_bytes = (*crate::find::<Vec<u8>>(expected.id).unwrap()).clone();
+        assert!(crate::free(expected.id));
+        let mut inline = vec![0u8; expected_bytes.len() + 16];
+        let fast = super::super::element_into(page.id, 0, &mut inline);
+        assert_eq!(fast.state, crate::DONE);
+        assert_eq!(fast.id, 0);
+        assert_eq!(fast.length, expected_bytes.len());
+        assert_eq!(&inline[..fast.length], expected_bytes.as_slice());
+        let mut tiny = [0u8; 2];
+        let spilled = super::super::element_into(page.id, 0, &mut tiny);
+        assert_eq!(spilled.state, crate::DONE);
+        assert_ne!(spilled.id, 0);
+        assert_eq!(spilled.length, expected_bytes.len());
+        assert_eq!(*crate::find::<Vec<u8>>(spilled.id).unwrap(), expected_bytes);
+        assert!(crate::free(spilled.id));
+        assert_eq!(super::super::element_into(page.id, u32::MAX, &mut inline).state, crate::REFUSED);
         assert_eq!(super::super::element(page.id, u32::MAX).state, crate::REFUSED);
         assert!(crate::free(page.id));
         assert_eq!(open(2).state, crate::REFUSED);
@@ -310,5 +543,238 @@ pub(crate) mod tests {
             assert_eq!(text.as_deref(), Some(shown));
             assert!(crate::free(page));
         }
+    }
+
+    static REQUESTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    extern "C" fn titles(host: u64, kind: u32, request: u64, length: usize) {
+        if kind == TEXT {
+            let question = crate::find::<Vec<u8>>(request).unwrap();
+            REQUESTS.lock().unwrap().push(question.to_vec());
+        }
+        native(host, kind, request, length);
+    }
+
+    fn touch(kind: i64, x: f64, y: f64, end: &[Option<bool>]) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.byte(6).unwrap();
+        w.count(3 + end.len()).unwrap();
+        w.byte(3).unwrap();
+        w.put(&kind.to_le_bytes()).unwrap();
+        for side in [x, y] {
+            w.byte(4).unwrap();
+            w.floats(&[side]).unwrap();
+        }
+        for part in end {
+            w.byte(part.map_or(0, |on| 1 + u8::from(on))).unwrap();
+        }
+        w.0
+    }
+
+    fn send(page: u64, input: &[u8]) {
+        let mut w = Writer(b"LPI1".to_vec());
+        w.byte(6).unwrap();
+        w.count(4).unwrap();
+        w.put(&opening()[9..78]).unwrap();
+        w.byte(6).unwrap();
+        w.count(0).unwrap();
+        w.byte(6).unwrap();
+        w.count(3).unwrap();
+        for whole in [0i64; 3] {
+            w.byte(3).unwrap();
+            w.put(&whole.to_le_bytes()).unwrap();
+        }
+        w.byte(6).unwrap();
+        w.count(1).unwrap();
+        w.put(input).unwrap();
+        let answer = super::super::interaction::dispatch(page, Some(&w.0));
+        assert_eq!(answer.state, crate::DONE);
+        assert!(crate::free(answer.id));
+    }
+
+    #[test]
+    fn choices_answer_when_the_host_measures_and_the_host_sees_where_they_are() {
+        let text = include_str!("../../../runtime/tests/fixtures/choices.txt").trim();
+        let document: Vec<_> = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect();
+        let asker = Asker::new(4, titles);
+        let page = super::super::open_hosted(Some(&document), 2, Some(&opening()), asker);
+        assert_eq!(page.state, crate::DONE);
+        let asked = |text: &[u8]| {
+            let requests = REQUESTS.lock().unwrap();
+            requests.iter().filter(|r| r.windows(text.len()).any(|w| w == text)).count()
+        };
+        assert_eq!(asked(b"Archived messages"), 1);
+        assert!(asked(b"medium") > 1);
+        let state = |slot: usize| {
+            crate::with_page_snapshot(page.id, |s| s.session.state()[slot]).unwrap()
+        };
+        let rows = |kind: Kind| {
+            crate::with_page_snapshot(page.id, |s| {
+                let items = s.session.instances();
+                let at = items.iter().position(|i| i.kind == kind as u8).unwrap();
+                let mut bytes = Vec::new();
+                element_into(&s, at as u32, &mut bytes).unwrap();
+                bytes
+            })
+            .unwrap()
+        };
+        let whole = |key: u16, n: i64| [&key.to_le_bytes()[..], &[3], &n.to_le_bytes()].concat();
+        let has = |rows: &[u8], part: &[u8]| rows.windows(part.len()).any(|w| w == part);
+        let place = [&POSITION_KEY.to_le_bytes()[..], &[4]].concat();
+        let (at, end) = (70. + 150., [None, Some(false)]);
+        let resting = rows(Kind::Segments);
+        assert!(!has(&resting, &place));
+        let press = |x, y| [touch(0, x, y, &[]), vec![3, 1, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let drag = |x, y| [touch(6, x, y, &[]), vec![3, 3, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let counted = |mut packet: Vec<u8>| {
+            packet[1] += 1;
+            packet
+        };
+        send(page.id, &counted(press(at, 105.)));
+        send(page.id, &counted(drag(at - 40., 105.)));
+        assert!(has(&rows(Kind::Segments), &place));
+        send(page.id, &touch(1, at - 40., 105., &end));
+        assert_eq!(state(2), Value::Int(1));
+        let before = rows(Kind::StepSlider);
+        assert!(!has(&before, &whole(VALUE_KEY, 3)));
+        send(page.id, &counted(press(70. + 20., 214.)));
+        send(page.id, &counted(drag(70. + 160., 214.)));
+        send(page.id, &touch(1, 70. + 160., 214., &end));
+        assert!(has(&rows(Kind::StepSlider), &whole(VALUE_KEY, 3)));
+        assert_eq!(state(5), Value::Int(0));
+        assert!(crate::free(page.id));
+    }
+
+    #[test]
+    fn element_look_tracks_controls_and_cached_ancestors() {
+        let text = include_str!("../../../runtime/tests/fixtures/choices.txt").trim();
+        let document: Vec<_> = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect();
+        let page = super::super::open_hosted(Some(&document), 2, Some(&opening()), Asker::new(4, native));
+        assert_eq!(page.state, crate::DONE);
+        let look = |kind: Kind| {
+            crate::with_page_snapshot(page.id, |s| {
+                let items = s.session.instances();
+                let mut cache = Map::default();
+                let mut trail = Vec::new();
+                for at in 0..items.len() {
+                    let cached = element_look(&s, at as u32, &mut cache, &mut trail);
+                    let fresh = element_look(&s, at as u32, &mut Map::default(), &mut Vec::new());
+                    assert_ne!(cached, 0);
+                    assert_eq!(cached, fresh);
+                }
+                let at = items.iter().position(|i| i.kind == kind as u8).unwrap() as u32;
+                element_look(&s, at, &mut cache, &mut trail)
+            })
+            .unwrap()
+        };
+        let resting_segments = look(Kind::Segments);
+        let resting_slider = look(Kind::StepSlider);
+        let (at, end) = (70. + 150., [None, Some(false)]);
+        let press = |x, y| [touch(0, x, y, &[]), vec![3, 1, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let drag = |x, y| [touch(6, x, y, &[]), vec![3, 3, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let counted = |mut packet: Vec<u8>| {
+            packet[1] += 1;
+            packet
+        };
+        send(page.id, &counted(press(at, 105.)));
+        send(page.id, &counted(drag(at - 40., 105.)));
+        assert_ne!(look(Kind::Segments), resting_segments);
+        send(page.id, &touch(1, at - 40., 105., &end));
+        send(page.id, &counted(press(70. + 20., 214.)));
+        send(page.id, &counted(drag(70. + 160., 214.)));
+        send(page.id, &touch(1, 70. + 160., 214., &end));
+        assert_ne!(look(Kind::StepSlider), resting_slider);
+        assert!(crate::free(page.id));
+    }
+
+    fn opening_with(insets: Option<[f64; 2]>, palette: &[(&str, &[f64])]) -> Vec<u8> {
+        let mut w = Writer(b"LPI1".to_vec());
+        w.byte(6).unwrap();
+        w.count(5).unwrap();
+        w.byte(6).unwrap();
+        w.count(8 + if insets.is_some() { 2 } else { 0 }).unwrap();
+        for side in [320., 480., 0., 1., 2.] {
+            w.byte(4).unwrap();
+            w.floats(&[side]).unwrap();
+        }
+        w.byte(3).unwrap();
+        w.put(&0i64.to_le_bytes()).unwrap();
+        w.byte(0).unwrap();
+        w.byte(3).unwrap();
+        w.put(&1i64.to_le_bytes()).unwrap();
+        if let Some(edges) = insets {
+            for side in edges {
+                w.byte(4).unwrap();
+                w.floats(&[side]).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            w.byte(6).unwrap();
+            w.count(0).unwrap();
+        }
+        w.byte(7).unwrap();
+        w.count(palette.len()).unwrap();
+        for &(name, rgba) in palette {
+            w.string(name).unwrap();
+            w.byte(6).unwrap();
+            w.count(rgba.len()).unwrap();
+            for &part in rgba {
+                w.byte(4).unwrap();
+                w.floats(&[part]).unwrap();
+            }
+        }
+        w.byte(6).unwrap();
+        w.count(7).unwrap();
+        for whole in [0i64, 3] {
+            w.byte(3).unwrap();
+            w.put(&whole.to_le_bytes()).unwrap();
+        }
+        for part in [0., 50., 0., 0.] {
+            w.byte(4).unwrap();
+            w.floats(&[part]).unwrap();
+        }
+        for count in [1, 4] {
+            w.byte(6).unwrap();
+            w.count(count).unwrap();
+        }
+        for part in [0.1, 0.2, 0.3, 1.] {
+            w.byte(4).unwrap();
+            w.floats(&[part]).unwrap();
+        }
+        w.0
+    }
+
+    extern "C" fn hosted_check(host: u64, kind: u32, request: u64, length: usize) {
+        if kind == REFUSAL {
+            return;
+        }
+        native(host, kind, request, length);
+    }
+
+    #[test]
+    fn hosted_open_applies_insets_and_wallpaper_in_one_pass_and_rejects_bad_inputs() {
+        let document = include_bytes!("../../../../Tests/Fixtures/format/format.v6.loomb");
+        let config = opening_with(Some([48., 32.]), &[("accent", &[0.2, 0.4, 0.6, 1.0])]);
+        let page = super::super::open_hosted(Some(document), 2, Some(&config), Asker::new(1, hosted_check));
+        assert_eq!(page.state, crate::DONE);
+        let revision = crate::with_page_snapshot(page.id, |s| s.revision);
+        assert_eq!(revision, Some(1));
+        assert!(crate::free(page.id));
+        for bad in [[-1., 0.], [f64::NAN, 0.], [1e8, 0.]] {
+            let bad_config = opening_with(Some(bad), &[]);
+            let refused = super::super::open_hosted(Some(document), 2, Some(&bad_config), Asker::new(1, hosted_check));
+            assert_eq!(refused.state, crate::REFUSED);
+        }
+        let short_color = opening_with(None, &[("accent", &[0.2, 0.4, 0.6])]);
+        assert_eq!(
+            super::super::open_hosted(Some(document), 2, Some(&short_color), Asker::new(1, hosted_check)).state,
+            crate::REFUSED
+        );
     }
 }

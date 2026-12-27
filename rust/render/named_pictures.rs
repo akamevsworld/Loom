@@ -93,7 +93,8 @@ pub struct NamedPictures {
     session: u64,
     pub proof_appearance: Option<bool>,
     catalog: std::collections::HashMap<(bool, String), HostPicture>,
-    symbols: std::collections::HashMap<SymbolKey, Option<symbol::SymbolImage>>,
+    symbols: std::collections::HashMap<SymbolKey, (Option<symbol::SymbolImage>, u64)>,
+    frame: u64,
     owned: Vec<still::DerivedImage>,
     slot_images: Vec<still::DerivedImage>,
     samples: Samples,
@@ -132,31 +133,49 @@ impl NamedPictures {
         image
     }
 
-    fn release(&mut self) {
-        if super::STORE
+    fn is_live(&self) -> bool {
+        super::STORE
             .try_with(|s| s.borrow().generation == self.session)
             .unwrap_or(false)
-        {
-            self.begin_slots();
-            for symbol in self.symbols.drain().filter_map(|(_, symbol)| symbol) {
+    }
+
+    fn close_symbols(&mut self, keeps: impl Fn(u64) -> bool) {
+        let is_live = self.is_live();
+        self.symbols.retain(|_, (symbol, frame)| {
+            let stays = is_live && keeps(*frame);
+            if is_live && !stays && let Some(symbol) = symbol {
                 symbol::loom_image_symbol_close(symbol.id);
             }
+            stays
+        });
+    }
+
+    fn release_pictures(&mut self) {
+        if self.is_live() {
+            self.begin_slots();
             for image in self.owned.drain(..) {
                 still::loom_image_close_derived(image);
             }
         } else {
-            self.symbols.clear();
             self.owned.clear();
             self.slot_images.clear();
         }
     }
 
+    fn release(&mut self) {
+        self.close_symbols(|_| false);
+        self.release_pictures();
+    }
+
     pub fn prepare(&mut self, rows: &mut PageImages, page: &Snapshot<'_, '_>) -> Result<(), Error> {
         let revision = Revision::from(page);
         if self.revision != Some(revision) {
-            self.release();
+            let last = self.frame;
+            self.close_symbols(|frame| frame == last);
+            self.release_pictures();
             self.catalog.clear();
             self.session = loom_image_session();
+            self.frame += 1;
             self.samples.begin_frame();
             self.missing.clear();
         }
@@ -198,28 +217,31 @@ impl NamedPictures {
             scale: (scale + 0.).to_bits(),
             fills,
         };
-        if let Some(&known) = self.symbols.get(&key) {
-            return known;
+        if let Some((known, frame)) = self.symbols.get_mut(&key) {
+            *frame = self.frame;
+            return *known;
         }
         if self.symbols.len() >= SYMBOL_LIMIT {
-            for symbol in self.symbols.drain().filter_map(|(_, symbol)| symbol) {
-                symbol::loom_image_symbol_close(symbol.id);
-            }
+            let now = self.frame;
+            self.close_symbols(|frame| frame == now);
         }
         let made = symbol::loom_image_symbol(raw, points, weight, scale, fills);
         let found = (made.id != 0).then_some(made);
-        self.symbols.insert(key, found);
+        self.symbols.insert(key, (found, self.frame));
         found
     }
 
-    pub fn natural(&mut self, name: &str, symbol: Option<(f64, f32)>) -> Option<Size> {
-        let plain = !name.is_empty()
+    pub(crate) fn is_symbol(name: &str) -> bool {
+        !name.is_empty()
             && name
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.');
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
+    }
+
+    pub fn natural(&mut self, name: &str, symbol: Option<(f64, f32)>) -> Option<Size> {
         self.settle();
         let art = self.art(name);
-        let Some((points, weight)) = symbol.filter(|s| plain && s.0 > 0.) else {
+        let Some((points, weight)) = symbol.filter(|s| Self::is_symbol(name) && s.0 > 0.) else {
             return art;
         };
         if let Some(art) = art {
@@ -373,6 +395,9 @@ impl NamedPictures {
             image = self.symbol_fill(request, name.as_ref(), scale, element)?;
         }
         if image.id == 0 {
+            if request.optional {
+                return Ok(None);
+            }
             let name = request.name.as_ref();
             self.missing.insert(name.to_owned());
             if self.proof_appearance.is_none() && self.reported.insert(name.to_owned()) {
@@ -491,6 +516,7 @@ mod tests {
             inline_emoji: false,
             original_colors: false,
             asked: None,
+            optional: false,
         }
     }
 

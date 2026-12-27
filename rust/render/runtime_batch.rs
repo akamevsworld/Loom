@@ -35,6 +35,10 @@ pub(super) fn submit(
     Ok(())
 }
 
+pub(super) fn front(frame: RuntimeFrame<'_>, scene: &loom_render::drawing::Scene, batch: &mut Batch<'_>) -> Result<(), Error> {
+    super::scene_batch::front(batch, frame, scene, Affine::IDENTITY, 1.)
+}
+
 fn submit_page(
     frame: RuntimeFrame<'_>,
     batch: &mut Batch<'_>,
@@ -336,13 +340,14 @@ pub(super) fn draw(
                         result?;
                     }
                 }
-                let (backgrounds, lines, images, spoilers) = if let Some(entry) = cached {
-                    (entry.backgrounds, entry.lines, entry.attachments, entry.spoilers)
+                let (backgrounds, lines, images, icons, spoilers) = if let Some(entry) = cached {
+                    (entry.backgrounds, entry.lines, entry.attachments, entry.icons, entry.spoilers)
                 } else {
                     (
                         resources.text_backgrounds(layer)?,
                         resources.text(layer, frame, color, align)?,
                         resources.attachments(layer)?,
+                        resources.text_icons(layer)?,
                         resources.text_spoilers(layer)?,
                     )
                 };
@@ -350,7 +355,7 @@ pub(super) fn draw(
                 let turns = cached.map_or(&[][..], |entry| entry.turns);
                 batch.spend(lines.len())?;
                 let clip = resources.layout().and_then(|layout| {
-                    loom_render::page_text::field_clip(layout, layer, frame, images)
+                    loom_render::page_text::field_clip(layout, layer, frame, images, icons)
                 });
                 let field = resources.layout().and_then(|layout| {
                     desktop_field::paint(layout, layer, clip?, op, lines)
@@ -409,6 +414,9 @@ pub(super) fn draw(
                     }
                     batch.picture(image, opacity)?;
                 }
+                for icon in icons {
+                    icon.draw(|list| drawing(batch, list, opacity, exact))?;
+                }
             }
             Op::Vector {
                 frame,
@@ -465,6 +473,7 @@ pub(super) fn draw(
         batch.hosted_depth += 1;
         let answer = if let Some(scene) = page.display.drawing() {
             super::scene_batch::page(batch, page, scene, origin, opacity)
+                .and_then(|()| super::scene_batch::front(batch, page, scene, origin, opacity))
         } else {
             layers(
                 batch,

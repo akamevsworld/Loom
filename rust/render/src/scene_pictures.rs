@@ -193,6 +193,8 @@ pub struct ScenePictures {
     pub glyph_atlas: Option<GlyphAtlasBuilder>,
     revision: Option<(Revision, u64)>,
     session: Option<u64>,
+    has_scene3d: bool,
+    fills_active: bool,
     retained: Vec<Retained>,
     scratch: SceneInputs,
     fills: loom_scene_3d::DocumentFills,
@@ -288,12 +290,29 @@ impl ScenePictures {
             self.fills = Default::default();
             self.effects.clear();
             self.session = Some(snapshot.session_id);
+            self.has_scene3d = snapshot
+                .session
+                .document()
+                .tree
+                .nodes
+                .iter()
+                .any(|node| node.kind == Kind::Scene3D as u8);
+            self.fills_active = false;
         }
         if let Some(scene) = snapshot.display.drawing() {
-            let mut turns = OpenTurns::default();
-            let mut containers = None;
-            self.fills.begin(snapshot.session);
-            for (index, cmd) in scene.commands.iter().enumerate() {
+            if scene.shaders.is_empty() && !self.has_scene3d {
+                if self.fills_active {
+                    self.fills.begin(snapshot.session);
+                    self.fills_active = false;
+                }
+            } else {
+                let mut turns = OpenTurns::default();
+                let mut containers = None;
+                if !scene.shaders.is_empty() || self.fills_active {
+                    self.fills.begin(snapshot.session);
+                    self.fills_active = !scene.shaders.is_empty();
+                }
+                for (index, cmd) in scene.commands.iter().enumerate() {
                 if let Step::Group { effect: Effect::Shader { shader, .. }, .. } = cmd.step {
                     self.keep_effect(snapshot.session, &scene.shaders.get(shader as usize).ok_or(Error::Index)?.name);
                 }
@@ -487,13 +506,41 @@ impl ScenePictures {
                     )?
                 } else {
                     state.ascii = None;
-                    let image = if refine {
-                        state.raster.refine_with_sprites(drawn.picture)
+                    if refine {
+                        Arc::from(
+                            state
+                                .raster
+                                .refine_with_sprites(drawn.picture)
+                                .map_err(|_| Error::Resource)?
+                                .pixels,
+                        )
+                    } else if capture {
+                        let _ = state
+                            .raster
+                            .draw_progressive(drawn.picture, width, height)
+                            .map_err(|_| Error::Resource)?;
+                        while state.raster.refining() {
+                            let _ = state
+                                .raster
+                                .refine_with_sprites(drawn.picture)
+                                .map_err(|_| Error::Resource)?;
+                        }
+                        Arc::from(
+                            state
+                                .raster
+                                .refine_with_sprites(drawn.picture)
+                                .map_err(|_| Error::Resource)?
+                                .pixels,
+                        )
                     } else {
-                        state.raster.draw_progressive(drawn.picture, width, height)
+                        Arc::from(
+                            state
+                                .raster
+                                .draw_progressive(drawn.picture, width, height)
+                                .map_err(|_| Error::Resource)?
+                                .pixels,
+                        )
                     }
-                    .map_err(|_| Error::Resource)?;
-                    Arc::from(image.pixels)
                 };
                 let duration = start.elapsed().as_secs_f64();
                 world.lively = lively;
@@ -506,23 +553,26 @@ impl ScenePictures {
                         std::mem::swap(&mut state.inputs, &mut self.scratch);
                     }
                 }
-                self.images.push(SceneImage {
-                    instance: cmd.instance,
-                    width,
-                    height,
-                    pixels,
-                });
+                    self.images.push(SceneImage {
+                        instance: cmd.instance,
+                        width,
+                        height,
+                        pixels,
+                    });
+                }
             }
         }
-        self.retained.retain(|r| {
-            self.images.iter().any(|i| {
-                snapshot
-                    .session
-                    .instances()
-                    .get(i.instance as usize)
-                    .is_some_and(|v| v.identity.0 == r.identity)
-            })
-        });
+        if !self.retained.is_empty() {
+            self.retained.retain(|r| {
+                self.images.iter().any(|i| {
+                    snapshot
+                        .session
+                        .instances()
+                        .get(i.instance as usize)
+                        .is_some_and(|v| v.identity.0 == r.identity)
+                })
+            });
+        }
         self.revision = Some(stamp);
         Ok(true)
     }

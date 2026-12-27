@@ -71,6 +71,7 @@ pub(crate) fn input<'a>(values: Values<'a>, value: Value) -> Result<Input<'a>> {
 pub(super) struct Learned {
     pub facts: RowFacts,
     edit: Option<Edit>,
+    in_place: bool,
     revision: u64,
     version: u64,
 }
@@ -176,6 +177,12 @@ pub trait TextHost {
     fn text_size_only(&self) -> bool {
         false
     }
+    fn page_text_uses_session(&self) -> bool {
+        false
+    }
+    fn page_image_uses_session(&self) -> bool {
+        false
+    }
     fn text_broke(&mut self, _: InstanceId) -> Option<bool> {
         None
     }
@@ -219,7 +226,7 @@ pub struct PageLayout {
     serial: u64,
     pub(crate) paints: Vec<Paint>,
     pub(crate) raised: usize,
-    blend_paths: Vec<bool>,
+    blend_paths: Option<std::sync::Arc<[bool]>>,
     pub(crate) reaches: Vec<Reach>,
     pub(crate) turn: u64,
     pub(crate) effects: EffectTable,
@@ -230,6 +237,8 @@ pub struct PageLayout {
     pub(crate) row_flights: Vec<crate::display::RowFlight>,
     pub(crate) matching: crate::display::Matches,
     pub(crate) tilts: crate::display::pointer_tilt::Tilts,
+    pub(crate) cubes: crate::display::Cubes,
+    pub(crate) tabs: crate::display::Tabs,
     pub(crate) step_scales: crate::display::StepScales,
     pub(crate) counters: crate::display::Counters,
     pub(crate) image_fades: crate::display::ImageFades,
@@ -304,7 +313,7 @@ impl Default for PageLayout {
             serial: PAGES.fetch_add(1, Ordering::Relaxed),
             paints: Vec::new(),
             raised: 0,
-            blend_paths: Vec::new(),
+            blend_paths: None,
             reaches: Vec::new(),
             effects: EffectTable::default(),
             chart_widths: [0.; 8],
@@ -314,6 +323,8 @@ impl Default for PageLayout {
             row_flights: Vec::new(),
             matching: Default::default(),
             tilts: Default::default(),
+            cubes: Default::default(),
+            tabs: Default::default(),
             step_scales: Default::default(),
             counters: Default::default(),
             image_fades: Default::default(),
@@ -626,13 +637,37 @@ pub(crate) fn fingerprint(values: Values<'_>, value: Value) -> Result<u64> {
     Ok(hasher.finish())
 }
 
+#[inline]
+pub(crate) fn fingerprint_int(value: i64) -> u64 {
+    let mut hasher = WordHasher::default();
+    std::mem::discriminant(&Value::Int(0)).hash(&mut hasher);
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+pub(crate) fn fingerprint_str(value: &str) -> u64 {
+    let mut hasher = WordHasher::default();
+    std::mem::discriminant(&Value::String(crate::model::StringId(0))).hash(&mut hasher);
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub(crate) fn plain_text(values: Values<'_>, value: Value) -> Result<String> {
-    let items = match value {
-        Value::Spans(id) => return Ok(values.string(values.spans(id)?.text)?.to_owned()),
-        Value::List(range) => values.list(range)?,
-        _ => return Ok(String::new()),
-    };
     let mut out = String::new();
+    plain_text_into(values, value, &mut out)?;
+    Ok(out)
+}
+
+fn plain_text_into(values: Values<'_>, value: Value, out: &mut String) -> Result<()> {
+    let items = match value {
+        Value::Spans(id) => {
+            out.push_str(values.string(values.spans(id)?.text)?);
+            return Ok(());
+        }
+        Value::List(range) => values.list(range)?,
+        _ => return Ok(()),
+    };
     for &item in items.iter().take(MAX_SPANS) {
         let text = match item {
             Value::Record(id) => {
@@ -647,12 +682,19 @@ pub(crate) fn plain_text(values: Values<'_>, value: Value) -> Result<String> {
             }
             other => other,
         };
-        out += &values.text(text)?;
+        if let Value::String(id) = text
+            && let part = values.string(id)?
+            && part.len() <= crate::values::STRING_BYTES
+        {
+            out.push_str(part);
+        } else {
+            out.push_str(&values.text(text)?);
+        }
         if out.len() > crate::values::STRING_BYTES {
             return Err(Error::Limit("span text"));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn last(props: &[EvaluatedProperty], keys: &[u16]) -> Option<Value> {
@@ -707,11 +749,17 @@ fn watched(
 
 fn content(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty]) -> Result<(String, Value)> {
     let mut text = String::new();
+    let spans = content_into(values, kind, props, &mut text)?;
+    Ok((text, spans))
+}
+
+fn content_into(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty], text: &mut String) -> Result<Value> {
+    text.clear();
     let mut spans = Value::Null;
     for prop in props.iter().filter(|p| p.action.is_none()) {
         match prop.key {
-            TEXT => text = values.text(prop.value)?,
-            BINDING if writes_text(kind) || is_field(kind) => text = values.text(prop.value)?,
+            TEXT => values.write_text(prop.value, text)?,
+            BINDING if writes_text(kind) || is_field(kind) => values.write_text(prop.value, text)?,
             SPANS => {
                 spans = prop.value;
                 text.clear();
@@ -720,17 +768,23 @@ fn content(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty]) -> Resul
         }
     }
     if text.is_empty() && !matches!(spans, Value::Null) {
-        text = plain_text(values, spans)?;
+        plain_text_into(values, spans, text)?;
     }
-    Ok((text, spans))
+    Ok(spans)
 }
 
 impl PageLayout {
     pub fn content(&self, session: &Session<'_>, instance: u32) -> Result<(String, Value)> {
+        let mut text = String::new();
+        let spans = self.content_into(session, instance, &mut text)?;
+        Ok((text, spans))
+    }
+
+    pub fn content_into(&self, session: &Session<'_>, instance: u32, text: &mut String) -> Result<Value> {
         let instance = session.instances().get(instance as usize).ok_or(Error::InvalidReference)?;
         let props = instance.properties.slice(session.properties());
         let kind = Kind::from_code(instance.kind).unwrap_or(Kind::Group);
-        content(session.values(), kind, props.ok_or(Error::InvalidReference)?)
+        content_into(session.values(), kind, props.ok_or(Error::InvalidReference)?, text)
     }
 
     pub fn text_size<H: TextHost>(
@@ -820,7 +874,7 @@ impl PageLayout {
     }
 
     pub fn set_wallpaper(&mut self, wallpaper: HostWallpaper, phase: i64) {
-        if self.wallpaper != (wallpaper.clone(), phase) {
+        if self.wallpaper.0 != wallpaper || self.wallpaper.1 != phase {
             self.wallpaper = (wallpaper, phase);
             self.worn += 1;
         }
@@ -850,6 +904,10 @@ impl PageLayout {
         let changed = self.tilts.point_at(point);
         self.worn += u64::from(changed);
         changed
+    }
+
+    pub(crate) fn redraw(&mut self) {
+        self.worn += 1;
     }
 
     pub(crate) fn stamp(&self) -> [u64; 5] {
@@ -942,7 +1000,7 @@ impl PageLayout {
 
     pub fn contains_blend(&self, element: u32) -> bool {
         self.bound.get(element as usize)
-            .and_then(|bound| self.blend_paths.get(bound.node as usize))
+            .and_then(|bound| self.blend_paths.as_deref()?.get(bound.node as usize))
             .copied().unwrap_or(false)
     }
 
@@ -987,7 +1045,7 @@ impl PageLayout {
         self.by_identity_synced = true;
     }
 
-    pub(super) fn is_hidden(&self, mut e: u32) -> bool {
+    pub(crate) fn is_hidden(&self, mut e: u32) -> bool {
         let tree = &self.layout.tree;
         while e != NIL && !tree.style(e).has(flag::HIDDEN) {
             e = tree.n(e).parent;
@@ -1091,20 +1149,20 @@ impl PageLayout {
             let mut known = self.facts.remove(&id);
             let edits = session.row_edits(id)?;
             let (edit, covering) = edits.unzip();
-            if let Some(edit) = edit
-                && known.as_ref().is_some_and(|old| !old.facts.keys.is_empty() || session.animation_ms() > 0)
-                && self.entrances.observes()
-            {
-                self.entrances.edited(id, edit.start..edit.new_end);
-            }
+            let in_place = session.is_edited_in_place(id);
             if let Some(known) = &mut known {
                 let steady = session.environment_revision() <= known.revision;
                 let changed = session.follow_facts(id, &mut known.facts, covering.filter(|_| steady))?;
                 known.revision = revision;
-                if changed || !edit.is_none_or(Edit::is_nothing) {
+                let keeps_rows = in_place
+                    && !changed
+                    && known.facts.heights.is_empty()
+                    && self.structural_animation == 0.0;
+                if (changed || !edit.is_none_or(Edit::is_nothing)) && !keeps_rows {
                     self.versions += 1;
                     self.relearned = true;
-                    (known.edit, known.version) = (edit, self.versions);
+                    (known.in_place, known.version) = (in_place, self.versions);
+                    known.edit = if in_place { covering } else { edit };
                 }
             }
             let learned = match known {
@@ -1112,9 +1170,18 @@ impl PageLayout {
                 None => {
                     self.versions += 1;
                     self.relearned = true;
-                    Learned { facts: session.row_facts(id)?, edit, revision, version: self.versions }
+                    Learned { facts: session.row_facts(id)?, edit, in_place: false, revision, version: self.versions }
                 }
             };
+            if let Some(edit) = edit
+                && self.entrances.observes()
+                && let Some(&list) = self.lists.iter().find(|&&e| self.bound[e as usize].identity == id)
+                && let Some((_, keys)) = self.keys.get(&list)
+            {
+                let tree = &self.layout.tree;
+                let shown = tree.children(list).iter().map(|&row| tree.n(row).row as usize);
+                self.entrances.edited(id, edit.inserted(keys, shown, &learned.facts.keys));
+            }
             self.facts.insert(id, learned);
         }
         if self.facts.len() > fresh.len() + elements.len() {
@@ -1155,9 +1222,11 @@ impl PageLayout {
             self.dirty.all = true;
         }
         let doc = session.document();
+        let facts = doc.facts();
         let doc_tag = (doc.tree.nodes.len(), doc.tree.properties.len(), doc.vectors().len());
         if self.templates.sync_doc(&mut self.layout.tree, doc_tag) || self.revision == 0 {
-            self.doc_has_targets = super::geometry::has_target_bindings(&doc.tree.properties);
+            self.doc_has_targets = facts.doc_has_targets;
+            self.matching.set_matches_views(facts.matches_views);
         }
         self.templates.sync_limits(&mut self.layout.tree, self.limits);
         if self.revision == 0 || self.const_inks_gen != self.theme.generation() {
@@ -1169,14 +1238,14 @@ impl PageLayout {
             self.templates.clear(&mut self.layout.tree);
         }
         if self.revision == 0 {
-            self.blend_paths = Effects::blend_paths(&doc.tree);
+            self.blend_paths = Some(std::sync::Arc::clone(&facts.blend_paths));
             self.margins = Margins::read(session)?;
             self.layout.fractional_frames = self.margins.fractional;
             if let Some(duration) = self.margins.structural {
                 self.structural_animation = duration;
             }
-            self.pictures = session.document().vectors().len();
-            self.animates = session.document().program.operations.iter().any(|op| matches!(op, crate::document::ActionOp::Animate(..)));
+            self.pictures = doc.vectors().len();
+            self.animates = facts.animates;
         }
         let instances = session.instances();
         let all = self.dirty.all;
@@ -1191,6 +1260,7 @@ impl PageLayout {
         } else {
             self.layout.tree.begin_unbounded_marks();
         }
+        let reused_in_fresh = news.is_some_and(|n| n.reused_in_fresh);
         let joined = match news {
             Some(news) => {
                 self.follow(session, news)?;
@@ -1226,7 +1296,7 @@ impl PageLayout {
         if joined {
             let fresh = std::mem::take(&mut self.scratch.joined_fresh);
             let lists = std::mem::take(&mut self.scratch.joined_lists);
-            let join_result = self.join(session, &fresh, &lists);
+            let join_result = self.join(session, &fresh, &lists, reused_in_fresh);
             let target_result = if join_result.is_ok() {
                 self.release();
                 self.follow_targets(session, &fresh)
@@ -1279,6 +1349,10 @@ impl PageLayout {
 
     pub(super) fn reserve_dirty(&mut self, additional: usize) {
         self.dirty.elements.reserve(additional);
+    }
+
+    pub(super) fn mark_dirty_instances(&mut self, indices: &[u32]) {
+        self.dirty.some.extend_from_slice(indices);
     }
 
     pub(super) fn create_at(&mut self, instance: &Instance, index: u32) -> u32 {
@@ -1364,6 +1438,7 @@ impl PageLayout {
             }
             self.movers.forget(e);
             self.tilts.forget(e);
+            self.cubes.forget(e);
             if has_row_flights {
                 self.row_flights.retain(|row| row.element() != e);
             }
@@ -1767,7 +1842,8 @@ impl PageLayout {
             }
             let tree = &mut self.layout.tree;
             let edit = learned.and_then(|learned| learned.edit);
-            tree.rows_mut(e).follow(known, keys, count, edit, hint);
+            let in_place = learned.is_some_and(|learned| learned.in_place);
+            tree.rows_mut(e).follow(known, keys, count, edit, in_place, hint);
             known.clear();
             known.extend_from_slice(keys);
         }
@@ -1941,6 +2017,19 @@ impl<'a, H: TextHost> PageMeasurer<'a, '_, H> {
         let (instance, props) = self.properties(e);
         let values = self.session.values();
         let line_limit = last(props, &[LINE_LIMIT]).and_then(|v| values.integer(v));
+        if self.host.page_text_uses_session() {
+            return Ok(self.host.page_text(
+                TextItem {
+                    text: "",
+                    line_limit: line_limit.unwrap_or(0),
+                    instance,
+                },
+                max_width,
+                self.session,
+                props,
+                Value::Null,
+            ));
+        }
         let kind = Kind::from_code(self.session.instances()[instance as usize].kind);
         let (text, spans) = content(values, kind.unwrap_or(Kind::Group), props)?;
         Ok(self.host.page_text(
@@ -1967,8 +2056,9 @@ impl<H: TextHost> Measurer for PageMeasurer<'_, '_, H> {
         }
         if tree.n(e).kind == Kind::TextField {
             let (instance, props) = self.properties(e);
+            let (bound, _) = content(self.session.values(), Kind::TextField, props).ok()?;
             return crate::controls::field_label::measure_field(
-                self.session, instance, props, max_width, tree.style(e).padding, self.host,
+                self.session, instance, props, bound, max_width, tree.style(e).padding, self.host,
             );
         }
         let (_, props) = self.properties(e);
@@ -2026,9 +2116,20 @@ impl<H: TextHost> Measurer for PageMeasurer<'_, '_, H> {
 
     fn image(&mut self, tree: &Tree, e: u32) -> Size {
         let (instance, props) = self.properties(e);
-        let name = last(props, &[IMAGE]).map(|v| self.session.values().text(v));
         let style = tree.style(e);
         let given = |side: f64| side.is_finite().then_some(side);
+        if self.host.page_image_uses_session() {
+            return self.host.page_image(
+                ImageItem {
+                    name: "",
+                    width: given(style.width),
+                    height: given(style.height),
+                    instance,
+                },
+                self.session,
+            );
+        }
+        let name = last(props, &[IMAGE]).map(|v| self.session.values().text(v));
         match name.transpose() {
             Ok(name) => self.host.page_image(
                 ImageItem {

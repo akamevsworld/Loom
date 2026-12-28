@@ -5,6 +5,7 @@ mod languages;
 mod library;
 mod names;
 mod numbers;
+mod plural;
 mod zones;
 
 use dates::{Language, Moment};

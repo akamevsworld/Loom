@@ -94,10 +94,16 @@ impl NumberSeparators {
                 Some(Self::DOT_GROUPING_FROM_FIVE.with_percent_suffix("\u{a0}%"))
             }
             "it" | "it_IT" | "it-IT" => Some(Self::DOT_GROUPING_FROM_FIVE),
-            "fr" | "fr_FR" | "fr-FR" | "fr_CA" | "fr-CA" => {
+            "fr" | "fr_FR" | "fr-FR" => {
                 Some(Self::NARROW_NONBREAKING_SPACE_GROUPING.with_percent_suffix("\u{a0}%"))
             }
-            "hu" | "hu_HU" | "hu-HU" => Some(Self::NONBREAKING_SPACE_GROUPING),
+            "fr_CA" | "fr-CA" => {
+                Some(Self::NONBREAKING_SPACE_GROUPING.with_percent_suffix("\u{a0}%"))
+            }
+            "hu" | "hu_HU" | "hu-HU" => Some(Self {
+                min_grouped_digits: 5,
+                ..Self::NONBREAKING_SPACE_GROUPING
+            }),
             "ja" | "ja_JP" | "ja-JP" | "ko" | "ko_KR" | "ko-KR"
             | "zh" | "zh_CN" | "zh-CN" | "zh_Hans" | "zh-Hans" | "zh_Hans_CN"
             | "zh-Hans-CN" => Some(Self::ENGLISH),

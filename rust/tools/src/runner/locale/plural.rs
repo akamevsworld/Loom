@@ -1,3 +1,5 @@
+use super::numbers::NumberSeparators;
+
 #[derive(Clone, Copy)]
 pub(super) enum Plural {
     One,
@@ -27,4 +29,10 @@ impl Plural {
         };
         forms[form.min(forms.len() - 1)]
     }
+}
+
+pub(super) fn spoken(name: &str) -> Option<(&str, NumberSeparators)> {
+    let numbers = NumberSeparators::named(name)?;
+    let language = name.get(..2)?;
+    (!name.starts_with("fr_CA") && !name.starts_with("fr-CA")).then_some((language, numbers))
 }

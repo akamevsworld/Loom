@@ -1,6 +1,6 @@
 use super::{
     numbers::{Decimal, NumberSeparators},
-    plural::{Forms, Plural},
+    plural::{Forms, Plural, spoken},
 };
 
 #[derive(Clone, Copy)]
@@ -17,8 +17,7 @@ pub(super) struct Durations {
 
 impl Durations {
     pub(super) fn named(name: &str) -> Option<Self> {
-        let numbers = NumberSeparators::named(name)?;
-        let language = name.get(..2)?;
+        let (language, numbers) = spoken(name)?;
         let english = Self {
             numbers,
             plural: Plural::of(language),

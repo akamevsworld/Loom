@@ -398,6 +398,7 @@ mod tests {
             ("de_DE", ",", ".", "\u{a0}%"),
             ("es_ES", ",", ".", "\u{a0}%"),
             ("fr_FR", ",", "\u{202f}", "\u{a0}%"),
+            ("fr_CA", ",", "\u{a0}", "\u{a0}%"),
             ("hu_HU", ",", "\u{a0}", "%"),
             ("ja_JP", ".", ",", "%"),
             ("ko_KR", ".", ",", "%"),
@@ -438,6 +439,7 @@ mod tests {
             ("nl_NL", ".", "1.000"),
             ("pt_BR", ".", "1.000"),
             ("uk_UA", "\u{a0}", "1\u{a0}000"),
+            ("hu_HU", "\u{a0}", "1000"),
         ] {
             let (language, region) = locale.split_once('_').expect(locale);
             for name in [

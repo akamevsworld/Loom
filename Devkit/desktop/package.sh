@@ -7,6 +7,29 @@ features=capture
 [[ "${LOOM_HOST_CAPTURE:-1}" == 0 ]] && features=desktop
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
 out=dist/LoomDesktop
+mkdir -p "$(dirname "$out")"
+stage=$(mktemp -d "${out}.stage.XXXXXX")
+staged="$stage/LoomDesktop"
+mkdir -p "$staged"
+
+old_out="$stage/old-LoomDesktop"
+old_archive="$stage/old-LoomDesktop.tar.gz"
+moved_out=0
+moved_archive=0
+installed_out=0
+installed_archive=0
+committed=0
+
+rollback() {
+    if (( committed == 0 && (moved_out || moved_archive || installed_out || installed_archive) )); then
+        (( installed_out )) && rm -rf "$out"
+        (( installed_archive )) && rm -f "$out.tar.gz"
+        (( moved_out )) && mv "$old_out" "$out"
+        (( moved_archive )) && mv "$old_archive" "$out.tar.gz"
+    fi
+    rm -rf "$stage"
+}
+trap rollback EXIT
 
 case "$(uname -s)" in
     Darwin) export LOOM_PORTABLE=1; name=libloom_gpui.dylib; link=(-- -C "link-arg=-Wl,-install_name,@rpath/$name"); swift=() ;;
@@ -43,43 +66,47 @@ swift build -c release ${swift[@]+"${swift[@]}"} ${LOOM_SWIFT_FLAGS:-}
 products=$(swift build -c release --show-bin-path ${swift[@]+"${swift[@]}"} ${LOOM_SWIFT_FLAGS:-})
 [[ "$name" == *.dll ]] && products=$(cygpath -u "$products")
 
-rm -rf "$out"
-mkdir -p "$out"
-cp "$library/$name" "$out/"
+cp "$library/$name" "$staged/"
 if [[ -n "$avx2" ]]; then
-    mkdir -p "$out/glibc-hwcaps/x86-64-v3"
-    cp "$avx2/$name" "$out/glibc-hwcaps/x86-64-v3/"
+    mkdir -p "$staged/glibc-hwcaps/x86-64-v3"
+    cp "$avx2/$name" "$staged/glibc-hwcaps/x86-64-v3/"
 fi
-cp -R demo fixtures README.md "$out/"
-cp ../gpui/fonts/license.txt "$out/IBM-Plex-license.txt"
-cp ../gpui/unicode-license.txt "$out/Unicode-license.txt"
-[[ "$name" != *.dll ]] || cp ../gpui/fonts/flags-license.txt "$out/Flags-license.txt"
-[[ "$name" == *.dylib ]] || cp ../gpui/symbols/license.txt "$out/Phosphor-license.txt"
+cp -R demo fixtures README.md "$staged/"
+cp ../gpui/fonts/license.txt "$staged/IBM-Plex-license.txt"
+cp ../gpui/unicode-license.txt "$staged/Unicode-license.txt"
+[[ "$name" != *.dll ]] || cp ../gpui/fonts/flags-license.txt "$staged/Flags-license.txt"
+[[ "$name" == *.dylib ]] || cp ../gpui/symbols/license.txt "$staged/Phosphor-license.txt"
 for bundle in "$products"/Loom_*.bundle "$products"/Loom_*.resources; do
-    [[ -e "$bundle" ]] && cp -R "$bundle" "$out/"
+    [[ -e "$bundle" ]] && cp -R "$bundle" "$staged/"
 done
-[[ -d assets ]] && cp -R assets "$out/"
-[[ "$name" == *.dylib ]] || cp -R zoneinfo "$out/"
+[[ -d assets ]] && cp -R assets "$staged/"
+[[ "$name" == *.dylib ]] || cp -R zoneinfo "$staged/"
 
 if [[ "$name" == *.dll ]]; then
-    cp "$products/LoomDesktop.exe" windows/LoomDesktop.exe.manifest "$out/"
+    cp "$products/LoomDesktop.exe" windows/LoomDesktop.exe.manifest "$staged/"
     runtime=$(dirname "$(cygpath -u "$(where.exe swiftCore.dll | head -1 | tr -d '\r')")")
-    cp "$runtime"/*.dll "$out/"
+    cp "$runtime"/*.dll "$staged/"
     for file in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
-        cp "$(cygpath -u "$SYSTEMROOT")/System32/$file" "$out/"
+        cp "$(cygpath -u "$SYSTEMROOT")/System32/$file" "$staged/"
     done
     if [[ -n "${FFMPEG_BIN:-}" ]]; then
         media=$(cygpath -u "$FFMPEG_BIN")
-        cp "$media/ffmpeg.exe" "$media"/*.dll "$out/"
-        cp "$media/../LICENSE" "$out/FFmpeg-license.txt"
+        cp "$media/ffmpeg.exe" "$media"/*.dll "$staged/"
+        cp "$media/../LICENSE" "$staged/FFmpeg-license.txt"
     fi
 else
-    cp "$products/LoomDesktop" "$out/"
+    cp "$products/LoomDesktop" "$staged/"
     if [[ "$name" == *.so ]] && pkg-config --atleast-version=2.40 webkit2gtk-4.1; then
-        (root="$PWD/$out/webkit" && cd ../webkit && cargo install --path . --locked --no-track --root "$root")
-        mv "$out/webkit/bin/loom-webkit" "$out/"
-        rm -r "$out/webkit"
+        (root="$PWD/$staged/webkit" && cd ../webkit && cargo install --path . --locked --no-track --root "$root")
+        mv "$staged/webkit/bin/loom-webkit" "$staged/"
+        rm -r "$staged/webkit"
     fi
-    tar -czf "$out.tar.gz" -C dist LoomDesktop
+    tar -czf "$stage/LoomDesktop.tar.gz" -C "$stage" LoomDesktop
 fi
+
+if [[ -e "$out" ]]; then mv "$out" "$old_out"; moved_out=1; fi
+if [[ "$name" != *.dll && -e "$out.tar.gz" ]]; then mv "$out.tar.gz" "$old_archive"; moved_archive=1; fi
+mv "$staged" "$out"; installed_out=1
+if [[ "$name" != *.dll ]]; then mv "$stage/LoomDesktop.tar.gz" "$out.tar.gz"; installed_archive=1; fi
+committed=1
 echo "$out"

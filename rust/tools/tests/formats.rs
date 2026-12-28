@@ -169,6 +169,26 @@ fn compact_numbers_and_percentages_follow_the_language() {
 }
 
 #[test]
+fn durations_follow_the_language_of_the_system() {
+    let folder = folder("language-durations");
+    let page = r#"state seconds = 65
+Text(formatDuration(seconds)).id("short")
+Text(formatDuration(seconds, "full")).id("full")
+"#;
+    let test = r#"test "durations" {
+    expect(element("short").text == "1min 5s")
+    expect(element("full").text == "1 Minute und 5 Sekunden")
+    set(seconds: 7384)
+    expect(element("short").text == "2h 3min")
+    expect(element("full").text == "2 Stunden, 3 Minuten und 4 Sekunden")
+}
+"#;
+    let output = shown(&folder, page, test, &[("LOOM_LOCALE", "de_DE")]);
+    assert_eq!(output.trim(), "1 passed, 0 failed");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_language_without_rules_is_refused_and_a_script_still_answers() {
     let folder = folder("refused-formats");
     let settings = [("LOOM_LOCALE", "de_CH"), ("LOOM_TIMEZONE", "UTC")];

@@ -1,5 +1,6 @@
 mod bundle;
 mod dates;
+mod durations;
 mod languages;
 mod library;
 mod names;
@@ -7,6 +8,7 @@ mod numbers;
 mod zones;
 
 use dates::{Language, Moment};
+use durations::Durations;
 use loom_compiler::Builtin;
 use loom_runtime::{
     environment::{Answer, FactHost, FormatBatch, Query, cube_root_inputs},
@@ -14,7 +16,7 @@ use loom_runtime::{
     session::Input,
     values::{Error, Result, Values},
 };
-use numbers::{Decimal, FullDuration, NumberSeparators};
+use numbers::{Decimal, NumberSeparators};
 use std::{
     env,
     sync::{Arc, OnceLock},
@@ -112,7 +114,7 @@ pub(super) struct Formats {
     document_numbers: Option<NumberSeparators>,
     system_numbers: Option<NumberSeparators>,
     language: Option<Language>,
-    full_duration: Option<FullDuration>,
+    durations: Option<Durations>,
     clock: Option<English>,
     zone: Result<Zone>,
     local: Result<Zone>,
@@ -127,13 +129,13 @@ impl Formats {
     pub(super) fn system() -> &'static Arc<Self> {
         static SYSTEM: OnceLock<Arc<Formats>> = OnceLock::new();
         SYSTEM.get_or_init(|| {
-            let (english, document_numbers, language, full_duration) =
+            let (english, document_numbers, language, durations) =
                 chosen_locale("LOOM_LOCALE", "LC_TIME", |name| {
                     (
                         English::named(name),
                         NumberSeparators::named(name),
                         Language::named(name),
-                        FullDuration::named(name),
+                        Durations::named(name),
                     )
                 });
             Arc::new(Self {
@@ -141,7 +143,7 @@ impl Formats {
                 document_numbers,
                 system_numbers: chosen_locale("LOOM_LOCALE", "LC_NUMERIC", NumberSeparators::named),
                 language,
-                full_duration,
+                durations,
                 clock: chosen_locale("LOOM_CLOCK_LOCALE", "LC_TIME", English::named),
                 zone: Zone::chosen(&["LOOM_TIMEZONE", "TZFILE", "TZ"]),
                 local: Zone::chosen(&["TZFILE", "TZ"]),
@@ -236,18 +238,18 @@ impl Formats {
                     Input::Text(&numbers::file_size(count, exponent)),
                 ]);
             }
-            DURATION => Some(if text(1)? == Some("full") {
+            DURATION => {
+                let durations = self.durations.map_or_else(refused, Ok)?;
                 let seconds = double(0)?;
-                if !(0.0..=MAX_DURATION_SECONDS).contains(&seconds) {
-                    return batch.push(&[Input::Null]);
-                }
-                self.full_duration
-                    .map_or_else(refused, Ok)?
-                    .write(seconds as i64)
-            } else {
-                english(usize::MAX)?;
-                numbers::short_duration(double(0)?)
-            }),
+                Some(if text(1)? == Some("full") {
+                    if !(0.0..=MAX_DURATION_SECONDS).contains(&seconds) {
+                        return batch.push(&[Input::Null]);
+                    }
+                    durations.full(seconds as i64)
+                } else {
+                    durations.short(seconds)
+                })
+            }
             DATE => {
                 let language = language(2)?;
                 let option = argument(1);
@@ -350,7 +352,7 @@ impl FactHost for Formats {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decimal, FullDuration, Language, NumberSeparators};
+    use super::{Decimal, Durations, Language, NumberSeparators};
 
     #[test]
     fn russian_integer_grouping_uses_a_nonbreaking_space() {
@@ -407,17 +409,50 @@ mod tests {
     fn numbers_and_percentages_are_those_of_foundation() {
         for (locale, expected) in [
             ("en_US", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
-            ("de_DE", ["1.234,5", "12.345.678,25", "-12,3\u{a0}%", "1.250\u{a0}%"]),
-            ("es_ES", ["1234,5", "12.345.678,25", "-12,3\u{a0}%", "1250\u{a0}%"]),
-            ("fr_FR", ["1\u{202f}234,5", "12\u{202f}345\u{202f}678,25", "-12,3\u{a0}%", "1\u{202f}250\u{a0}%"]),
-            ("hu_HU", ["1234,5", "12\u{a0}345\u{a0}678,25", "-12,3%", "1250%"]),
+            (
+                "de_DE",
+                ["1.234,5", "12.345.678,25", "-12,3\u{a0}%", "1.250\u{a0}%"],
+            ),
+            (
+                "es_ES",
+                ["1234,5", "12.345.678,25", "-12,3\u{a0}%", "1250\u{a0}%"],
+            ),
+            (
+                "fr_FR",
+                [
+                    "1\u{202f}234,5",
+                    "12\u{202f}345\u{202f}678,25",
+                    "-12,3\u{a0}%",
+                    "1\u{202f}250\u{a0}%",
+                ],
+            ),
+            (
+                "hu_HU",
+                ["1234,5", "12\u{a0}345\u{a0}678,25", "-12,3%", "1250%"],
+            ),
             ("it_IT", ["1234,5", "12.345.678,25", "-12,3%", "1250%"]),
             ("ja_JP", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
             ("ko_KR", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
             ("nl_NL", ["1.234,5", "12.345.678,25", "-12,3%", "1.250%"]),
             ("pt_BR", ["1.234,5", "12.345.678,25", "-12,3%", "1.250%"]),
-            ("ru_RU", ["1\u{a0}234,5", "12\u{a0}345\u{a0}678,25", "-12,3\u{a0}%", "1\u{a0}250\u{a0}%"]),
-            ("uk_UA", ["1\u{a0}234,5", "12\u{a0}345\u{a0}678,25", "-12,3%", "1\u{a0}250%"]),
+            (
+                "ru_RU",
+                [
+                    "1\u{a0}234,5",
+                    "12\u{a0}345\u{a0}678,25",
+                    "-12,3\u{a0}%",
+                    "1\u{a0}250\u{a0}%",
+                ],
+            ),
+            (
+                "uk_UA",
+                [
+                    "1\u{a0}234,5",
+                    "12\u{a0}345\u{a0}678,25",
+                    "-12,3%",
+                    "1\u{a0}250%",
+                ],
+            ),
             ("zh_CN", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
         ] {
             let separators = NumberSeparators::named(locale).expect(locale);
@@ -489,7 +524,7 @@ mod tests {
 
     #[test]
     fn full_duration_matches_russian_word_forms_and_separators() {
-        let russian = FullDuration::named("ru_RU").unwrap();
+        let russian = Durations::named("ru_RU").unwrap();
         for (seconds, expected) in [
             (0, "0 секунд"),
             (12, "12 секунд"),
@@ -499,11 +534,109 @@ mod tests {
             (3_661, "1 час, 1 минута, 1 секунда"),
             (3_600_001, "1\u{a0}000 часов 1 секунда"),
         ] {
-            assert_eq!(russian.write(seconds), expected);
+            assert_eq!(russian.full(seconds), expected);
         }
         assert_eq!(
-            FullDuration::named("en_US").unwrap().write(61),
+            Durations::named("en_US").unwrap().full(61),
             "1 minute, 1 second"
         );
+    }
+
+    #[test]
+    fn durations_are_those_of_foundation() {
+        for (name, short, full, day, long) in [
+            (
+                "en_US",
+                "2m 2s",
+                "2 minutes, 2 seconds",
+                "1d 1h",
+                "5 hours, 5 minutes, 5 seconds",
+            ),
+            (
+                "ru_RU",
+                "2 мин 2 с",
+                "2 минуты 2 секунды",
+                "1 д. 1 ч",
+                "5 часов, 5 минут, 5 секунд",
+            ),
+            (
+                "uk_UA",
+                "2\u{202f}хв 2\u{202f}с",
+                "2 хвилини і 2 секунди",
+                "1\u{202f}д 1\u{202f}г",
+                "5 годин, 5 хвилин і 5 секунд",
+            ),
+            (
+                "de_DE",
+                "2min 2s",
+                "2 Minuten und 2 Sekunden",
+                "1d 1h",
+                "5 Stunden, 5 Minuten und 5 Sekunden",
+            ),
+            (
+                "es_ES",
+                "2 min 2 s",
+                "2 minutos y 2 segundos",
+                "1 d 1 h",
+                "5 horas, 5 minutos y 5 segundos",
+            ),
+            (
+                "fr_FR",
+                "2min 2s",
+                "2 minutes et 2\u{a0}secondes",
+                "1j 1h",
+                "5\u{a0}heures, 5 minutes et 5\u{a0}secondes",
+            ),
+            (
+                "hu_HU",
+                "2 p 2 mp",
+                "2 perc és 2 másodperc",
+                "1 nap 1 ó",
+                "5 óra, 5 perc és 5 másodperc",
+            ),
+            (
+                "it_IT",
+                "2 min 2 s",
+                "2 minuti e 2 secondi",
+                "1 g 1 h",
+                "5 ore, 5 minuti e 5 secondi",
+            ),
+            (
+                "nl_NL",
+                "2 m, 2 s",
+                "2 minuten en 2 seconden",
+                "1 d, 1 u",
+                "5 uur, 5 minuten en 5 seconden",
+            ),
+            (
+                "pt_BR",
+                "2min 2s",
+                "2 minutos e 2 segundos",
+                "1 dia 1h",
+                "5 horas, 5 minutos e 5 segundos",
+            ),
+            ("ja_JP", "2分2秒", "2分 2秒", "1日1時間", "5時間 5分 5秒"),
+            ("ko_KR", "2분 2초", "2분 2초", "1일 1시간", "5시간 5분 5초"),
+            (
+                "zh_CN",
+                "2分钟2秒",
+                "2分钟2秒钟",
+                "1天1小时",
+                "5小时5分钟5秒钟",
+            ),
+        ] {
+            let durations = Durations::named(name).unwrap();
+            assert_eq!(durations.short(122.0), short);
+            assert_eq!(durations.full(122), full);
+            assert_eq!(durations.short(90_000.0), day);
+            assert_eq!(durations.full(18_305), long);
+        }
+        let french = Durations::named("fr_FR").unwrap();
+        assert_eq!(french.full(0), "0\u{a0}seconde");
+        assert_eq!(
+            french.full(3_600_001),
+            "1\u{202f}000\u{a0}heures et 1\u{a0}seconde"
+        );
+        assert_eq!(french.short(86_399.0), "1j");
     }
 }

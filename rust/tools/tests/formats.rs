@@ -148,6 +148,30 @@ test "clock" {
 }
 
 #[test]
+fn the_clock_of_the_library_follows_the_language_of_the_system() {
+    let folder = folder("language-clock");
+    let page = r#"import format
+Text(format.time(1710498030)).id("time")
+Text(format.dateTime(1710498030)).id("date")
+"#;
+    for (system, date) in [
+        ("de_DE.UTF-8", "15.03.2024, 10:20"),
+        ("ru_RU.UTF-8", "15 марта 2024\u{202f}г., 10:20"),
+    ] {
+        let test = format!(
+            r#"test "clock" {{
+    expect(element("time").text == "10:20")
+    expect(element("date").text == "{date}")
+}}
+"#
+        );
+        let output = shown(&folder, page, &test, &[("LC_ALL", system), ("TZ", "UTC")]);
+        assert_eq!(output.trim(), "1 passed, 0 failed");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_language_without_rules_is_refused_and_a_script_still_answers() {
     let folder = folder("refused-formats");
     let settings = [("LOOM_LOCALE", "de_CH"), ("LOOM_TIMEZONE", "UTC")];

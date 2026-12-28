@@ -22,6 +22,7 @@ swift_program = out / "swift-highlight"
 rust_program = out / "target/release/examples/highlight_dump"
 rng = random.Random(args.seed)
 
+SWIFT_HIGHLIGHT_REFERENCE = "865e01a454da01383c4a65af529603c25e913057"
 LOOM = ast.literal_eval((here.parent / "code_editor.py").read_text(encoding="utf-8").split("LOOM = ")[1].split("\n")[0])
 JSON = '{\n  "key": "a\\"b", "n": -1.5e+3,\n  "漢": [true, null, "👩‍👩‍👧"]\n}\n'
 LOOM_PARTS = ["a", "total", "name", " ", "\t", '"', '"""', "/*", "*/", "//", "\\", "\\(", "(", ")", "{", "}", ".", "$", "5%", "#", "\n", "\r\n", "\r",
@@ -34,16 +35,23 @@ def hexed(text):
     return text.encode("utf-8", "surrogatepass").hex() if text else "-"
 
 
+def swift_compiler_source(name):
+    result = subprocess.run(
+        ["git", "show", f"{SWIFT_HIGHLIGHT_REFERENCE}:Sources/LoomCompiler/{name}"],
+        cwd=repo, stdout=subprocess.PIPE, encoding="utf-8", check=True,
+    )
+    return result.stdout.split("\n")
+
+
 def build():
     swiftc = os.environ.get("SWIFTC", "swiftc")
     modules = out / "modules"
     modules.mkdir(exist_ok=True)
-    syntax = (sources / "LoomCompiler/Syntax.swift").read_text(encoding="utf-8").split("\n")
-    api = (sources / "LoomCompiler/SyntaxAPI.swift").read_text(encoding="utf-8").split("\n")
+    syntax = swift_compiler_source("Syntax.swift")
+    api = swift_compiler_source("SyntaxAPI.swift")
     head = next(i for i, line in enumerate(syntax) if line.startswith("indirect enum ExprAST"))
     tail = next(i for i, line in enumerate(api) if "public static func diagnose" in line)
     compiler = out / "compiler.swift"
-    # The lexer and the token functions of LoomCompiler, as the repository has them, without the compiler around them.
     compiler.write_text((here / "compiler_head.swift").read_text(encoding="utf-8") + "\n".join(syntax[2:head]) + "\n" + "\n".join(line for line in api[2:tail] if not line.startswith("import")) + "\n}\n", encoding="utf-8")
     common = [swiftc, "-parse-as-library", "-package-name", "loom", "-suppress-warnings", "-module-cache-path", str(out / "cache")]
     subprocess.run([*common, "-emit-module", "-emit-module-path", modules / "LoomCompiler.swiftmodule", "-module-name", "LoomCompiler", "-c", compiler, "-o", modules / "compiler.o"], check=True)

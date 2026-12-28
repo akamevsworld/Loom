@@ -1,8 +1,8 @@
 use super::{
     English,
     languages::{LANGUAGES, Names},
-    numbers::plural,
     refused,
+    relative::Distance,
     zones::{self, Zone},
 };
 use loom_runtime::{
@@ -627,7 +627,7 @@ fn template(template: &str, english: English) -> Result<String> {
     Ok(format!("{date}{between}{time}"))
 }
 
-pub(super) fn relative(seconds: f64, reference: f64, zone: &Zone) -> Result<String> {
+pub(super) fn relative(seconds: f64, reference: f64, zone: &Zone) -> Result<Distance> {
     let (to, from) = (whole(seconds), whole(reference));
     let span = seconds - reference;
     let forward = span >= 0.0;
@@ -664,22 +664,13 @@ pub(super) fn relative(seconds: f64, reference: f64, zone: &Zone) -> Result<Stri
         .find(|&count| count >= 0 && reached(start + direction * count))
         .unwrap_or(0);
     let left = span.abs() as i64;
-    let (count, unit) = [
-        (count / 12, "year"),
-        (count, "month"),
-        (days / 7, "week"),
-        (days, "day"),
-        (left / 3_600, "hour"),
-        (left / 60, "minute"),
-    ]
-    .into_iter()
-    .find(|&(count, _)| count > 0)
-    .unwrap_or((left, "second"));
-    let text = plural(count, unit);
-    Ok(if forward || count == 0 {
-        format!("in {text}")
-    } else {
-        format!("{text} ago")
+    let counts = [count / 12, count, days / 7, days, left / 3_600, left / 60];
+    let unit = counts.iter().position(|&count| count > 0).unwrap_or(6);
+    let count = counts.get(unit).copied().unwrap_or(left);
+    Ok(Distance {
+        count,
+        unit,
+        ahead: forward || count == 0,
     })
 }
 

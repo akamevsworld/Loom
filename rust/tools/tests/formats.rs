@@ -168,6 +168,29 @@ Text(formatDuration(seconds, "full")).id("full")
 }
 
 #[test]
+fn file_sizes_and_relative_dates_follow_the_language_of_the_system() {
+    let folder = folder("language-sizes");
+    let page = r#"state bytes = 1536
+state now = 1700000000
+Text(formatFileSize(bytes)).id("size")
+Text(relativeDate(now - 7200, now)).id("ago")
+Text(relativeDate(now + 21 * 86400, now)).id("ahead")
+"#;
+    let test = r#"test "sizes and dates" {
+    expect(element("size").text == "1,5 кБ")
+    expect(element("ago").text == "2 часа назад")
+    expect(element("ahead").text == "через 3 недели")
+    set(bytes: 23)
+    expect(element("size").text == "23 байта")
+}
+"#;
+    let settings = [("LOOM_LOCALE", "ru_RU"), ("LOOM_TIMEZONE", "UTC")];
+    let output = shown(&folder, page, test, &settings);
+    assert_eq!(output.trim(), "1 passed, 0 failed");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_language_without_rules_is_refused_and_a_script_still_answers() {
     let folder = folder("refused-formats");
     let settings = [("LOOM_LOCALE", "de_CH"), ("LOOM_TIMEZONE", "UTC")];

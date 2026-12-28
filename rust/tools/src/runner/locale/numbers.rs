@@ -252,18 +252,3 @@ pub(super) fn scaled(bytes: f64) -> (f64, usize) {
     }
     (bytes / powers[index], index)
 }
-
-pub(super) fn file_size(count: f64, exponent: usize) -> String {
-    let number = Decimal::from(count).write(0, 1, "", "");
-    let unit = match exponent {
-        0 if count.round() == 0.0 || count.round() > 1.0 => "bytes",
-        0 => "byte",
-        _ => ["kB", "MB", "GB", "TB", "PB"][exponent.min(5) - 1],
-    };
-    format!("{number} {unit}")
-}
-
-pub(super) fn plural(count: i64, unit: &str) -> String {
-    let number = Decimal::from(count).write(0, 0, "", "");
-    format!("{number} {unit}{}", if count == 1 { "" } else { "s" })
-}

@@ -6,6 +6,8 @@ mod library;
 mod names;
 mod numbers;
 mod plural;
+mod relative;
+mod sizes;
 mod zones;
 
 use dates::{Language, Moment};
@@ -18,6 +20,8 @@ use loom_runtime::{
     values::{Error, Result, Values},
 };
 use numbers::{Decimal, NumberSeparators};
+use relative::RelativeDates;
+use sizes::FileSizes;
 use std::{
     env,
     sync::{Arc, OnceLock},
@@ -116,6 +120,8 @@ pub(super) struct Formats {
     system_numbers: Option<NumberSeparators>,
     language: Option<Language>,
     durations: Option<Durations>,
+    file_sizes: Option<FileSizes>,
+    relative_dates: Option<RelativeDates>,
     clock: Option<English>,
     zone: Result<Zone>,
     local: Result<Zone>,
@@ -130,13 +136,15 @@ impl Formats {
     pub(super) fn system() -> &'static Arc<Self> {
         static SYSTEM: OnceLock<Arc<Formats>> = OnceLock::new();
         SYSTEM.get_or_init(|| {
-            let (english, document_numbers, language, durations) =
+            let (english, document_numbers, language, durations, file_sizes, relative_dates) =
                 chosen_locale("LOOM_LOCALE", "LC_TIME", |name| {
                     (
                         English::named(name),
                         NumberSeparators::named(name),
                         Language::named(name),
                         Durations::named(name),
+                        FileSizes::named(name),
+                        RelativeDates::named(name),
                     )
                 });
             Arc::new(Self {
@@ -145,6 +153,8 @@ impl Formats {
                 system_numbers: chosen_locale("LOOM_LOCALE", "LC_NUMERIC", NumberSeparators::named),
                 language,
                 durations,
+                file_sizes,
+                relative_dates,
                 clock: chosen_locale("LOOM_CLOCK_LOCALE", "LC_TIME", English::named),
                 zone: Zone::chosen(&["LOOM_TIMEZONE", "TZFILE", "TZ"]),
                 local: Zone::chosen(&["TZFILE", "TZ"]),
@@ -236,12 +246,12 @@ impl Formats {
                 return batch.push(&[name.map_or(Input::Null, Input::Text), Input::Null]);
             }
             FILE_SIZE => {
-                english(usize::MAX)?;
+                let sizes = self.file_sizes.map_or_else(refused, Ok)?;
                 let (count, exponent) = numbers::scaled(double(0)?);
                 return batch.push(&[
                     Input::Double(count),
                     Input::Int(exponent as i64),
-                    Input::Text(&numbers::file_size(count, exponent)),
+                    Input::Text(&sizes.write(count, exponent)),
                 ]);
             }
             DURATION => {
@@ -300,12 +310,9 @@ impl Formats {
                 Some(language(1)?.template(template)?)
             }
             RELATIVE => {
-                english(usize::MAX)?;
-                Some(dates::relative(
-                    double(0)?,
-                    double(1)?,
-                    &self.zone.clone()?,
-                )?)
+                let dates = self.relative_dates.map_or_else(refused, Ok)?;
+                let zone = self.zone.clone()?;
+                Some(dates.write(&dates::relative(double(0)?, double(1)?, &zone)?))
             }
             PARTS => match zone(1)? {
                 Some(zone) => {
@@ -358,7 +365,10 @@ impl FactHost for Formats {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decimal, Durations, Language, NumberSeparators};
+    use super::{
+        Decimal, Durations, FileSizes, Language, NumberSeparators, RelativeDates,
+        relative::Distance,
+    };
 
     #[test]
     fn russian_integer_grouping_uses_a_nonbreaking_space() {
@@ -601,5 +611,85 @@ mod tests {
             "1\u{202f}000\u{a0}heures et 1\u{a0}seconde"
         );
         assert_eq!(french.short(86_399.0), "1j");
+    }
+
+    #[test]
+    fn file_sizes_and_relative_dates_are_those_of_foundation() {
+        for (name, sizes, dates) in [
+            (
+                "en_US",
+                ["1 byte", "122 bytes", "2.5 GB"],
+                ["in 1 year", "3 days ago", "25 minutes ago"],
+            ),
+            (
+                "ru_RU",
+                ["1 байт", "122 байта", "2,5 ГБ"],
+                ["через 1 год", "3 дня назад", "25 минут назад"],
+            ),
+            (
+                "uk_UA",
+                ["1 байт", "122 байти", "2,5 ГБ"],
+                ["через 1 рік", "3 дні тому", "25 хвилин тому"],
+            ),
+            (
+                "de_DE",
+                ["1\u{a0}Byte", "122 Byte", "2,5\u{a0}GB"],
+                ["in 1 Jahr", "vor 3 Tagen", "vor 25 Minuten"],
+            ),
+            (
+                "es_ES",
+                ["1 byte", "122 bytes", "2,5 GB"],
+                ["dentro de 1 año", "hace 3 días", "hace 25 minutos"],
+            ),
+            (
+                "fr_FR",
+                ["1\u{a0}octet", "122\u{a0}octets", "2,5\u{202f}Go"],
+                ["dans 1 an", "il y a 3 jours", "il y a 25 minutes"],
+            ),
+            (
+                "hu_HU",
+                ["1 bájt", "122 bájt", "2,5 GB"],
+                ["1 év múlva", "3 nappal ezelőtt", "25 perccel ezelőtt"],
+            ),
+            (
+                "it_IT",
+                ["1 byte", "122 byte", "2,5 GB"],
+                ["tra 1 anno", "3 giorni fa", "25 minuti fa"],
+            ),
+            (
+                "nl_NL",
+                ["1 byte", "122 byte", "2,5 GB"],
+                ["over 1 jaar", "3 dagen geleden", "25 minuten geleden"],
+            ),
+            (
+                "pt_BR",
+                ["1 byte", "122 bytes", "2,5 GB"],
+                ["em 1 ano", "há 3 dias", "há 25 minutos"],
+            ),
+            (
+                "ja_JP",
+                ["1バイト", "122バイト", "2.5 GB"],
+                ["1 年後", "3 日前", "25 分前"],
+            ),
+            (
+                "ko_KR",
+                ["1바이트", "122바이트", "2.5GB"],
+                ["1년 후", "3일 전", "25분 전"],
+            ),
+            (
+                "zh_CN",
+                ["1字节", "122字节", "2.5 GB"],
+                ["1年后", "3天前", "25分钟前"],
+            ),
+        ] {
+            let writer = FileSizes::named(name).unwrap();
+            let written =
+                [(1.0, 0), (122.0, 0), (2.5, 3)].map(|(count, at)| writer.write(count, at));
+            assert_eq!(written, sizes);
+            let writer = RelativeDates::named(name).unwrap();
+            let written = [(1, 0, true), (3, 3, false), (25, 5, false)]
+                .map(|(count, unit, ahead)| writer.write(&Distance { count, unit, ahead }));
+            assert_eq!(written, dates);
+        }
     }
 }

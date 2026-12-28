@@ -148,6 +148,27 @@ test "clock" {
 }
 
 #[test]
+fn compact_numbers_and_percentages_follow_the_language() {
+    let folder = folder("compact");
+    let page = r#"VStack {
+    Text(formatCompactNumber(120142)).id("compact")
+    Text(formatPercent(0.125, 1)).id("percent")
+}
+"#;
+    let test = r#"test "russian" {
+    expect(element("compact").text == "120,1K")
+    expect(element("percent").text == "12,5\u{a0}%")
+    expect(formatCompactNumber(1200, "de_DE") == "1,2K" && formatCompactNumber(1200, "en_US") == "1.2K")
+    expect(formatPercent(12.5, nil, "nl_NL") == "1.250%")
+}
+"#
+    .replace("\\u{a0}", "\u{a0}");
+    let output = shown(&folder, page, &test, &[("LOOM_LOCALE", "ru_RU")]);
+    assert_eq!(output.trim(), "1 passed, 0 failed");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_language_without_rules_is_refused_and_a_script_still_answers() {
     let folder = folder("refused-formats");
     let settings = [("LOOM_LOCALE", "de_CH"), ("LOOM_TIMEZONE", "UTC")];

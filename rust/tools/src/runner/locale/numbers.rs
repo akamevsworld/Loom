@@ -41,46 +41,47 @@ fn currency_digits(code: &str) -> i32 {
 pub(super) struct NumberSeparators {
     pub(super) decimal: &'static str,
     pub(super) grouping: &'static str,
+    pub(super) percent: &'static str,
     min_grouped_digits: i32,
 }
 
 impl NumberSeparators {
-    const ENGLISH: Self = Self {
-        decimal: ".",
-        grouping: ",",
-        min_grouped_digits: 4,
-    };
-    const DOT_GROUPING: Self = Self {
-        decimal: ",",
-        grouping: ".",
-        min_grouped_digits: 4,
-    };
-    const DOT_GROUPING_FROM_FIVE: Self = Self {
-        min_grouped_digits: 5,
-        ..Self::DOT_GROUPING
-    };
-    const NONBREAKING_SPACE_GROUPING: Self = Self {
-        decimal: ",",
-        grouping: "\u{a0}",
-        min_grouped_digits: 4,
-    };
+    const ENGLISH: Self = Self::new(".", ",", 4, "%");
+    const RUSSIAN: Self = Self::new(",", "\u{a0}", 4, "\u{a0}%");
+
+    const fn new(
+        decimal: &'static str,
+        grouping: &'static str,
+        min_grouped_digits: i32,
+        percent: &'static str,
+    ) -> Self {
+        Self {
+            decimal,
+            grouping,
+            percent,
+            min_grouped_digits,
+        }
+    }
 
     pub(super) fn named(name: &str) -> Option<Self> {
         let identifier = name
             .strip_suffix(".UTF-8")
             .or_else(|| name.strip_suffix(".utf8"))
             .unwrap_or(name);
-        match identifier {
-            "de" | "de_DE" | "de-DE" | "nl" | "nl_NL" | "nl-NL" | "pt" | "pt_BR" | "pt-BR" => {
-                Some(Self::DOT_GROUPING)
+        Some(match identifier {
+            "de" | "de_DE" | "de-DE" => Self::new(",", ".", 4, "\u{a0}%"),
+            "es" | "es_ES" | "es-ES" => Self::new(",", ".", 5, "\u{a0}%"),
+            "fr" | "fr_FR" | "fr-FR" => Self::new(",", "\u{202f}", 4, "\u{a0}%"),
+            "hu" | "hu_HU" | "hu-HU" => Self::new(",", "\u{a0}", 5, "%"),
+            "it" | "it_IT" | "it-IT" => Self::new(",", ".", 5, "%"),
+            "nl" | "nl_NL" | "nl-NL" | "pt" | "pt_BR" | "pt-BR" => Self::new(",", ".", 4, "%"),
+            "uk" | "uk_UA" | "uk-UA" => Self::new(",", "\u{a0}", 4, "%"),
+            "ja" | "ja_JP" | "ja-JP" | "ko" | "ko_KR" | "ko-KR" | "zh" | "zh_CN" | "zh-CN" => {
+                Self::ENGLISH
             }
-            "es" | "es_ES" | "es-ES" | "it" | "it_IT" | "it-IT" => {
-                Some(Self::DOT_GROUPING_FROM_FIVE)
-            }
-            "uk" | "uk_UA" | "uk-UA" => Some(Self::NONBREAKING_SPACE_GROUPING),
-            _ if russian_locale(name) => Some(Self::NONBREAKING_SPACE_GROUPING),
-            _ => English::named(name).map(|_| Self::ENGLISH),
-        }
+            _ if russian_locale(name) => Self::RUSSIAN,
+            _ => English::named(name).map(|_| Self::ENGLISH)?,
+        })
     }
 }
 
@@ -296,7 +297,7 @@ impl FullDuration {
                             0,
                             "",
                             "",
-                            NumberSeparators::NONBREAKING_SPACE_GROUPING,
+                            NumberSeparators::RUSSIAN,
                         );
                         format!("{number} {}", russian[form])
                     }

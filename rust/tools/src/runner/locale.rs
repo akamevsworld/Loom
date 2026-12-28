@@ -162,6 +162,13 @@ impl Formats {
             }
             .map_or_else(refused, Ok)
         };
+        let numbers = |at: usize| {
+            match text(at)? {
+                Some(name) => NumberSeparators::named(name),
+                None => self.document_numbers,
+            }
+            .map_or_else(refused, Ok)
+        };
         let language = |at: usize| {
             match text(at)? {
                 Some(name) => Language::named(name),
@@ -194,7 +201,7 @@ impl Formats {
                 Err(_) => None,
             },
             NUMBER => {
-                let separators = self.document_numbers.map_or_else(refused, Ok)?;
+                let separators = numbers(usize::MAX)?;
                 Some(decimal(0)?.write_separated(0, places(1).unwrap_or(3), "", "", separators))
             }
             CURRENCY => {
@@ -202,21 +209,19 @@ impl Formats {
                 Some(decimal(0)?.currency(code, english(usize::MAX)?))
             }
             PERCENT => {
-                english(2)?;
+                let separators = numbers(2)?;
                 let number = Decimal::from(double(0)? * 100.0);
-                Some(number.write(0, places(1).unwrap_or(0), "", "%"))
+                let digits = places(1).unwrap_or(0);
+                Some(number.write_separated(0, digits, "", separators.percent, separators))
             }
             UNITS => {
-                let separators = self.document_numbers.map_or_else(refused, Ok)?;
+                let separators = numbers(usize::MAX)?;
                 return batch.push(&[
                     Input::Text(separators.decimal),
                     Input::Text(separators.grouping),
                 ]);
             }
-            COMPACT => {
-                english(1)?;
-                Some(".".to_owned())
-            }
+            COMPACT => Some(numbers(1)?.decimal.to_owned()),
             CURRENCY_NAME => {
                 let code = text(0)?.ok_or(Error::InvalidReference)?;
                 let name = names::named("currency", code, english(1)?)?;
@@ -396,6 +401,37 @@ mod tests {
             );
         }
         assert!(NumberSeparators::named("de_CH").is_none());
+    }
+
+    #[test]
+    fn numbers_and_percentages_are_those_of_foundation() {
+        for (locale, expected) in [
+            ("en_US", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
+            ("de_DE", ["1.234,5", "12.345.678,25", "-12,3\u{a0}%", "1.250\u{a0}%"]),
+            ("es_ES", ["1234,5", "12.345.678,25", "-12,3\u{a0}%", "1250\u{a0}%"]),
+            ("fr_FR", ["1\u{202f}234,5", "12\u{202f}345\u{202f}678,25", "-12,3\u{a0}%", "1\u{202f}250\u{a0}%"]),
+            ("hu_HU", ["1234,5", "12\u{a0}345\u{a0}678,25", "-12,3%", "1250%"]),
+            ("it_IT", ["1234,5", "12.345.678,25", "-12,3%", "1250%"]),
+            ("ja_JP", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
+            ("ko_KR", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
+            ("nl_NL", ["1.234,5", "12.345.678,25", "-12,3%", "1.250%"]),
+            ("pt_BR", ["1.234,5", "12.345.678,25", "-12,3%", "1.250%"]),
+            ("ru_RU", ["1\u{a0}234,5", "12\u{a0}345\u{a0}678,25", "-12,3\u{a0}%", "1\u{a0}250\u{a0}%"]),
+            ("uk_UA", ["1\u{a0}234,5", "12\u{a0}345\u{a0}678,25", "-12,3%", "1\u{a0}250%"]),
+            ("zh_CN", ["1,234.5", "12,345,678.25", "-12.3%", "1,250%"]),
+        ] {
+            let separators = NumberSeparators::named(locale).expect(locale);
+            let write = |number: f64, digits, after| {
+                Decimal::from(number).write_separated(0, digits, "", after, separators)
+            };
+            let made = [
+                write(1_234.5, 3, ""),
+                write(12_345_678.25, 3, ""),
+                write(-12.34, 1, separators.percent),
+                write(1_250.0, 0, separators.percent),
+            ];
+            assert_eq!(made, expected, "{locale}");
+        }
     }
 
     #[test]

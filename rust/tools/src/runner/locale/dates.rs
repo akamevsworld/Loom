@@ -57,6 +57,13 @@ impl Language {
             .or_else(|| Names::named(name).map(Self::Other))
     }
 
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::English(_) => "en",
+            Self::Other(names) => names.code,
+        }
+    }
+
     pub(super) fn style(self, name: &str) -> Option<String> {
         match self {
             Self::English(english) => style(name, english),
@@ -464,7 +471,7 @@ fn parts(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-pub(super) fn style(name: &str, english: English) -> Option<String> {
+fn style(name: &str, english: English) -> Option<String> {
     let (date, time) = parts(name)?;
     let day = match (date, english.day_first()) {
         ("short", false) => "M/d/yy",

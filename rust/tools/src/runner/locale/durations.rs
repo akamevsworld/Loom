@@ -1,45 +1,27 @@
-use super::numbers::{Decimal, NumberSeparators};
-
-#[derive(Clone, Copy)]
-enum Plural {
-    One,
-    BelowTwo,
-    Slavic,
-}
-
-impl Plural {
-    fn form(self, count: i64) -> usize {
-        match (self, count % 100, count % 10) {
-            (Self::One, ..) => usize::from(count != 1),
-            (Self::BelowTwo, ..) => usize::from(count > 1),
-            (Self::Slavic, 11..=14, _) => 2,
-            (Self::Slavic, _, 1) => 0,
-            (Self::Slavic, _, 2..=4) => 1,
-            (Self::Slavic, ..) => 2,
-        }
-    }
-}
-
-type Units<const N: usize> = [&'static [&'static str]; N];
+use super::{
+    numbers::{Decimal, NumberSeparators},
+    plural::{Forms, Plural},
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Durations {
     numbers: NumberSeparators,
     plural: Plural,
-    full: Units<3>,
+    full: [Forms; 3],
     comma: &'static str,
     last: &'static str,
     pair: &'static str,
-    short: Units<4>,
+    short: [Forms; 4],
     gap: &'static str,
 }
 
 impl Durations {
     pub(super) fn named(name: &str) -> Option<Self> {
         let numbers = NumberSeparators::named(name)?;
+        let language = name.get(..2)?;
         let english = Self {
             numbers,
-            plural: Plural::One,
+            plural: Plural::of(language),
             full: [
                 &[" hour", " hours"],
                 &[" minute", " minutes"],
@@ -51,7 +33,7 @@ impl Durations {
             short: [&["d"], &["h"], &["m"], &["s"]],
             gap: " ",
         };
-        Some(match name.get(..2)? {
+        Some(match language {
             "de" => Self {
                 full: [
                     &[" Stunde", " Stunden"],
@@ -75,7 +57,6 @@ impl Durations {
                 ..english
             },
             "fr" => Self {
-                plural: Plural::BelowTwo,
                 full: [
                     &["\u{a0}heure", "\u{a0}heures"],
                     &[" minute", " minutes"],
@@ -134,7 +115,6 @@ impl Durations {
                 ..english
             },
             "pt" => Self {
-                plural: Plural::BelowTwo,
                 full: [
                     &[" hora", " horas"],
                     &[" minuto", " minutos"],
@@ -146,7 +126,6 @@ impl Durations {
                 ..english
             },
             "ru" => Self {
-                plural: Plural::Slavic,
                 full: [
                     &[" час", " часа", " часов"],
                     &[" минута", " минуты", " минут"],
@@ -157,7 +136,6 @@ impl Durations {
                 ..english
             },
             "uk" => Self {
-                plural: Plural::Slavic,
                 full: [
                     &[" година", " години", " годин"],
                     &[" хвилина", " хвилини", " хвилин"],
@@ -190,13 +168,13 @@ impl Durations {
         &self,
         mut rest: i64,
         lengths: [i64; N],
-        units: Units<N>,
+        units: [Forms; N],
     ) -> Vec<String> {
         let mut parts = Vec::new();
         for (length, forms) in lengths.into_iter().zip(units) {
             if rest >= length || length == 1 && parts.is_empty() {
                 let count = rest / length;
-                let unit = forms[self.plural.form(count).min(forms.len() - 1)];
+                let unit = self.plural.word(count, forms);
                 parts.push(Decimal::from(count).write_separated(0, 0, "", unit, self.numbers));
             }
             rest %= length;

@@ -156,6 +156,10 @@ fn is_paste(down: bool, modifiers: Modifiers, key: &str) -> bool {
     down && modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform && key == "v"
 }
 
+fn text_for_key(paste: bool, key_char: Option<String>, clipboard: Option<String>) -> String {
+    if paste { clipboard.unwrap_or_default() } else { key_char.unwrap_or_default() }
+}
+
 pub fn takes(key: &Keystroke, down: bool, held: bool, cx: &App) -> bool {
     let Some((_, page)) = FOCUS.get().filter(|(window, _)| *window == panes::current()) else { return false };
     if HELD.get() == Some(page) {
@@ -164,8 +168,9 @@ pub fn takes(key: &Keystroke, down: bool, held: bool, cx: &App) -> bool {
     let Some(send) = TYPE.get() else { return false };
     let Modifiers { shift, control, alt, platform, .. } = key.modifiers;
     let flags = [shift, control, alt, platform, down, held].iter().enumerate().fold(0, |flags, (bit, on)| flags | u32::from(*on) << bit);
-    let pasted = if is_paste(down, key.modifiers, &key.key) { cx.read_from_clipboard().and_then(|item| item.text()) } else { None };
-    let typed = pasted.or_else(|| key.key_char.clone()).unwrap_or_default();
+    let paste = is_paste(down, key.modifiers, &key.key);
+    let pasted = if paste { cx.read_from_clipboard().and_then(|item| item.text()) } else { None };
+    let typed = text_for_key(paste, key.key_char.clone(), pasted);
     if let (Ok(name), Ok(typed)) = (char_p::Box::try_from(key.key.clone()), char_p::Box::try_from(typed)) {
         send(page, flags, name.as_ref().into(), typed.as_ref().into());
     }
@@ -260,6 +265,13 @@ mod tests {
         assert!(!is_paste(true, Modifiers::alt(), "v"));
         assert!(!is_paste(false, ctrl, "v"));
         assert!(!is_paste(true, ctrl, "c"));
+    }
+
+    #[test]
+    fn empty_plain_ctrl_v_does_not_type_v() {
+        assert_eq!(text_for_key(true, Some("v".into()), None), "");
+        assert_eq!(text_for_key(true, Some("v".into()), Some("clipboard".into())), "clipboard");
+        assert_eq!(text_for_key(false, Some("v".into()), None), "v");
     }
 
     #[test]

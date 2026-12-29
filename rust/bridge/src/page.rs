@@ -2860,6 +2860,15 @@ impl AccessHost for Spoken<'_> {
         })).unwrap_or_default()
     }
 
+    fn secret_text(&self, session: &Session<'_>, instance: u32) -> Option<String> {
+        let mut request = vec![0; 32];
+        host::append_text_measure(session, instance, &mut request)?;
+        self.1?.ask_with(host::HOSTED_LINKS, &mut request, |reply| packet(reply, |value| match list(value)? {
+            [Input::Text(words)] => Some((*words).to_owned()),
+            _ => None,
+        }))
+    }
+
     fn marks_media(&self) -> bool {
         true
     }

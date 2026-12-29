@@ -1244,14 +1244,18 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         }
         takeUpdates()
         keepElements()
-        session.engine.scale = CGFloat(scale)
-        session.engine.interfaceScale = RenderWindows.current.interfaceScale
+        prepareEngine(scale)
         let viewport = CGSize(width: room.width, height: shown ? size.height : room.height)
         wakeHostedPage()
         let root = layout(in: viewport)
         let (list, changed) = session.insetTopLists(by: inset) { window($0).apply(.zero).y < 1 }
         fittedList = list
         return (changed && list != nil ? layout(in: viewport) : root, list)
+    }
+
+    func prepareEngine(_ scale: Double) {
+        let engine = session.engine
+        (engine.scale, engine.interfaceScale, engine.mediaGeneration) = (CGFloat(scale), RenderWindows.current.interfaceScale, type.imageRevision)
     }
 
     public func openMenus(under button: CGRect, _ handler: () -> Void) {

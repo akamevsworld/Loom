@@ -371,6 +371,7 @@ public final class LoomRustSession {
     package private(set) var layoutRevision = 1
     public func invalidateAllLayout() {
         layoutRevision &+= 1
+        root.subtreeInvalidated = true
         root.forEachInSubtree { e in
             e.measuredFor = nil
             e.needsLayout = true
@@ -1227,8 +1228,7 @@ public final class LoomRustSession {
 
     func prepareLayout(_ layout: LoomHostLayout) -> Bool {
         guard thread == ObjectIdentifier(Thread.current), !measuringLeaf, handle != nil, permitsPageSession else { return false }
-        if owner != nil || layout.hostedSession === self { return true }
-        if text !== layout.measurer { text = layout.measurer; layoutRevision &+= 1 }
+        if owner == nil, layout.hostedSession !== self, text !== layout.measurer { text = layout.measurer; layoutRevision &+= 1 }
         if root.subtreeInvalidated {
             guard handle?.observe([.string("invalidateLayout")]) != nil else { return false }
             root.subtreeInvalidated = false

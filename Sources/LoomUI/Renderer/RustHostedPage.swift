@@ -930,7 +930,7 @@ extension Screen {
             guard hostedPage?.settle() != false else { return "pending scroll" }
             scrollActions.submit(self)
         }
-        (session.engine.scale, session.engine.interfaceScale) = (CGFloat(scale), RenderWindows.current.interfaceScale)
+        prepareEngine(scale)
         painter.scale = CGFloat(scale)
         let held = hostedPage ?? RustHostedPage(clock, painter.swipes)
         if let stable = held.stableArtworks(painter.artworks) { painter.artworks = stable }

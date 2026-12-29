@@ -87,8 +87,13 @@ impl Reply {
 
     fn finish(self, event: Event, message: Option<&Message>) {
         match self {
-            Self::Handle(id, ..) => {
+            Self::Handle(id, interface, ..) => {
                 let (code, handle) = handle(message);
+                if code == 1 && interface == CHOOSER {
+                    portal(|p| {
+                        p.choosers.insert(handle.clone(), id);
+                    });
+                }
                 emit(event, 1, id, code, &handle);
             }
             Self::Awake(id, _) => {
@@ -133,6 +138,7 @@ struct Portal {
     pending: bus::Calls<Reply>,
     options: HashMap<String, Value<'static>>,
     filters: Vec<Filter>,
+    choosers: HashMap<String, u32>,
 }
 
 static PORTAL: Mutex<Option<Portal>> = Mutex::new(None);
@@ -221,10 +227,16 @@ fn receive(event: Event, located: Located, message: &Message) {
                 }
                 emit(event, 5, 0, parsed.as_ref().map_or(u32::MAX, |(code, _)| *code), path);
                 let (code, uris) = parsed.map_or((u32::MAX, Vec::new()), |(code, results)| outcome(code, results));
+                let chooser = portal(|p| p.choosers.get(path).copied()).flatten().unwrap_or_default();
                 for uri in &uris {
-                    emit(event, 2, 0, 0, uri);
+                    emit(event, 2, chooser, 0, uri);
                 }
-                emit(event, 3, 0, code, path);
+                emit(event, 3, chooser, code, path);
+                if chooser != 0 {
+                    portal(|p| {
+                        p.choosers.remove(path);
+                    });
+                }
             }
             (Some(SESSION), Some("Closed")) if genuine => emit(event, 6, 0, 0, path),
             (Some(location::INTERFACE), Some("LocationUpdated")) if genuine && path == PATH => {
@@ -277,6 +289,7 @@ fn receive(event: Event, located: Located, message: &Message) {
                             return Vec::new();
                         }
                         p.owner_generation = p.owner_generation.wrapping_add(1);
+                        p.choosers.clear();
                         p.pending.reset()
                     });
                     if !old.is_empty() {
@@ -348,7 +361,7 @@ fn connect(connection: Connection, event: Event, located: Located) -> zbus::Resu
     let name = connection.unique_name().map(|name| name.to_string()).unwrap_or_default();
     let entry = Portal {
         connection, event, owner, owner_generation: 0, network_signals, network_changed: None,
-        pending, options: HashMap::new(), filters: Vec::new(),
+        pending, options: HashMap::new(), filters: Vec::new(), choosers: HashMap::new(),
     };
     let spawn = |task: Box<dyn FnOnce() + Send + 'static>| {
         thread::Builder::new().name("loom-portal".into()).spawn(task).map(|_| ())

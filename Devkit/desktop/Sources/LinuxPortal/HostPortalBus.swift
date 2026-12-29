@@ -33,7 +33,7 @@ public final class HostPortalBus: PortalBus, PortalWorkspaceBus, PortalLocationB
     private let bindings = Listeners<PortalShortcutResponse>()
     private let signals = HostEventObservers<PortalShortcutSignal>()
     private let warnings = HostEventObservers<UInt8>()
-    private var uris: [String] = []
+    private var uris: [UInt32: [String]] = [:]
     private var shortcuts: [PortalBoundShortcut] = []
     private var answer: (session: String?, shortcuts: [PortalBoundShortcut]?)
     private var isConnected = false
@@ -280,12 +280,9 @@ public final class HostPortalBus: PortalBus, PortalWorkspaceBus, PortalLocationB
             replies.answer(id, chooser)
             responses.notify((chooser, PortalFileChooserResponse(code: .max, uris: [])))
         case 2:
-            lock.withLock { uris.append(text) }
+            lock.withLock { uris[id, default: []].append(text) }
         case 3:
-            let uris = lock.withLock {
-                defer { self.uris = [] }
-                return self.uris
-            }
+            let uris = lock.withLock { self.uris.removeValue(forKey: id) ?? [] }
             responses.notify((text, PortalFileChooserResponse(code: code, uris: uris)))
         case 5:
             let answer = lock.withLock {
@@ -321,7 +318,7 @@ public final class HostPortalBus: PortalBus, PortalWorkspaceBus, PortalLocationB
         default:
             let (unanswered, pending, network, screenCast, appearance, contrastChanged) = lock.withLock {
                 proxies = [:]
-                uris = []
+                uris = [:]
                 shortcuts = []
                 answer = (nil, nil)
                 let pending = lookups.removeAll()

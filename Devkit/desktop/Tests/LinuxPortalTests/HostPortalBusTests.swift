@@ -54,6 +54,25 @@ final class HostPortalBusTests: XCTestCase {
         XCTAssertEqual(answers.all, [.failed, .proxies(["direct://"])])
     }
 
+    func testParallelChooserResponsesKeepTheirUrisWithTheirHandles() {
+        let bus = connected()
+        var first: [PortalFileChooserResponse] = [], second: [PortalFileChooserResponse] = []
+        let firstObservation = bus.onResponse(handle: "/request/first") { first.append($0) }
+        let secondObservation = bus.onResponse(handle: "/request/second") { second.append($0) }
+        defer {
+            firstObservation.cancel()
+            secondObservation.cancel()
+        }
+
+        bus.receive(2, id: 1, code: 0, text: "file:///first")
+        bus.receive(2, id: 2, code: 0, text: "file:///second")
+        bus.receive(3, id: 1, code: 0, text: "/request/first")
+        bus.receive(3, id: 2, code: 0, text: "/request/second")
+
+        XCTAssertEqual(first, [PortalFileChooserResponse(code: 0, uris: ["file:///first"])])
+        XCTAssertEqual(second, [PortalFileChooserResponse(code: 0, uris: ["file:///second"])])
+    }
+
     func testARefusedDialogFailsAndOnlyAMissingPortalHasNoHandle() {
         let path = "/org/freedesktop/portal/desktop/request/1_1/token", failed = PortalFileChooserResponse(code: .max, uris: [])
         for (code, text, handle, ends) in [(0, "", nil, []), (1, "/request/1", "/request/1", []), (2, "", path, [failed])]

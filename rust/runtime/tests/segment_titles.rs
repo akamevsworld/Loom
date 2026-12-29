@@ -57,6 +57,15 @@ fn widths(session: &mut Session<'_>, page: &mut PageLayout) -> Vec<f64> {
 
 #[test]
 fn segments_take_the_width_of_changed_titles_and_icons() {
+    check(false);
+}
+
+#[test]
+fn a_page_placed_for_the_host_counts_the_icons_of_segments() {
+    check(true);
+}
+
+fn check(frames_only: bool) {
     let hex = include_str!("fixtures/segment-titles.txt").trim();
     let bytes: Vec<_> = (0..hex.len())
         .step_by(2)
@@ -65,6 +74,7 @@ fn segments_take_the_width_of_changed_titles_and_icons() {
     let document = decode(&bytes, DecodeProfile::Bundled).unwrap();
     let mut session = Session::open(document, Trust::App).unwrap();
     let mut page = PageLayout::default();
+    page.frames_only = frames_only;
     assert_eq!(widths(&mut session, &mut page), [82., 112.]);
     let mut set = |titles: [(&str, &[Input<'_>]); 2]| {
         let rows = titles.map(|(title, icons)| {

@@ -115,6 +115,21 @@ extension LoomRustSession {
         return result
     }
 
+    package func handles(_ elements: [Element], _ observe: ([Value]) -> LoomRustReader?) -> [(id: Int, index: Int, element: Element)] {
+        var known: [ObjectIdentifier: [Value]] = [:]
+        let paths = elements.compactMap { pagePath(to: $0, &known).map(Value.list) }
+        guard !paths.isEmpty, paths.count == elements.count, var reply = observe([.string("rowHandles"), .list(paths)]) else { return [] }
+        return elements.compactMap { e in
+            guard let id = reply.integer(8), let index = reply.count(), index != UInt32.max else { return nil }
+            return (Int(truncatingIfNeeded: id), index, e)
+        }
+    }
+
+    package func element(_ id: Int, _ node: Int32, _ observe: ([Value]) -> LoomRustReader?) -> Element? {
+        let matches = handles(elements { $0.node == node }[node] ?? [], observe).filter { $0.id == id }
+        return matches.count == 1 ? matches[0].element : nil
+    }
+
     package func scrollElements(andTokenFields tokens: Bool = false) -> [Int32: [Element]] {
         let isWanted = { (kind: NodeKind) in kind.isScroll || tokens && kind == .tokenField }
         return elements({ isWanted($0.kind) }, branches: document.memoized(tokens ? "scroll and token branches" : "scroll branches") { Self.branches(document.nodes, holding: isWanted) })

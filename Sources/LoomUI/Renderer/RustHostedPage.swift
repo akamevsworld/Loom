@@ -384,25 +384,14 @@ final class RustHostedPage: ElementBodies, HostTextCache {
 
     private func ask(_ request: [Value]) -> [Value]? { var reader = observe(request); return reader?.values() }
 
-    func handles(_ elements: [Element]) -> [(id: Int, index: Int, element: Element)] {
-        var known: [ObjectIdentifier: [Value]] = [:]
-        let paths = elements.compactMap { runtime?.pagePath(to: $0, &known).map(Value.list) }
-        guard !paths.isEmpty, paths.count == elements.count, var reply = observe([.string("rowHandles"), .list(paths)]) else { return [] }
-        return elements.compactMap { e in
-            guard let id = reply.integer(8), let index = reply.count(), index != UInt32.max else { return nil }
-            return (Int(truncatingIfNeeded: id), index, e)
-        }
-    }
+    func handles(_ elements: [Element]) -> [(id: Int, index: Int, element: Element)] { runtime?.handles(elements, observe) ?? [] }
 
     func target(_ query: [Value]) -> Element? {
         guard var r = observe(query), let id = r.integer(8), let node = r.count() else { return nil }
         return element(Int(truncatingIfNeeded: id), Int32(truncatingIfNeeded: node))
     }
 
-    func element(_ id: Int, _ node: Int32) -> Element? {
-        let matches = handles(runtime?.elements { $0.node == node }[node] ?? []).filter { $0.id == id }
-        return matches.count == 1 ? matches[0].element : nil
-    }
+    func element(_ id: Int, _ node: Int32) -> Element? { runtime?.element(id, node, observe) }
 
     func takeCalls(_ name: String) -> [(Element, Value)] {
         clearsTokens = clearsTokens && name != "cleared"

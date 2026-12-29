@@ -339,4 +339,17 @@ final class TextDragTests: DesktopTextTestCase {
             XCTAssertEqual(try text(screen, "other"), "abc def", options)
         }
     }
+
+    func testTextDropsIntoAFieldOfAPageThatTakesOnlyFiles() throws {
+        let screen = try open("""
+        VStack { TextField("Note", text: $note).id("note").fillWidth(); Text(other).id("other") }.dropKinds("files").onDrop { other = "taken" }
+        """)
+        let spot = try place(screen, "note", 4)
+        screen.carry(DraggedContent(text: "big "))
+        XCTAssertTrue(screen.dropFiles(at: spot))
+        XCTAssertEqual(try text(screen, "note"), "one big two three")
+        screen.files = ["a"]
+        XCTAssertTrue(screen.dropFiles(at: spot))
+        XCTAssertEqual(try text(screen, "other"), "taken")
+    }
 }

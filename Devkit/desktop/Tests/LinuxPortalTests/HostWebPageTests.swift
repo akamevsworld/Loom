@@ -288,6 +288,18 @@ final class HostWebPageTests: XCTestCase {
         XCTAssertEqual(received[4]["held"] as? Bool, false)
     }
 
+    func testNavigationClearsCompositionAndFieldOverlay() {
+        let page = HostWebPage([:], pane: nil, client: Client())
+        defer { page.close() }
+
+        page.receive("field", ["field": ["x": 1, "y": 2, "height": 16, "size": 12]])
+        page.compose("に")
+        page.load(URL(string: "site://pages/next")!, prefersCache: false)
+
+        XCTAssertNil(page.field)
+        XCTAssertEqual(page.composed, "")
+    }
+
     func testEndClearsHeldButtonSoSubsequentMoveIsNotHeld() throws {
         try startCommandLogger()
         let page = HostWebPage([:], pane: nil, client: Client())

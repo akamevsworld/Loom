@@ -1005,6 +1005,15 @@ pub(crate) mod tests {
             assert!(answer(request, Some(&w.0)));
             return;
         }
+        if kind == HOSTED_LINKS && host == 18 {
+            assert!(question.windows(4).any(|at| at == b"word"));
+            w.byte(6).unwrap();
+            w.count(1).unwrap();
+            w.byte(5).unwrap();
+            w.string("2. amber").unwrap();
+            assert!(answer(request, Some(&w.0)));
+            return;
+        }
         if kind == HOSTED_LINKS && host == 16 {
             let is_closed = question.windows(6).any(|at| at == b"closed");
             let links = if is_closed { [("One", "closed"), ("two", "locked")] } else { [("One", "first"), ("two", "second")] };
@@ -1141,6 +1150,21 @@ pub(crate) mod tests {
             drop(guard);
             assert!(crate::free(id));
         }
+    }
+
+    #[test]
+    fn a_secret_text_is_read_only_where_sensitive_text_may_be_read() {
+        let document = crate::page::motion_tests::test_document(r#"Text("ignored").secretText("word", format: "2. %@")"#);
+        let id = crate::page::open_hosted(Some(&document), 2, Some(&opening()), Asker::new(18, native)).id;
+        let area = loom_runtime::model::Frame { x: 0., y: 0., width: 320., height: 480. };
+        for reads in [false, true] {
+            let told = crate::page::told(id, reads, area);
+            assert_eq!(told.state, crate::DONE);
+            let bytes = (*crate::find::<Vec<u8>>(told.id).unwrap()).clone();
+            let has = |words: &str| bytes.windows(words.len()).any(|at| at == words.as_bytes());
+            assert_eq!((has("2. amber"), has("ignored")), (reads, false));
+        }
+        assert!(crate::free(id));
     }
 
     #[test]

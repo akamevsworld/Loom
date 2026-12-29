@@ -112,7 +112,7 @@ pub trait AccessHost {
         false
     }
 
-    fn secret_text(&self, _instance: u32) -> Option<String> {
+    fn secret_text(&self, _session: &Session<'_>, _instance: u32) -> Option<String> {
         None
     }
 
@@ -468,7 +468,7 @@ impl<'d, H: AccessHost> Reader<'_, 'd, H> {
         let instance = self.page.instance_of(e);
         let raw = if !self.string(e, key::SECRET_TEXT)?.is_empty() {
             let read = self.host.reads_sensitive();
-            read.then(|| self.host.secret_text(instance)).flatten().unwrap_or_default()
+            read.then(|| self.host.secret_text(self.session, instance)).flatten().unwrap_or_default()
         } else {
             self.styled(e)?.0
         };

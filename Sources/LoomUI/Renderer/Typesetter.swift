@@ -627,9 +627,8 @@ public final class Typesetter: LoomHostLinkMeasurer, LoomSpanTextLayout {
     }
 
     func secret(_ s: ElementStyle) -> String {
-        guard let text = secrets[s.secretText] else { return "" }
-        let format = s.secretFormat
-        return format.range(of: "%@").map { format.replacingCharacters(in: $0, with: text) } ?? text
+        guard let text = secrets[s.secretText], let place = s.secretFormat.range(of: "%@") else { return secrets[s.secretText] ?? "" }
+        return s.secretFormat.replacingCharacters(in: place, with: text)
     }
 
     public func block(_ key: Key) -> TextBlock {
@@ -967,7 +966,7 @@ public final class Typesetter: LoomHostLinkMeasurer, LoomSpanTextLayout {
         func part(_ data: [Value], _ f: CGRect) -> Value {
             f.isNull ? .null : .list(data + [f.minX + area.minX, f.minY + area.minY, f.width, f.height].map { .double(Double($0)) })
         }
-        if !actions { return links(e).map { part([.string($0.text), .string($0.target)], $0.frame) } }
+        if !actions { return e.style.secretText.isEmpty ? links(e).map { part([.string($0.text), .string($0.target)], $0.frame) } : [.string(secret(e.style))] }
         guard let hosted = hosted(e) else { return [] }
         let origin = hosted.origin(in: e)
         return hosted.actions.map { part([.string($0.label()), .string($0.id), $0.payload], $0.frames.reduce(CGRect.null) { $0.union($1) }.offsetBy(dx: origin.x, dy: origin.y)) }

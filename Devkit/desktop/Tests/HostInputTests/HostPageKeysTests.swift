@@ -23,5 +23,14 @@ final class HostPageKeysTests: XCTestCase {
         XCTAssertEqual(log, ["escape 33"])
         XCTAssertEqual([27, 70, 48, 65, 116].map(HostPageKeys.name), ["escape", "f", "0", nil, nil])
     }
+
+    func testResetDropsAPressedPageShortcut() {
+        var heard = false
+        let keys = HostPageKeys { _, _ in heard = true; return true }
+        XCTAssertFalse(keys.takes("g", modifiers: 2))
+        keys.reset()
+        XCTAssertTrue(keys.hears("key left by the page 71"))
+        XCTAssertFalse(heard)
+    }
 }
 #endif

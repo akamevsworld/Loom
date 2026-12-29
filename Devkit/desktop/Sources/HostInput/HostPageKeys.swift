@@ -30,6 +30,8 @@ package final class HostPageKeys {
         return modifiers & 6 == 0 && name == "escape" && offers(name, modifiers)
     }
 
+    package func reset() { pressed.removeAll() }
+
     package func hears(_ message: String) -> Bool {
         guard message.hasPrefix(Self.left) else { return false }
         if let name = UInt32(message.dropFirst(Self.left.count)).flatMap(Self.shortcut), let modifiers = pressed.removeValue(forKey: name) { _ = offers(name, modifiers) }

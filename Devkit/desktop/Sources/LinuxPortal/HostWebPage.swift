@@ -231,6 +231,7 @@ public final class HostWebPage: LinuxWebPage {
     }
 
     public func unfocus() {
+        keys.reset()
         loom_webkit_focus(id, nil)
         composed = ""
         heldButton = nil
@@ -251,6 +252,7 @@ public final class HostWebPage: LinuxWebPage {
     }
 
     func end() {
+        keys.reset()
         guard !ending else { return }
         ending = true
         invalidateOptions()
@@ -267,6 +269,7 @@ public final class HostWebPage: LinuxWebPage {
     }
 
     public func close() {
+        keys.reset()
         guard id != 0, !ending else { return }
         ending = true
         invalidateOptions()
@@ -288,13 +291,14 @@ public final class HostWebPage: LinuxWebPage {
     public func load(_ url: URL, prefersCache: Bool) { load(PlatformWebRequest(url, prefersCache: prefersCache)) }
 
     public func load(_ request: PlatformWebRequest) {
+        keys.reset()
         dismissOptions()
         if !send("load", ["url": request.url.absoluteString, "cached": request.prefersCache, "referrer": request.referrer ?? ""]) { HostMainQueue.async { [weak self] in self?.client?.receive(.crashed) } }
     }
 
-    public func reload() { dismissOptions(); send("reload") }
+    public func reload() { keys.reset(); dismissOptions(); send("reload") }
     public func stop() { send("stop") }
-    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { dismissOptions(); send("go", ["item": item.number]) } }
+    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { keys.reset(); dismissOptions(); send("go", ["item": item.number]) } }
     public func run(_ script: String, completion: @escaping (Any?) -> Void) { ask("run", ["script": script]) { completion((try? $0.get()) ?? nil) } }
 
     public func call(_ function: String, arguments: [String: Any], isolated: Bool, completion: @escaping (Result<Any?, PlatformWebScriptError>) -> Void) {

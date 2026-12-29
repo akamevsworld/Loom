@@ -288,6 +288,22 @@ final class HostWebPageTests: XCTestCase {
         XCTAssertEqual(received[4]["held"] as? Bool, false)
     }
 
+    func testNavigationClearsHeldButtonBeforeTheNextMove() throws {
+        try startCommandLogger()
+        let page = HostWebPage([:], pane: nil, client: Client())
+        defer { page.close() }
+
+        page.mouse(1, at: CGPoint(x: 5, y: 6), button: 0, clicks: 1, modifiers: 0)
+        page.load(URL(string: "site://pages/next")!, prefersCache: false)
+        page.mouse(0, at: CGPoint(x: 15, y: 16), button: 0, clicks: 0, modifiers: 0)
+
+        let received = try waitForCommands(pageID: page.id, count: 4)
+        let pointers = received.filter { $0["do"] as? String == "pointer" }
+        XCTAssertEqual(pointers.count, 2)
+        XCTAssertEqual(pointers.first?["held"] as? Bool, true)
+        XCTAssertEqual(pointers.last?["held"] as? Bool, false)
+    }
+
     func testEndClearsHeldButtonSoSubsequentMoveIsNotHeld() throws {
         try startCommandLogger()
         let page = HostWebPage([:], pane: nil, client: Client())

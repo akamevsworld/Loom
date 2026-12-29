@@ -2,7 +2,10 @@ use super::{activation, bus, parent};
 use safer_ffi::prelude::*;
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, MutexGuard, PoisonError,
+    },
     thread,
     time::Duration,
 };
@@ -21,9 +24,14 @@ const INVALID: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 static PREVIEWER: Mutex<Option<Connection>> = Mutex::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn lock() -> MutexGuard<'static, Option<Connection>> {
     PREVIEWER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_current(generation: u64, current: &AtomicU64) -> bool {
+    current.load(Ordering::SeqCst) == generation
 }
 
 fn is_genuine(sender: &str, owner: &str) -> bool {
@@ -69,7 +77,12 @@ fn connect(connection: Connection, changed: extern "C" fn(bool)) -> zbus::Result
         Err(zbus::fdo::Error::NameHasNoOwner(_)) => String::new(),
         Err(error) => return Err(error.into()),
     };
-    *lock() = Some(connection);
+    let generation = {
+        let mut current = lock();
+        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        *current = Some(connection);
+        generation
+    };
     thread::Builder::new().name("loom-previewer".into()).spawn(move || {
         for message in messages {
             let Ok(message) = message else { break };
@@ -77,8 +90,11 @@ fn connect(connection: Connection, changed: extern "C" fn(bool)) -> zbus::Result
                 changed(visible);
             }
         }
-        lock().take();
-        changed(false);
+        let mut current = lock();
+        if is_current(generation, &GENERATION) {
+            current.take();
+            changed(false);
+        }
     })?;
     Ok(())
 }
@@ -141,6 +157,15 @@ mod tests {
             None => builder,
         };
         builder.build(&(name, old, new)).unwrap()
+    }
+
+    #[test]
+    fn an_old_connection_cannot_end_a_replacement() {
+        let current = AtomicU64::new(1);
+        assert!(is_current(1, &current));
+        current.store(2, Ordering::SeqCst);
+        assert!(!is_current(1, &current));
+        assert!(is_current(2, &current));
     }
 
     #[test]

@@ -305,6 +305,7 @@ pub enum Event<'a> {
         property: u16,
     },
     LeaveHovered,
+    LeavePressed,
     LeaveFocused,
 }
 
@@ -341,6 +342,7 @@ struct FrameState {
     search_row: bool,
     search_state: Option<u64>,
     hovered: appearance::Hovered,
+    pressed: appearance::Hovered,
     focused: Option<appearance::View>,
     views: Vec<appearance::View>,
     local_plan: Option<locals::Plan>,
@@ -2546,6 +2548,7 @@ impl<'a> Session<'a> {
             list_nodes: self.frame.list_nodes.clone(),
             moved: self.frame.moved.clone(),
             hovered: self.frame.hovered.clone(),
+            pressed: self.frame.pressed.clone(),
             focused: self.frame.focused.clone(),
             views: self.frame.views.clone(),
             timers: self.frame.timers.clone(),
@@ -2591,6 +2594,7 @@ impl<'a> Session<'a> {
                 .push(view.transfer(self.values(), &mut next.arena)?);
         }
         next.hovered = self.frame.hovered.transfer(self.values(), &mut next.arena)?;
+        next.pressed = self.frame.pressed.transfer(self.values(), &mut next.arena)?;
         next.focused = self
             .frame
             .focused
@@ -2729,8 +2733,9 @@ impl<'a> Session<'a> {
                     turn.state.asked_curve = Some(curve);
                 }
                 Event::Reorder { .. } => (),
-                Event::LeaveHovered => {
-                    if let Some(mut view) = turn.state.hovered.left.take() && let Some(action) = view.leave {
+                Event::LeaveHovered | Event::LeavePressed => {
+                    let held = if matches!(event, Event::LeavePressed) { &mut turn.state.pressed } else { &mut turn.state.hovered };
+                    if let Some(mut view) = held.left.take() && let Some(action) = view.leave {
                         turn.target = Some(view.id);
                         turn.action(action, &mut view.locals, 0)?;
                     }

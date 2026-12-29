@@ -538,6 +538,7 @@ pub enum Change {
         local: Option<Point>,
     },
     LeaveHovered,
+    LeavePressed,
     SearchHoverAgain,
     HoverColor(Option<u32>),
     HoverContent(Option<u32>),
@@ -635,7 +636,8 @@ pub struct Controls {
     pinch_point: Point,
     pinches: [PinchTarget; 2],
     drag: Option<DragGesture>,
-    press_handler: Option<(u32, Point)>,
+    press_handler: Option<(u32, Point, Point)>,
+    press_is_removed: bool,
     finger: FingerDrag,
     pub focus: Option<u32>,
     pub(crate) focus_is_removed: bool,
@@ -1438,7 +1440,7 @@ impl Controls {
                         let local =
                             self.walk
                                 .press_point(scene, hit.instance, point, Some(hit.point));
-                        self.press_handler = Some((hit.instance, point));
+                        self.press_handler = Some((hit.instance, point, local));
                         self.changes.push(Change::PressHandler {
                             instance: hit.instance,
                             action,
@@ -1925,7 +1927,7 @@ impl Controls {
                     }
                     if self
                         .press_handler
-                        .is_some_and(|(instance, _)| instance == id)
+                        .is_some_and(|(instance, ..)| instance == id)
                     {
                         self.press_handler = None;
                     }
@@ -2366,7 +2368,10 @@ impl Controls {
     }
 
     fn end_press_handler(&mut self, scene: &Scene<'_>, point: Option<Point>) {
-        let Some((instance, start)) = self.press_handler.take() else {
+        let Some((instance, start, _)) = self.press_handler.take() else {
+            if std::mem::take(&mut self.press_is_removed) {
+                self.changes.push(Change::LeavePressed);
+            }
             return;
         };
         if let Some(action) = scene
@@ -3138,13 +3143,18 @@ impl Controls {
         if self.keeps_hovered {
             session.hold_hovered(self.hover, self.hover_point);
         }
+        session.hold_pressed(self.press_handler.map(|(instance, _, local)| (instance, local)));
         session.hold_focused(self.focus);
         self.capture_instances(session.instances())
     }
 
     pub(crate) fn rebind(&mut self, captured: CapturedInstances, session: &mut crate::session::Session<'_>) {
-        let hovered = self.hover.is_some();
+        let (hovered, pressed) = (self.hover.is_some(), self.press_handler.is_some());
         self.rebind_instances(captured, session.instances());
+        if pressed && self.press_handler.is_none() {
+            self.press_is_removed = true;
+            session.lose_pressed();
+        }
         if let Some(Press { instance, tracking: Tracking::Color, .. }) = self.press
             && !crate::access::can_adjust(session, instance).unwrap_or(false)
         {
@@ -3285,7 +3295,7 @@ impl Controls {
         self.press_handler = self
             .press_handler
             .zip(handler)
-            .map(|((_, point), id)| (id, point));
+            .map(|((_, point, local), id)| (id, point, local));
         self.scroll.rebind(scroll, momentum);
         self.dynamics.rebind(instances);
     }

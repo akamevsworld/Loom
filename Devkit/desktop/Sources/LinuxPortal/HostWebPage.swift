@@ -67,6 +67,8 @@ public final class HostWebPage: LinuxWebPage {
     private var items: (back: [HostWebHistoryItem], forward: [HostWebHistoryItem]) = ([], [])
     private var answers: [Int: (Result<Any?, PlatformWebScriptError>) -> Void] = [:]
     private var lastCall = 0
+    private var dialogToken: UInt64 = 0
+    private var dialogQuestion: Int?
     private let scrolls: Bool
     private var place: (width: Int, height: Int, scale: Double, isDark: Bool)?
     private var scale = 1.0
@@ -99,6 +101,13 @@ public final class HostWebPage: LinuxWebPage {
 
     @discardableResult
     func send(_ action: String, _ values: [String: Any] = [:]) -> Bool { HostWebEngine.shared.send(action, page: id, values) }
+
+    private func resetDialog() {
+        dialogToken &+= 1
+        guard let question = dialogQuestion else { return }
+        dialogQuestion = nil
+        send("answer", ["question": question, "value": false])
+    }
 
     public func show(in _: UInt32, area: CGRect, clip _: CGRect, under _: [CGRect] = [], isReachable _: Bool = true) {
         guard let pane, case let width = pane.bounds.width, width > 0 else { return }
@@ -251,6 +260,7 @@ public final class HostWebPage: LinuxWebPage {
     }
 
     func end() {
+        resetDialog()
         guard !ending else { return }
         ending = true
         invalidateOptions()
@@ -267,6 +277,7 @@ public final class HostWebPage: LinuxWebPage {
     }
 
     public func close() {
+        resetDialog()
         guard id != 0, !ending else { return }
         ending = true
         invalidateOptions()
@@ -288,13 +299,14 @@ public final class HostWebPage: LinuxWebPage {
     public func load(_ url: URL, prefersCache: Bool) { load(PlatformWebRequest(url, prefersCache: prefersCache)) }
 
     public func load(_ request: PlatformWebRequest) {
+        resetDialog()
         dismissOptions()
         if !send("load", ["url": request.url.absoluteString, "cached": request.prefersCache, "referrer": request.referrer ?? ""]) { HostMainQueue.async { [weak self] in self?.client?.receive(.crashed) } }
     }
 
-    public func reload() { dismissOptions(); send("reload") }
+    public func reload() { resetDialog(); dismissOptions(); send("reload") }
     public func stop() { send("stop") }
-    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { dismissOptions(); send("go", ["item": item.number]) } }
+    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { resetDialog(); dismissOptions(); send("go", ["item": item.number]) } }
     public func run(_ script: String, completion: @escaping (Any?) -> Void) { ask("run", ["script": script]) { completion((try? $0.get()) ?? nil) } }
 
     public func call(_ function: String, arguments: [String: Any], isolated: Bool, completion: @escaping (Result<Any?, PlatformWebScriptError>) -> Void) {
@@ -355,9 +367,23 @@ public final class HostWebPage: LinuxWebPage {
         case "window": return .newWindow(address)
         case "closed": return .closed
         case "alert":
-            let answer: (Bool) -> Void = reply(values) { $0 }
-            return .alert(text) { answer(true) }
-        case "confirm": return .confirm(text, reply(values) { $0 })
+            resetDialog()
+            dialogQuestion = values["question"] as? Int
+            let token = dialogToken, answer: (Bool) -> Void = reply(values) { $0 }
+            return .alert(text) { [weak self] in
+                guard let self, self.dialogToken == token else { return }
+                self.dialogQuestion = nil
+                answer(true)
+            }
+        case "confirm":
+            resetDialog()
+            dialogQuestion = values["question"] as? Int
+            let token = dialogToken, answer = reply(values) { $0 }
+            return .confirm(text) { [weak self] value in
+                guard let self, self.dialogToken == token else { return }
+                self.dialogQuestion = nil
+                answer(value)
+            }
         case "files": return .chooseFiles(multiple: values["multiple"] as? Bool ?? false, reply(values) { $0?.map(\.absoluteString) ?? [] })
         case "capture": return .capture((values["kind"] as? Int).flatMap(PlatformWebCapture.init) ?? .cameraAndMicrophone, reply(values) { $0 })
         case "resource":

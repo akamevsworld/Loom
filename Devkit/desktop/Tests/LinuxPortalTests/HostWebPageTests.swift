@@ -41,11 +41,19 @@ final class HostWebPageTests: XCTestCase {
     private final class Client: LinuxWebPageClient {
         var onCrashed: () -> Void = {}
         var crashCount = 0
+        var dialogReply: ((Bool) -> Void)?
 
         func receive(_ event: LinuxWebEvent) {
-            if case .crashed = event {
+            switch event {
+            case let .alert(_, reply):
+                dialogReply = { _ in reply() }
+            case let .confirm(_, reply):
+                dialogReply = reply
+            case .crashed:
                 crashCount += 1
                 onCrashed()
+            default:
+                break
             }
         }
     }
@@ -119,6 +127,25 @@ final class HostWebPageTests: XCTestCase {
         XCTAssertEqual(releasedFocus, [])
         XCTAssertEqual(releasedHold, [])
         XCTAssertEqual(client.crashCount, 0)
+    }
+
+    func testNavigationCancelsStaleAlertAndConfirmReplies() throws {
+        try startCommandLogger()
+        let client = Client()
+        let page = HostWebPage([:], pane: nil, client: client)
+        defer { page.close() }
+
+        for (question, name) in [(7, "alert"), (8, "confirm")] {
+            page.receive(name, ["question": question, "text": "old page"])
+            page.load(URL(string: "https://example.test/new")!, prefersCache: false)
+            client.dialogReply?(true)
+        }
+
+        let received = try waitForCommands(pageID: page.id, count: 5)
+        let answers = received.filter { $0["do"] as? String == "answer" }
+        XCTAssertEqual(answers.count, 2)
+        XCTAssertEqual(answers.compactMap { $0["question"] as? Int }, [7, 8])
+        XCTAssertEqual(answers.compactMap { $0["value"] as? Bool }, [false, false])
     }
 
     private static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("loom-host-webpage-\(UUID().uuidString)")

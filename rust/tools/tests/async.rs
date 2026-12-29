@@ -27,6 +27,57 @@ fn run(id: &str, files: &[(&str, &str)], passed: usize) {
 }
 
 #[test]
+fn values_of_one_set_reach_the_page_one_after_another() {
+    run(
+        "turns",
+        &[
+            (
+                "turns.loom",
+                r##"import api
+state first = 0
+state second = 0
+state shown = []
+state answers = []
+state answer = nil from api.sum(first + second)
+on change(name) {
+    if name == "answer" { answers = answers + [answer] }
+}
+Text("\(first) \(second) \(answer)").id("text").onChange(of: first) { shown = shown + [second] }"##,
+            ),
+            (
+                "turns.test.loom",
+                r##"test "a source reads the values in between" {
+    set(second: 20, first: 1)
+    expectCall("api.sum", count: 3)
+    expectCall("api.sum", args: [1], count: 1)
+    expect(answers == ["none", "one", "both"])
+}
+test "an onChange of an element runs once after the last value" {
+    set(second: 20, first: 1)
+    expect(shown == [20])
+}
+test "a value that stays the same asks nothing" {
+    set(second: 0, first: 1)
+    expectCall("api.sum", count: 2)
+    expect(shown == [0])
+}"##,
+            ),
+            (
+                "turns.mock.json",
+                r##"{"libraries": {"api.sum": {"byArgument": {"0": {"value": "none"}, "1": {"value": "one"}, "21": {"value": "both"}}}}}"##,
+            ),
+            (
+                "api.json",
+                r##"{"name": "api", "summary": "API", "functions": [
+    {"name": "api.sum", "parameters": ["value"], "optional": 0, "kind": "source", "access": "public", "summary": "Sum"}
+]}"##,
+            ),
+        ],
+        3,
+    );
+}
+
+#[test]
 fn async_mocks_route_each_sequence_entry_to_reply_or_catch() {
     run(
         "status",

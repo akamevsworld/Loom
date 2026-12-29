@@ -1455,20 +1455,40 @@ impl Screen<'_> {
             .map(|k| slot(self.doc, k))
             .collect::<Result<Vec<_>, _>>()?;
         with_inputs(&fields.values().collect::<Vec<_>>(), |values| {
-            let updates = slots
-                .into_iter()
-                .zip(values)
-                .map(|(s, v)| Event::Set(s, *v))
-                .collect::<Vec<_>>();
-            self.runtime
-                .step(&updates)
-                .map_err(|e| error(self.doc, e))?;
-            self.collect()?;
+            self.runtime.hold_changes(true);
+            let set = self.set_in_turn(slots.into_iter().zip(values.iter().copied()));
+            self.runtime.hold_changes(false);
+            set?;
             self.layout()?;
             self.settled = true;
             self.settle()?;
             self.advance(0.)
         })
+    }
+
+    fn set_in_turn<'v>(
+        &mut self,
+        values: impl Iterator<Item = (SlotId, Input<'v>)>,
+    ) -> Result<(), String> {
+        for (at, (slot, value)) in values.enumerate() {
+            let event = [Event::Set(slot, value)];
+            if at == 0 {
+                self.runtime.step(&event).map_err(|e| error(self.doc, e))?;
+                self.collect()?;
+            } else {
+                self.then(|runtime| runtime.step(&event))?;
+            }
+        }
+        self.then(|runtime| runtime.project_changes(&[]))
+    }
+
+    fn then(
+        &mut self,
+        work: impl FnOnce(&mut Session<'_>) -> loom_runtime::values::Result<()>,
+    ) -> Result<(), String> {
+        let known = self.runtime.effects().len();
+        self.runtime.project(work).map_err(|e| error(self.doc, e))?;
+        self.collect_from(known)
     }
 
     pub fn prop(&self, index: usize, key: PropKey) -> Option<&EvaluatedProperty> {

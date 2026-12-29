@@ -10,6 +10,10 @@ pub(super) struct Watch {
 pub(super) type Prior = HashMap<(InstanceId, usize), Value>;
 
 impl Session<'_> {
+    pub fn hold_changes(&mut self, holds: bool) {
+        self.projects_changes = holds;
+    }
+
     pub fn project_changes(&mut self, rows: &[HostRows]) -> Result<()> {
         self.projects_changes = true;
         let mut events = Vec::new();

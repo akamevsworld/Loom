@@ -1359,7 +1359,7 @@ fn a_list_is_edited_only_when_the_page_still_holds_the_sent_one() {
     assert!(crate::free(page));
 }
 
-struct PointerPage(u64);
+pub(super) struct PointerPage(pub(super) u64);
 
 impl PointerPage {
     fn open(source: &str) -> Self { Self::with_text(source, 0) }
@@ -1368,7 +1368,7 @@ impl PointerPage {
         Self::at_size(source, hit, [100, 80], 1., 0)
     }
 
-    fn at_size(source: &str, hit: u64, size: [usize; 2], time: f64, flags: usize) -> Self {
+    pub(super) fn at_size(source: &str, hit: u64, size: [usize; 2], time: f64, flags: usize) -> Self {
         extern "C" fn measure(hit: u64, kind: u32, request: u64, _: usize) {
             let result = match kind {
                 host::TEXT | host::PICTURE => list(&[int(80), int(24)]),
@@ -4306,6 +4306,42 @@ VStack { if shown { FireTimer(deadline: deadline, timeout: 20).frame(width: 16, 
 }
 
 #[test]
+fn a_fading_fire_timer_stays_in_sight_and_sends_nothing() {
+    use super::Input;
+    let page = PointerPage::open(r#"
+state deadline = 0
+state shown = true
+state heard = ""
+on hide() { shown = false }
+ZStack {
+    if shown {
+        VStack { FireTimer(deadline: deadline, timeout: 20, sparksWhilePaused: true).frame(width: 50, height: 50).onChange { heard += newValue } }.transition("|fade/1/linear")
+    }
+}.frame(width: 100, height: 80)
+"#);
+    let draw = |now: usize, wall: f64| {
+        super::queries::query(page.0, &[Input::Text("timerWall"), Input::Double(wall)]).unwrap();
+        ask(page.0, &[text("render"), list(&[100, 80, now, 1, 1, 0, 0, 0].map(int)), list(&[])]).unwrap();
+    };
+    let heard = || ask(page.0, &[text("read"), int(2)]).unwrap();
+    let painted = || crate::with_page_snapshot(page.0, |s| {
+        let scene = s.display.drawing().unwrap();
+        let timers = s.session.instances().iter().filter(|i| i.kind == loom_runtime::layout::tree::Kind::FireTimer as u8).count();
+        (timers, scene.exits.samples.len(), scene.next_wake())
+    }).unwrap();
+    ask(page.0, &[text("send"), int(1), list(&[int(0), int(0), int(115)])]).unwrap();
+    draw(2, 95.);
+    assert_eq!(heard(), text(""));
+    ask(page.0, &[text("send"), int(3), list(&[int(1), text("hide"), list(&[])])]).unwrap();
+    draw(3, 115.);
+    let (timers, leaving, wake) = painted();
+    assert!(timers == 0 && leaving > 0 && wake != Some(0.), "{timers} {leaving} {wake:?}");
+    draw(5, 116.);
+    assert_eq!(painted(), (0, 0, None));
+    assert_eq!(heard(), text(""));
+}
+
+#[test]
 fn a_fire_timer_counting_down_normally_wakes_only_at_its_scheduled_steps() {
     use super::Input;
     let page = PointerPage::open(r#"
@@ -4542,6 +4578,29 @@ fn anchor_render(page: u64, time: usize, moves: &[(usize, f64, f64)]) {
     read(super::motion(page)).unwrap();
     let revision = super::with_page_snapshot(page, |s| s.revision).unwrap();
     assert!(super::page_presented(page, revision));
+}
+
+#[test]
+fn placed_frames_withhold_a_deferred_pager_measurement_until_the_neighbour_is_kept() {
+    use super::{Input::{Int, Text}, queries::query};
+    let page = motion_tests::test_page("Pager(selection: 0) { Rect(); Rect() }");
+    let (node, kind) = super::with_page_snapshot(page, |s| {
+        let next = &s.session.instances()[2];
+        (next.node.0.to_le_bytes(), next.kind)
+    }).unwrap();
+    let measured = |width, resize| {
+        let surface = list(&[int(width), int(100), int(1), int(1), int(1), int(0), vec![0], int(1)]);
+        let options = list(&[vec![1], vec![if resize { 2 } else { 1 }], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+        ask(page, &[text("place"), surface, options, list(&[]), list(&[]), vec![1], int(0), vec![0]]).unwrap();
+        let frames = query(page, &[Text("placedFrames")]).unwrap();
+        let next = frames.windows(6).find(|bytes| bytes[..4] == node && bytes[4] == kind).unwrap();
+        next[5] & 16 != 0
+    };
+    assert!(measured(200, false));
+    assert!(!measured(160, true));
+    assert_eq!(query(page, &[Text("keepPage"), Int(0), Int(1)]), Some(vec![1]));
+    assert!(measured(160, true));
+    assert!(crate::free(page));
 }
 
 fn anchor_place(page: u64, time: usize, frame_query: Option<&str>) {
@@ -5222,7 +5281,7 @@ fn the_host_tree_omits_placement_already_sent_in_the_frame_query() {
     let full = tree("elements");
     let hosted = tree("hostElements");
     assert!(count >= 40);
-    assert_eq!(full.len() - hosted.len(), 37 * count);
+    assert_eq!(full.len() - hosted.len(), 37 * count + 3);
     assert_eq!(hosted.windows(5).filter(|p| *p == b"first").count(), 40);
     assert!(crate::free(page));
 }
@@ -5281,4 +5340,25 @@ fn scrolling_media_keeps_slot_content_and_resets_stale_cursors() {
     assert_eq!(read(&dimmed, 8), count);
     assert!(read(&dimmed, 16) > 45);
     assert!(crate::free(page));
+}
+
+#[test]
+fn pictures_wait_for_spoiler_media_to_be_revealed() {
+    use loom_runtime::session::Input;
+    let id = motion_tests::test_page(r#"VStack {
+        ZStack { Rect().frame(width: 10, height: 10).id("child") }.particles(style: "spoiler", revealed: false).id("media")
+        Rect().frame(width: 10, height: 10).particles(style: "spoiler", revealed: true).id("shown")
+    }.id("all")"#);
+    let can = |name, subtree| super::queries::query(id, &[Input::Text("captureAllowed"), Input::Text(name), Input::Bool(subtree)]);
+    assert_eq!(step(id, Some(&motion_tests::packet(None, None)), Output::Advance).state, crate::DONE);
+    let bytes = super::queries::query(id, &[Input::Text("revision")]).unwrap();
+    let revision = u64::from_le_bytes(bytes.try_into().unwrap()) as usize;
+    ask(id, &[text("present"), int(id as usize), int(revision), vec![2]]).unwrap();
+    for name in ["media", "child", "all", ""] {
+        assert_eq!(can(name, true), Some(vec![0]), "{name}");
+    }
+    assert_eq!(can("child", false), Some(vec![0]));
+    assert_eq!(can("all", false), Some(vec![1]));
+    assert_eq!(can("shown", true), Some(vec![1]));
+    assert!(crate::free(id));
 }

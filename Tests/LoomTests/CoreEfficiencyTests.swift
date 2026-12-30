@@ -66,18 +66,6 @@ final class CoreEfficiencyTests: XCTestCase {
         XCTAssertFalse(slider.insetsLayer)
     }
 
-    func testNameValidationMatchesCharacterRules() {
-        func reference(_ name: String, limit: Int, dot: Bool) -> Bool {
-            guard !name.isEmpty, name.count <= limit, !dot || name.contains(".") else { return false }
-            return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || (dot && $0 == ".") }
-        }
-        let names = ["", "a", "a.b", "app.open_chat", "a b", "a-b", "a.", ".", "_", "é", "é.b", "ab\u{301}.c", "١٢.x", "x٣", "a\u{0}b", "a.b.c", "Z9_.q", String(repeating: "a", count: 64), String(repeating: "a", count: 65), String(repeating: "b", count: 127) + ".", String(repeating: "é", count: 64), "日本.語", "😀.x"]
-        for name in names {
-            XCTAssertEqual(Document.validName(name, limit: 128, dot: true), reference(name, limit: 128, dot: true), name)
-            XCTAssertEqual(Document.validName(name, limit: 64, dot: false), reference(name, limit: 64, dot: false), name)
-        }
-    }
-
     func testStringTableRejectsInvalidUTF8OfAnyLength() throws {
         let doc = try LoomCompiler.compile("Text(\"QQQQ\")\n")
         let bytes = [UInt8](doc.encoded())
@@ -92,34 +80,6 @@ final class CoreEfficiencyTests: XCTestCase {
         valid.replaceSubrange(at..<at + 4, with: [0xC3, 0xA9, 0x41, 0x42])
         let decoded = try Document(data: Data(valid))
         XCTAssertTrue(decoded.nodes.contains { $0.props.contains { $0.value == .constant(.string("éAB")) } })
-    }
-
-    func testSlotSetSubtractingLeavesNoEmptyWords() {
-        XCTAssertTrue(SlotSet(70).subtracting(SlotSet(70)).isEmpty)
-        XCTAssertEqual(SlotSet(70).subtracting(SlotSet(70)), SlotSet())
-        var both = SlotSet(70)
-        both.insert(200)
-        XCTAssertEqual(both.subtracting(SlotSet(70)), SlotSet(200))
-        XCTAssertEqual(both.subtracting(SlotSet(200)), SlotSet(70))
-    }
-
-    func testSlotSetIsOnly() {
-        XCTAssertTrue(SlotSet(3).isOnly(3))
-        XCTAssertFalse(SlotSet(3).isOnly(4))
-        XCTAssertFalse(SlotSet().isOnly(0))
-        var two = SlotSet(3)
-        two.insert(70)
-        XCTAssertFalse(two.isOnly(3))
-        XCTAssertFalse(two.isOnly(70))
-        XCTAssertTrue(SlotSet(70).isOnly(70))
-        XCTAssertTrue(SlotSet(200).isOnly(200))
-        XCTAssertFalse(SlotSet(200).isOnly(136))
-        var padded = SlotSet(5)
-        padded.formUnion(SlotSet(130))
-        XCTAssertFalse(padded.isOnly(5))
-        for s in [0, 1, 63, 64, 127, 128, 191, 300] {
-            XCTAssertEqual(SlotSet(s).isOnly(s), SlotSet(s).slots == [s])
-        }
     }
 
     func testColourParsingKeepsItsResults() {

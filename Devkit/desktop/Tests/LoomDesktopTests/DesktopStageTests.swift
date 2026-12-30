@@ -21,22 +21,14 @@ final class DesktopStageTests: LayerWindowTestCase {
     }
 
     func testPictureCacheReleasesDetachedSource() throws {
-        final class Source: LoomImageSource {
-            var requests = 0
-            func handles(_ name: String) -> Bool { true }
-            func loadImage(_ name: String, size: CGSize, scale: CGFloat, update: @escaping (LoomPixelImage?, Bool) -> Void) -> LoomImageRequest? {
-                requests += 1
-                return nil
-            }
-        }
         let (_, view, stage) = try makeStage("Rect()", size: CGSize(width: 60, height: 40), title: "Picture")
-        weak var marker: Source?
+        weak var marker: Pictures?
         do {
-            let source = Source()
+            let source = Pictures()
             marker = source
             view.images = source
             for _ in 0..<2 { _ = stage.loads("image", view.bounds.size, mode: "fit", of: view) }
-            XCTAssertEqual(source.requests, 1)
+            XCTAssertEqual(source.asked.count, 1)
             view.images = nil
         }
         withExtendedLifetime(stage) { XCTAssertNil(marker) }
@@ -125,14 +117,24 @@ final class DesktopStageTests: LayerWindowTestCase {
         }
     }
 
-    func testChangingOneMediaFieldOnlySendsThatField() throws {
+    private final class Film: LoomHostedArtwork {
+        var placements = 0
+        override func arrange(_ element: Element, size: CGSize, scale: CGFloat, theme: LoomTheme) { placements += 1 }
+    }
+
+    private func showFilm(_ next: Film? = nil) throws -> (DesktopStage, LoomView, Screen, Film) {
         hold(RustHostedPage.isOn, true) { RustHostedPage.isOn = $0 }
-        let layer = SimpleLayer()
-        layer.backgroundColor = .white
-        let (stage, view, _) = try slotted("Media(\"film\").frame(width: 40, height: 40)") { _ in LoomHostedArtwork(layer) }
+        let film = Film()
+        film.layer.backgroundColor = .white
+        let item = "Media(\"film\").frame(width: 40, height: 40)"
+        let (stage, view, _) = try slotted(next == nil ? item : "state more = false\nZStack { \(item); if more { Media(\"next\").frame(width: 10, height: 10) } }") { $0.style.image == "film" ? film : next }
         drawFrames(of: stage)
-        let page = try XCTUnwrap(view.surface as? Screen), slot = try XCTUnwrap(page.inLayers.values.first)
-        layer.backgroundColor = .black
+        return (stage, view, try XCTUnwrap((view.surface as? Screen)?.inLayers.values.first), film)
+    }
+
+    func testChangingOneMediaFieldOnlySendsThatField() throws {
+        let (stage, view, slot, film) = try showFilm()
+        film.layer.backgroundColor = .black
         stage.arrange(in: view.bounds.size, scale: 1, time: 2)
         let next = try XCTUnwrap(slot.updates["views"])
         let ops = try XCTUnwrap(slot.layerPatches(next))
@@ -145,9 +147,9 @@ final class DesktopStageTests: LayerWindowTestCase {
         slot.runtime.set("views", prior)
         slot.takeUpdates()
         XCTAssertEqual(slot.runtime.value(of: "views"), next)
-        layer.backgroundColor = .white
+        film.layer.backgroundColor = .white
         stage.arrange(in: view.bounds.size, scale: 1, time: 3)
-        layer.backgroundColor = .black
+        film.layer.backgroundColor = .black
         stage.arrange(in: view.bounds.size, scale: 1, time: 4)
         XCTAssertEqual(slot.layerPatches(try XCTUnwrap(slot.updates["views"])), [])
         slot.takeUpdates()
@@ -155,15 +157,10 @@ final class DesktopStageTests: LayerWindowTestCase {
     }
 
     func testUnchangedMediaLayersDoNotSendTheirRecordsAgain() throws {
-        hold(RustHostedPage.isOn, true) { RustHostedPage.isOn = $0 }
-        let layer = SimpleLayer()
-        layer.backgroundColor = .white
-        let (stage, view, _) = try slotted("Media(\"film\").frame(width: 40, height: 40)") { _ in LoomHostedArtwork(layer) }
-        drawFrames(of: stage)
-        let page = try XCTUnwrap(view.surface as? Screen), slot = try XCTUnwrap(page.inLayers.values.first)
+        let (stage, view, slot, film) = try showFilm()
         stage.arrange(in: view.bounds.size, scale: 1, time: 1)
         XCTAssertNil(slot.updates["views"])
-        layer.backgroundColor = .black
+        film.layer.backgroundColor = .black
         stage.arrange(in: view.bounds.size, scale: 1, time: 2)
         XCTAssertNotNil(slot.updates["views"])
         stage.draw(in: view.bounds.size, at: 3)
@@ -172,18 +169,22 @@ final class DesktopStageTests: LayerWindowTestCase {
     }
 
     func testSettledMediaLayerInARustPageRequestsNoFurtherFrame() throws {
-        hold(RustHostedPage.isOn, true) { RustHostedPage.isOn = $0 }
-        let host = TestRenderWindow(), layer = SimpleLayer()
-        layer.backgroundColor = .white
+        let host = TestRenderWindow(), next = Film()
         try host.perform {
-            let (stage, view, _) = try slotted("Media(\"film\").frame(width: 40, height: 40)") { _ in LoomHostedArtwork(layer) }
-            drawFrames(of: stage)
-            let page = try XCTUnwrap(view.surface as? Screen), slot = try XCTUnwrap(page.inLayers.values.first)
+            let (stage, view, slot, film) = try showFilm(next)
+            let page = try XCTUnwrap(view.surface as? Screen)
             XCTAssertTrue(page.drawsRustPage)
-            host.redraws = 0
+            (host.redraws, film.placements) = (0, 0)
+            for _ in 0..<100 { view.mountMedia(collecting: true) }
+            XCTAssertEqual(film.placements, 0)
             stage.draw(in: view.bounds.size, at: 1)
             XCTAssertTrue(page.inLayers.values.first === slot)
             XCTAssertEqual(host.redraws, 0)
+            film.placements = 0
+            view.runtime.set("more", .bool(true))
+            page.hostedPage?.follow()
+            view.mountMedia(collecting: true)
+            XCTAssertEqual([film.placements, next.placements], [0, 1])
         }
     }
 
@@ -4512,11 +4513,14 @@ final class DesktopStageTests: LayerWindowTestCase {
     }
 
     private final class Pictures: LoomImageSource {
+        let pixel = LoomPixelImage.made(width: 1, height: 1, bytesPerRow: 4, pixels: [1, 2, 3, 255])
         var asked: [String] = []
         var deliver: ((LoomPixelImage?, Bool) -> Void)?
         func handles(_ name: String) -> Bool { name.hasPrefix("peer:") }
         func loadImage(_ name: String, size: CGSize, scale: CGFloat, update: @escaping (LoomPixelImage?, Bool) -> Void) -> LoomImageRequest? {
             asked.append("\(name) \(Int(size.width))")
+            if name == "peer:2" { update(pixel, false) }
+            if name == "image" { return nil }
             deliver = update
             return LoomImageRequest {}
         }
@@ -4553,19 +4557,24 @@ final class DesktopStageTests: LayerWindowTestCase {
     }
 
     func testAHostedDocumentGetsPicturesFromItsHostOnce() throws {
-        let pictures = Pictures()
+        let pictures = Pictures(), host = TestRenderWindow()
         let view = LoomView(document: try LoomCompiler.compile("Rect().frame(width: 40, height: 40)"), context: LoomUIContext(theme: .light, localize: { $0 }), frame: CGRect(x: 0, y: 0, width: 40, height: 40), images: pictures, trust: .app)
         try show(view)
         let surface = try XCTUnwrap(view.surface as? Screen), size = CGSize(width: 20, height: 20)
+        host.stage = stage
+        hold(RenderWindows.current, host) { RenderWindows.current = $0 }
         XCTAssertNil(surface.images.host?("other", size))
-        XCTAssertNil(surface.images.host?("peer:1", size))
-        XCTAssertNil(surface.images.host?("peer:1", size))
+        for _ in 0..<2 { XCTAssertNil(surface.images.host?("peer:1", size)) }
         XCTAssertEqual(pictures.asked, ["peer:1 20"])
-        pictures.deliver?(LoomPixelImage.made(width: 1, height: 1, bytesPerRow: 4, pixels: [1, 2, 3, 255]), false)
+        pictures.deliver?(pictures.pixel, false)
+        XCTAssertEqual(host.redraws, 1)
         XCTAssertNotNil(surface.images.host?("peer:1", size))
         for _ in 0..<121 { stage.arrange(in: self.size, scale: 1, time: 0) }
         XCTAssertNil(surface.images.host?("peer:1", size))
         XCTAssertEqual(pictures.asked.count, 2)
+        host.redraws = 0
+        XCTAssertNotNil(surface.images.host?("peer:2", size))
+        XCTAssertEqual(host.redraws, 0)
     }
 
     func testAnEditorOfAViewTakesKeysTextCompositionsAndPresses() throws {
@@ -5721,7 +5730,7 @@ final class DesktopStageTests: LayerWindowTestCase {
         LoomHostMotion.now = { [unowned self] in caretClock }
         LoomHostMotion.onNeedsWindowFrame = { [unowned self] in
             caretAsks += 1
-            redraw?($0)
+            redraw?($0, $1)
         }
         window.isKeyWindow = true
     }
@@ -7066,6 +7075,19 @@ final class DesktopStageTests: LayerWindowTestCase {
         XCTAssertEqual(draws, 1)
         for row in 0 ..< 20 { XCTAssertNotNil(view.snapshotPicture(in: CGRect(x: 0, y: row * 10, width: 80, height: 10))) }
         XCTAssertEqual(draws, 1)
+    }
+
+    func testAnUnshownPageRedactsPrivateContentWithoutPresenting() throws {
+        hold(Desktop.drawsFrames, true) { Desktop.drawsFrames = $0 }
+        let source = ##"ZStack { Rect().fill("#00ff00").fillWidth().fillHeight() Rect().fill("#ff0000").fillWidth().fillHeight().preventsCapture() CodeField(count: 4).secretField("pin").background("#0000ff") }"##
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 40)
+        let view = LoomView(document: try LoomCompiler.compile(source), context: context(.standard), frame: frame, trust: .app)
+        XCTAssertNil(view.snapshotImage(scale: 1))
+        let screen = try XCTUnwrap(view.surface as? Screen)
+        let shot = try XCTUnwrap(screen.picture(of: view.runtime.root, in: frame, scale: 1))
+        XCTAssertEqual(shot.pixels, Array(repeating: [UInt8(0), 255, 0, 255], count: 4800).flatMap { $0 })
+        XCTAssertNil(screen.hostedPage)
+        XCTAssertNil(view.snapshotImage(scale: 1))
     }
 
     func testSnapshotRespectsCaptureProtectionAndBitmapLimits() throws {

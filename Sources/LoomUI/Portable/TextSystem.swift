@@ -310,8 +310,6 @@ public final class TextSystem: TextMeasurer {
         learned[node] = widths
     }
 
-    private func key(_ e: Element) -> TextKey { key(e, e.style) }
-
     private var secretTexts: [String: String] = [:]
 
     func setSecretText(_ text: String?, for name: String) -> Bool {
@@ -330,10 +328,13 @@ public final class TextSystem: TextMeasurer {
         return format.replacingCharacters(in: placeholder, with: secret)
     }
 
-    private func key(_ e: Element, _ s: ElementStyle) -> TextKey { e.withStyle { key($0, font: e.effectiveFont, foreground: e.effectiveForeground, align: s.textAlign, indentsFromRight: s.indentsFromRight) } }
+    private func key(_ e: Element) -> TextKey {
+        let s = e.style
+        return e.withStyle { key($0, font: e.effectiveFont, foreground: e.effectiveForeground, flow: (s.textAlign, s.indentsFromRight)) }
+    }
 
-    func key(_ s: borrowing Style, font: FontSpec, foreground: ColorRef?, align: Align? = nil, indentsFromRight: Bool = false) -> TextKey {
-        let align = align ?? s.textAlign
+    func key(_ s: borrowing Style, font: FontSpec, foreground: ColorRef?, flow: (align: Align, indentsFromRight: Bool)? = nil) -> TextKey {
+        let (align, indentsFromRight) = flow ?? s.pageTextFlow
         guard let t = s.leafText else {
             return TextKey(text: s.rawText, font: font, lineLimit: s.lineLimit, align: align, strike: false, underline: false, naturalAlignment: s.naturalTextAlignment)
         }
@@ -478,22 +479,6 @@ public final class TextSystem: TextMeasurer {
     func cachedFont(_ spec: FontSpec) -> LoomFont {
         let known = lock.withLock { fonts[spec]?.0 }
         return known ?? theme.font(spec)
-    }
-
-    func refreshPaintOnly(_ e: Element) {
-        guard !e.dirty.contains(.layout), let old = e.textLayout as? TextBox else { return }
-        guard e.style.counter.isEmpty else { return }
-        let id = LoomHostText.id(e.style.spans)
-        if hostMatches(id, existing: old.key.host, for: e) {
-            if old.key.host != nil {
-                e.textStamp = e.styleStamp
-                return
-            }
-            if box(e, maxWidth: old.width).size == old.size { return }
-        }
-        e.invalidateLayout()
-        e.dirty.insert(.layout)
-        onHostLayoutInvalidated?(e)
     }
 
     private var lockedPalette: Int {
@@ -674,19 +659,18 @@ public final class TextSystem: TextMeasurer {
     private func box(_ e: Element, key k: TextKey, width: CGFloat) -> TextBox {
         if let b = e.textLayout as? TextBox, b.key == k, b.serves(width), adopt(b) { hits += 1; e.textStamp = e.styleStamp; return b }
         e.textStamp = e.styleStamp
-        let b = resolveBox(k, width: width, node: e.node)
+        let b = resolveBox(k, width: width)
         e.textLayout = b
         return b
     }
 
-    private func resolveBox(_ raw: TextKey, width: CGFloat, node: Int32? = nil) -> TextBox {
+    private func resolveBox(_ raw: TextKey, width: CGFloat) -> TextBox {
         let k = raw.hashingContentOnce()
         if !k.spans.isNull, Thread.isMainThread, let tail = lock.withLock({ preparingTail }), tail.width == width, tail.key == k { tail.job.wait() }
         if let b = cached(k, width: width) { hits += 1; return b }
         lock.lock(); measuring = (k, width); lock.unlock()
         let b = layout(k, width: width, generation: nil) ?? TextBox(key: k, width: width, lines: [], origins: [], size: .zero)
         mainLayouts += 1
-        if let node, b.wrapped && width < .greatestFiniteMagnitude { learn(node, width) }
         insert(b, generation: nil)
         lock.lock(); measuring = nil; lock.unlock()
         return b
@@ -1095,8 +1079,8 @@ public final class TextSystem: TextMeasurer {
         if let f = known { return f }
         let font = theme.font(spec)
         let attrs = LoomCoreTextBackend.Style(font: font)
-        let lh = floor(font.lineAscent + font.lineDescent)
-        let base = (font, attrs, lh, floor(lh * 0.12))
+        let lh = CGFloat(floor(font.lineAscent + font.lineDescent))
+        let base = (font, attrs, lh, CGFloat(floor(lh * 0.12)))
         lock.withLock { if g == nil || g == generation { fonts[spec] = base } }
         return base
     }
@@ -1417,9 +1401,6 @@ public final class TextSystem: TextMeasurer {
         box.noteColors(string, theme, knownInks: prepared.usedInks)
         box.truncationSource = truncationSource
         box.quotes = quoteBoxes
-        #if (DEBUG || LOOM_BENCH) && os(macOS) && !LOOM_PORTABLE
-        box.canReuseWrappedLines = lines.count > 1
-        #endif
         return box
     }
 
@@ -1458,16 +1439,6 @@ public final class TextSystem: TextMeasurer {
             lock.withLock { typesetters.put(borrowed) }
         }
         return box
-    }
-
-    static func hasEmoji(_ s: ElementStyle) -> Bool {
-        let spans = s.spans
-        return !spans.isNull && LoomSpans.hasEmoji(spans)
-    }
-
-    static func hasSpoilers(_ s: ElementStyle) -> Bool {
-        if !s.spans.isNull { return LoomSpans.hasSpoiler(s.spans) || (s.markdown == LoomRichMarkdown.mode && s.text.contains("||")) }
-        return s.markdown == LoomRichMarkdown.mode && s.text.contains("||")
     }
 
     public func fieldBaseline(_ element: Element, height: CGFloat) -> CGFloat? {

@@ -47,7 +47,7 @@ const SURFACE: Surface = Surface {
     nests_glass: false,
     raises_thumbs: false,
     overflows_viewport: false,
-    button_feedback: loom_runtime::page::ButtonFeedback { enabled: false, hover: false },
+    button_feedback: loom_runtime::page::ButtonFeedback { enabled: false, hover: false, keeps_size: false },
     inactive: false,
     app_active: false,
     draws_below: 0.,
@@ -304,6 +304,51 @@ Rect().frame(width: 400, height: 300)
         assert!(dropped.contains("<note|drag>"), "{dropped}");
         assert_eq!(dropped.matches("/a").count(), 1 + usize::from(shows));
     }
+}
+
+#[test]
+fn hover_and_drop_hear_exactly_what_they_may() {
+    let source = include_str!("../../../Tests/Fixtures/drop-permissions.loom");
+    let contents = DropContents::new(vec!["/a".into(), "/b".into()], false, Some("note".into()), String::new());
+    let shown = "[[files, text], [/a, /b], note]";
+    let hidden = "[[files, text], [], ]";
+    for (trust, hovered) in [(Trust::Untrusted, hidden), (Trust::User, hidden), (Trust::App, shown)] {
+        let mut page = page(source, trust);
+        over(&mut page, 50., 50., &contents);
+        assert!(drop_at(&mut page, 50., 50., &contents));
+        assert_eq!(seen(&page), format!("[{hovered}, {shown}, {hovered}]"), "{trust:?}");
+    }
+}
+
+#[test]
+fn the_files_of_a_drag_may_come_with_its_next_step() {
+    let mut page = page(include_str!("../../../Tests/Fixtures/drop-late-files.loom"), Trust::App);
+    let nothing = DropContents::new(Vec::new(), false, None, String::new());
+    assert!(!over(&mut page, 50., 50., &nothing));
+    assert!(over(&mut page, 50., 50., &files()));
+    assert!(drop_at(&mut page, 50., 50., &files()));
+    assert_eq!(seen(&page), "[/a]");
+}
+
+#[test]
+fn a_drop_on_a_view_that_cannot_take_it_runs_nothing() {
+    let source = r#"
+state seen = ""
+state locked = false
+ZStack(alignment: .topLeading) {
+    Rect().frame(width: 100, height: 100).disabled(locked).onDrop { seen = seen + " card drop" }
+    Rect().frame(width: 100, height: 100).margin(leading: 100).onDropHover { seen = seen + " sign" }
+}.frame(width: 400, height: 300)
+"#;
+    let (mut page, files) = (page(source, Trust::App), files());
+    assert!(!drop_at(&mut page, 150., 50., &files));
+    assert!(!drop_at(&mut page, 350., 50., &files));
+    switch(&mut page, true);
+    assert!(!drop_at(&mut page, 50., 50., &files));
+    assert_eq!(seen(&page), "");
+    switch(&mut page, false);
+    assert!(drop_at(&mut page, 50., 50., &files));
+    assert_eq!(seen(&page), " card drop");
 }
 
 #[test]

@@ -1025,6 +1025,42 @@ fn asked_sizes(check: impl Fn(&dyn Fn(&str, &str, Option<u32>, f64, i64) -> (f64
 const WIDE: f64 = f64::INFINITY;
 const SPANS: &str = "spans";
 
+fn text_sizes(hex: &str) -> Vec<[f64; 2]> {
+    let bytes = kept_page(hex);
+    let mut sizes = Vec::new();
+    with_glyphs(|_| {
+        let mut host = DesktopMeasurer::new(1.);
+        let surface = PageSurface { viewport: Size { width: 400., height: 2000. }, ..Default::default() };
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+        let nodes = &page.snapshot().unwrap().layout.layout.tree.nodes;
+        let texts = nodes.iter().filter(|node| node.kind == loom_render::Kind::Text);
+        sizes = texts.map(|node| [node.frame.width, node.frame.height]).collect();
+    });
+    sizes
+}
+
+#[test]
+fn a_text_that_shows_nothing_has_a_line_without_width() {
+    let sizes = text_sizes(concat!(
+        "4c4f4f4d0400160003e385a403e2808b03e281a003efbbbf03e2808e06e2808be2808b06e385a4e385a40561e2808b620261",
+        "6206efbbbf416e6e03416e6e09ed959ce385a4eab5ad06ed959ceab5ad12f09f91a8e2808df09f91a9e2808df09f91a706e2",
+        "9da4efb88f0731efb88fe283a309e18480e185a1e186a806e1859fe185a106e18480e185a00365cc81076c656164696e6700",
+        "0000000015030002000005011900032800030002000005021900032800030002000005031900032800030002000005041900",
+        "0328000300020000050519000328000300020000050619000328000300020000050719000328000300020000050819000328",
+        "000300020000050919000328000300020000050a19000328000300020000050b19000328000300020000050c190003280003",
+        "00020000050d19000328000300020000050e19000328000300020000050f1900032800030002000005101900032800030002",
+        "0000051119000328000300020000051219000328000300020000051319000328000300020000051419000328000000010200",
+        "051514000102030405060708090a0b0c0d0e0f101112131400000700",
+    ));
+    let (hidden, shown) = sizes.split_at(7);
+    assert!(hidden.iter().all(|size| size[0] == 0. && size[1] == shown[1][1]), "{hidden:?}");
+    for (text, same) in [(0, 1), (2, 3), (4, 5)] {
+        assert_eq!(shown[text], shown[same]);
+    }
+    assert_eq!(shown.len(), 13);
+    assert!(shown.iter().all(|size| size[0] > 0.), "{shown:?}");
+}
+
 #[test]
 fn a_letter_wider_than_its_row_is_measured_whole() {
     asked_sizes(|size| {
@@ -1042,6 +1078,25 @@ fn the_space_after_a_letter_wider_than_its_row_takes_no_row() {
         assert_eq!(["W W", "🙂 a", "a\n\nb"].map(|text| rows("text.lines", text)), [2, 3, 2]);
         assert_eq!(["W W", "🙂 a", "a\n\nb"].map(|text| rows("text.containerSize", text)), [2, 2, 3]);
         assert_eq!([1., WIDE].map(|width| size("text.containerSize", "x\n", None, width, 0).1), [2, 2]);
+    });
+}
+
+#[test]
+fn spaces_before_a_character_that_shows_nothing_have_no_width() {
+    let bytes = kept_page(concat!(
+        "4c4f4f4d0400070001200420e385a40420e2808b052020efbbbf0720e281a0e2808e076c656164696e670000000000060300",
+        "0200000501190003280003000200000502190003280003000200000503190003280003000200000504190003280003000200",
+        "0005051900032800000001020005060500010203040500000700",
+    ));
+    with_glyphs(|_| {
+        let mut host = DesktopMeasurer::new(1.);
+        let surface = PageSurface { viewport: Size { width: 400., height: 400. }, ..Default::default() };
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+        let nodes = &page.snapshot().unwrap().layout.layout.tree.nodes;
+        let texts = nodes.iter().filter(|node| node.kind == loom_render::Kind::Text);
+        let sizes: Vec<_> = texts.map(|node| [node.frame.width, node.frame.height]).collect();
+        assert!(sizes[0][1] > 0.);
+        assert_eq!(sizes, [[0., sizes[0][1]]; 5]);
     });
 }
 
@@ -5137,7 +5192,7 @@ fn a_chosen_token_is_drawn_in_the_shade_of_swift() {
         let scene = native.proof_scene(&snapshot).unwrap();
         capture.render(scene.revision(), Input::Runtime(scene.frame())).unwrap();
         let image = capture.expose().unwrap();
-        [12, 72].map(|x| image[(x, 8)].0)
+        [12, 72].map(|x| image[(x, 15)].0)
     };
     let theme = loom_render::runtime::Theme::standard(false);
     let [red, accent] = ["red", "accent"].map(|name| theme.token(name));
@@ -7006,26 +7061,7 @@ fn a_frames_emoji_of_a_row_goes_on_playing_while_its_list_scrolls() {
     assert!(seen.len() > 3, "{seen:?}");
 }
 
-fn answer_two_frames() {
-    use media::frame_pictures::{loom_frames_deliver, loom_frames_opened, loom_frames_take_ask};
-    loop {
-        let mut key = [0u8; 16];
-        let ask = loom_frames_take_ask(key.as_mut_slice().into());
-        match ask.kind {
-            1 => loom_frames_opened(key[..ask.key_length as usize].into(), 16, 16, 2, 10, false),
-            2 => {
-                let mut pixels = Vec::new();
-                for at in 0..ask.count {
-                    let colour = if (ask.first + at * ask.step) % 2 == 0 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
-                    pixels.extend(colour.repeat(ask.width as usize * ask.height as usize));
-                }
-                assert!(loom_frames_deliver(ask.request, ask.width * 4, pixels.as_slice().into()));
-            }
-            0 => return,
-            _ => {}
-        }
-    }
-}
+use media::frame_pictures::answer_two_frames;
 
 #[test]
 fn a_frames_emoji_of_a_text_takes_every_mode_of_the_name() {
@@ -7080,6 +7116,25 @@ fn scroll_document(source: &str) -> Vec<u8> {
         pixels: false,
     };
     loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap()
+}
+
+#[test]
+fn a_reused_list_keeps_its_measured_strip() {
+    let _guard = media::tests::exclusive();
+    crate::desktop::text::tests::install_bundled();
+    let bytes = scroll_band_document();
+    let mut rows = KeptRows::open(&bytes, 0);
+    rows.surface.viewport = Size { width: 360., height: 800. };
+    let instance = {
+        let s = rows.page.snapshot().unwrap();
+        (0..s.session.instances().len()).find(|&i| s.layout.element(i).is_some_and(|e| s.layout.layout.tree.n(e).kind == loom_render::Kind::Scroll)).unwrap() as u32
+    };
+    for distance in [360., 8., 23., 7., 0.25, 0.25, 0.25, 0.25, 0.25] {
+        rows.surface.now += 1. / 90.;
+        let snapshot = rows.page.step(&[], &[Scroll { instance, distance }], rows.surface, &mut rows.host).unwrap();
+        let scene = snapshot.display.drawing().unwrap();
+        assert!(scene.scroll_coverage(&(0..scene.commands.len())).is_some(), "missing coverage after {distance}");
+    }
 }
 
 #[test]
@@ -7251,7 +7306,12 @@ fn one_fling_crosses_prepared_rows_in_a_chat_and_the_chat_list() {
     use loom_render::{motion::Edges, presentation::{Motion, FlingCurve}};
     let _guard = media::tests::exclusive();
     crate::desktop::text::tests::install_bundled();
-    for source in [include_str!("scroll-band.loom"), include_str!("scroll-messages.loom")] {
+    let list = include_str!("scroll-band.loom");
+    let transparent = list.replace(".background(i == selected ? \"#b2dfff\" : \"#ffffff\")", "");
+    assert_ne!(list, transparent);
+    let clipped = transparent.replace(".onTap { selected = i }", ".clip().onTap { selected = i }");
+    assert_ne!(clipped, transparent);
+    for source in [&clipped[..], list, include_str!("scroll-messages.loom"), &transparent] {
         let bytes = scroll_document(source);
         let mut rows = KeptRows::open(&bytes, 0);
         let mut reference = KeptRows::open(&bytes, 0);

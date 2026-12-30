@@ -12,16 +12,7 @@ use loom_render::{
 use safer_ffi::prelude::*;
 
 pub(super) fn place_host_text(layout: &HostTextLayout, request: &TextRequest<'_>, output: &mut TextOutput<'_>) -> [f64; 2] {
-    let room = (request.inner.width - layout.size.width).max(0.);
-    let lead = match request.alignment {
-        Align::Center => room / 2.,
-        Align::End => room,
-        _ => 0.,
-    };
-    let origin = [
-        request.inner.x + lead.round(),
-        request.inner.y + ((request.inner.height - layout.size.height) / 2.).round().max(0.),
-    ];
+    let origin = host_origin([layout.size.width, layout.size.height], request.inner, request.alignment);
     let view = output.view();
     if view.width <= 0. || view.height <= 0. {
         output.set_clip(Some(Frame::default()));
@@ -34,15 +25,33 @@ pub(super) fn place_host_text(layout: &HostTextLayout, request: &TextRequest<'_>
             || max_x > view.x + view.width + OUTSET[0]
             || max_y > view.y + view.height + OUTSET[1]
         {
-            output.set_clip(Some(Frame {
-                x: view.x - OUTSET[0],
-                y: view.y - OUTSET[1],
-                width: view.width + 2. * OUTSET[0],
-                height: view.height + 2. * OUTSET[1],
-            }));
+            clip_host_text(output);
         }
     }
     origin
+}
+
+pub(super) fn clip_host_text(output: &mut TextOutput<'_>) {
+    let view = output.view();
+    output.set_clip(Some(Frame {
+        x: view.x - OUTSET[0],
+        y: view.y - OUTSET[1],
+        width: view.width + 2. * OUTSET[0],
+        height: view.height + 2. * OUTSET[1],
+    }));
+}
+
+fn host_origin([width, height]: [f64; 2], inner: Frame, alignment: Align) -> [f64; 2] {
+    let room = (inner.width - width).max(0.);
+    let lead = match alignment {
+        Align::Center => room / 2.,
+        Align::End => room,
+        _ => 0.,
+    };
+    [
+        inner.x + lead.round(),
+        inner.y + ((inner.height - height) / 2.).round().max(0.),
+    ]
 }
 
 fn host_face(piece: &HostTextPiece, default_color: u32) -> resources::Face<'_> {
@@ -501,17 +510,22 @@ thread_local! {
 #[ffi_export]
 pub fn loom_host_page_inline_media(source: Option<MediaSource>) {
     MEDIA.set(source);
+    crate::desktop::media::named_pictures::loom_host_page_registered_image_changed();
 }
 
 #[ffi_export]
-pub fn loom_host_page_inline_reply(index: u32, handle: u32, x: f64, y: f64, width: f64, height: f64) {
+pub fn loom_host_page_inline_reply(index: u32, handle: u32, x: f64, y: f64, width: f64, height: f64) -> bool {
     let frame = Frame { x, y, width, height };
-    if ![x, y, width, height].into_iter().all(f64::is_finite) || width < 0. || height < 0. { return; }
+    if ![x, y, width, height].into_iter().all(f64::is_finite) || width < 0. || height < 0. { return false; }
     ANSWERS.with_borrow_mut(|frames| {
-        if let Some(slot) = frames.get_mut(index as usize) {
-            *slot = Some((handle, frame, if handle == 0 { 0 } else { crate::desktop::media::loom_image_stamp(handle) }));
+        if frames.is_empty() {
+            return crate::desktop::media::update_inline(handle, index, frame);
         }
-    });
+        let Some(slot) = frames.get_mut(index as usize) else { return false };
+        let stamp = if handle == 0 { 0 } else { crate::desktop::media::mount_inline(handle, index, frame) };
+        *slot = Some((handle, frame, stamp));
+        true
+    })
 }
 
 pub(super) struct InlineMedia {
@@ -519,7 +533,39 @@ pub(super) struct InlineMedia {
     tint: u32,
     items: Vec<(char_p::Box, Frame, bool)>,
     frames: Vec<Option<MediaFrame>>,
+    fallback: std::cell::Cell<Option<u64>>,
     reels: Vec<Reel>,
+}
+
+#[test]
+fn inline_names_wait_for_the_provider_to_announce_a_change() {
+    use std::cell::Cell;
+    use crate::desktop::media::named_pictures::loom_host_page_registered_image_changed;
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static READY: Cell<bool> = const { Cell::new(false) };
+    }
+    extern "C" fn answer(_: u64, _: u32, index: u32, _: u32, _: char_p::Raw, _: f64, _: f64, _: f64, _: f64, _: bool) {
+        CALLS.set(CALLS.get() + 1);
+        if READY.get() { loom_host_page_inline_reply(index, 0, 0., 0., 12., 12.); }
+    }
+    let previous = MEDIA.replace(Some(answer));
+    let mut media = InlineMedia {
+        identity: 1, tint: 0, frames: Vec::new(), fallback: Default::default(), reels: Vec::new(),
+        items: (0..12).map(|i| (char_p::Box::try_from(format!("icon{i}")).unwrap(), Frame::default(), false)).collect(),
+    };
+    media.frames = media.ask(answer);
+    for _ in 0..90 { assert!(!media.changed()); }
+    assert_eq!(CALLS.take(), 12);
+    loom_host_page_registered_image_changed();
+    for _ in 0..90 { assert!(!media.changed()); }
+    assert_eq!(CALLS.take(), 12);
+    READY.set(true);
+    loom_host_page_registered_image_changed();
+    assert!(media.changed());
+    assert_eq!(CALLS.take(), 12);
+    READY.set(false);
+    MEDIA.set(previous);
 }
 
 pub(super) struct Reel {
@@ -535,17 +581,22 @@ impl InlineMedia {
     }
 
     fn ask(&self, source: MediaSource) -> Vec<Option<MediaFrame>> {
+        let epoch = crate::desktop::media::named_pictures::registered_image_epoch();
         let count = self.items.len();
         let previous = ANSWERS.replace(vec![None; count]);
         for (index, (name, frame, covered)) in self.items.iter().enumerate() {
             source(self.identity, self.tint, index as u32, count as u32, name.as_ref().into(),
                    frame.x, frame.y, frame.width, frame.height, *covered);
         }
-        ANSWERS.replace(previous)
+        let frames = ANSWERS.replace(previous);
+        self.fallback.set(frames.iter().all(Option::is_none).then_some(epoch));
+        frames
     }
 
     pub(super) fn changed(&self) -> bool {
-        !self.items.is_empty() && MEDIA.get().is_none_or(|source| self.ask(source) != self.frames)
+        !self.items.is_empty()
+            && self.fallback.get() != Some(crate::desktop::media::named_pictures::registered_image_epoch())
+            && MEDIA.get().is_none_or(|source| self.ask(source) != self.frames)
     }
 
     pub(super) fn resolve(
@@ -558,7 +609,7 @@ impl InlineMedia {
         output: &mut TextOutput<'_>,
     ) -> Result<(), Error> {
         if requests.len() != pictures.len() || requests.len() > loom_render::list::MAX_COMMANDS { return Err(Error::Limit); }
-        let mut media = Self { identity: request.identity.0, tint, items: Vec::new(), frames: Vec::new(), reels: Vec::new() };
+        let mut media = Self { identity: request.identity.0, tint, items: Vec::new(), frames: Vec::new(), fallback: Default::default(), reels: Vec::new() };
         let (mut others, mut asked) = (Vec::new(), Vec::new());
         for (image, &picture) in requests.into_iter().zip(pictures.iter()) {
             if !image.name.starts_with("frames:") {
@@ -687,7 +738,7 @@ pub(super) struct HostImages {
     pub size: [f64; 2],
     pub tint: Option<u32>,
     pub items: Vec<(String, Frame, bool)>,
-    tiles: Vec<(u32, Frame)>,
+    pub(super) tiles: Vec<(u32, Frame)>,
 }
 
 impl Drop for HostImages {
@@ -736,12 +787,62 @@ impl CachedImages {
 }
 
 #[derive(Default)]
+pub(super) struct PictureTexts(std::cell::RefCell<Vec<(u64, HostImageCache)>>);
+
+impl PictureTexts {
+    pub fn take(&self, handle: u64) -> HostImageCache {
+        let mut pages = self.0.borrow_mut();
+        let Some(i) = pages.iter().position(|p| p.0 == handle) else { return HostImageCache::default() };
+        pages.remove(i).1
+    }
+
+    pub fn keep(&self, handle: u64, images: HostImageCache) {
+        if images.entries.is_empty() { return; }
+        let mut pages = self.0.borrow_mut();
+        pages.retain(|(id, _)| *id != handle);
+        if pages.len() == 8 { pages.remove(0); }
+        pages.push((handle, images));
+    }
+
+    pub fn retire(&mut self) {
+        self.0.get_mut().retain(|(handle, _)| loom_bridge::is_kept(*handle));
+    }
+}
+
+#[derive(Default)]
 pub(super) struct HostImageCache {
     session: (u64, u64),
     entries: std::collections::HashMap<String, Vec<CachedImages>>,
 }
 
 impl HostImageCache {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn prepare_picture(
+        &mut self,
+        snapshot: &super::Snapshot<'_, '_>,
+        layer: &loom_render::runtime::DisplayLayer,
+        key: &loom_render::page_text::TextFastKey,
+        scale: f64,
+        output: &mut TextOutput<'_>,
+    ) -> Result<bool, Error> {
+        if snapshot.layout.layout.tree.n(layer.element).kind != loom_render::Kind::Text { return Ok(false); }
+        let session = snapshot.session;
+        let item = session.instances().get(layer.instance as usize).ok_or(Error::Index)?;
+        let props = item.properties.slice(session.properties()).ok_or(Error::Index)?;
+        let Some((name, generation)) = host_text::host_text_ref(props, session.values()) else { return Ok(false) };
+        let Ok(id) = u64::try_from(generation) else { return Ok(false) };
+        let clip = loom_render::scene_content::visible_clip(snapshot.display, key.command as usize).unwrap_or(layer.frame);
+        let visible = Frame { x: clip.x - key.inner.x, y: clip.y - key.inner.y, ..clip };
+        let Some(images) = self.get(name, id, visible, scale, key.color) else { return Ok(false) };
+        if images.tiles.is_empty() { return Ok(false); }
+        let origin = host_origin(images.size, key.inner, key.alignment).map(|v| (v * scale).round() / scale);
+        clip_host_text(output);
+        images.draw(origin, output)?;
+        Ok(true)
+    }
+
     pub fn inline(&mut self, request: &TextRequest<'_>, scale: f64) -> Option<&HostImages> {
         let (host, generation) = host_text(request)?;
         self.get(&host, generation, Frame::default(), scale, request.color)

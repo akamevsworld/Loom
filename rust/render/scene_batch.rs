@@ -121,6 +121,34 @@ pub(in super::super) struct ParticleStep {
 }
 
 impl ParticleStep {
+    pub(in super::super) fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        let image = self.asset.as_ref().map(|asset| [asset.size.width, asset.size.height]);
+        let [x, y, w, h] = placement(self.canvas.t.bounds(self.particles.bounds(image)));
+        host::rect(x, y, w, h)
+    }
+
+    pub(in super::super) fn fixed_image(&self) -> bool {
+        self.asset.is_some() && self.particles.constant_tint()
+    }
+
+    pub(in super::super) fn paint(&self, time: f64, by: gpui::Point<gpui::Pixels>, image: &crate::desktop::media::Draw, window: &mut gpui::Window) {
+        let Some(asset) = &self.asset else { return };
+        let mut t = self.canvas.t;
+        t.tx += f64::from(by.x);
+        t.ty += f64::from(by.y);
+        let mut count = 0;
+        self.particles.sample(time - self.start, |[x, y], scale, _, _, color| {
+            let (width, height) = (asset.size.width * scale, asset.size.height * scale);
+            let frame = Frame { x: x - width / 2., y: y - height / 2., width, height };
+            let [x, y, w, h] = placement(t.bounds(frame));
+            let bounds = host::rect(x, y, w, h);
+            crate::desktop::media::Draw { bounds, image: bounds, opacity: color[3] as f32, ..image.clone() }.paint(window);
+            count += 1;
+            true
+        });
+        host::PAINTED.set(host::PAINTED.get() + count);
+    }
+
     pub(in super::super) fn play(&self, time: f64, by: gpui::Point<gpui::Pixels>) -> f64 {
         let mut canvas = self.canvas;
         canvas.t.tx += f64::from(by.x);
@@ -134,6 +162,7 @@ impl ParticleStep {
 }
 
 struct Painter<'a> {
+    page_cuts: std::collections::VecDeque<(usize, u16)>,
     hosted_part: Option<loom_render::planes::Part<'a>>,
     joined: Vec<usize>,
     scene: &'a Scene,
@@ -193,6 +222,9 @@ pub(super) fn page_part(
     }
     let (mut painter, mut canvas) = Painter::new(frame, scene, t, alpha)?;
     painter.hosted_part = part;
+    if batch.hosted_depth == 0 {
+        painter.page_cuts = host::navigation::boundaries(frame.resources.layout(), scene.commands[..scene.body()].iter().map(|c| c.element));
+    }
     let shown = if batch.hosted_depth == 0 { batch.part } else { part };
     batch.spins = batch.spins.map(|n| n + match shown {
         None => scene.picture_turn_commands().len(),
@@ -851,6 +883,7 @@ pub(super) fn posed(
 impl<'a> Painter<'a> {
     fn new(frame: RuntimeFrame<'a>, scene: &'a Scene, t: Affine, alpha: f64) -> Result<(Self, Canvas), Error> {
         let painter = Self {
+            page_cuts: Default::default(),
             hosted_part: None,
             joined: Vec::new(),
             scene,
@@ -903,7 +936,7 @@ impl Painter<'_> {
         range: std::ops::Range<usize>,
         canvas: Canvas,
     ) -> Result<(), Error> {
-        if batch.hosted_depth > 0 || self.scene.swap_parts().is_empty() && !self.slides {
+        if self.scene.swap_parts().is_empty() && !self.slides {
             return self.walk_steps(batch, range, canvas);
         }
         batch.marks.depth += 1;
@@ -950,6 +983,9 @@ impl Painter<'_> {
         let mut at = range.start;
         let range_end = range.end;
         while at < range.end {
+            if let Some((_, mask)) = self.page_cuts.pop_front_if(|(index, _)| *index == at) {
+                host::navigation::mark(mask);
+            }
             *current = at;
             batch.spend(1)?;
             if batch.hosted_depth == 0
@@ -1216,7 +1252,7 @@ impl Painter<'_> {
         limit: usize,
     ) -> Result<Option<usize>, Error> {
         let swaps = self.scene.swaps();
-        if swaps.is_empty() || batch.hosted_depth > 0 {
+        if swaps.is_empty() {
             return Ok(None);
         }
         let first = swaps.partition_point(|swap| (swap.range.start as usize) < at);
@@ -1261,7 +1297,7 @@ impl Painter<'_> {
             .map(|_| card());
         let bounds = swap.snapshot.map(|(frame, _)| canvas.t.bounds(frame)).unwrap_or_default();
         let local = super::swap_groups::local_fade(swap) && (swap.motion.is_none()
-            || batch.former.is_some_and(|groups| groups.fits(swap, batch.bending.is_some(), bounds)));
+            || batch.former.is_some_and(|groups| groups.fits(batch.swap_page, swap, batch.bending.is_some(), bounds)));
         let turned = std::mem::replace(&mut batch.turned_swap, !canvas.t.straight() || canvas.flat && !local);
         let stretched = std::mem::replace(&mut batch.stretched_swap, super::swap_groups::stretched(canvas.t, canvas.mixing));
         let result = super::swap_groups::draw(
@@ -1495,7 +1531,14 @@ impl Painter<'_> {
 
     fn dimmed(&mut self, batch: &mut Batch<'_>, body: std::ops::Range<usize>, canvas: Canvas, look: Look) -> Result<(), Error> {
         let (own, layer) = (look.own, batch.marks.here());
+        let arrival = if !self.is_settling && crate::desktop::window::contact::moving() {
+            self.layout.and_then(|layout| layout.entering_fade(own))
+                .map(|clock| (super::stage(|s| s.frame.items.len()), clock))
+        } else { None };
         self.mixed(batch, body.clone(), canvas, look)?;
+        if let Some((start, (fade, time, end))) = arrival {
+            super::stage(|s| s.put_arrival(start, fade, time, end));
+        }
         super::exit_groups::note_fade(batch, self.scene, (own, body), layer, false);
         Ok(())
     }
@@ -2077,11 +2120,19 @@ impl Painter<'_> {
                     .and_then(|_| ScrollBend::new(canvas.t, shape(shell), &batch.clips[..batch.depth], stage(|s| f64::from(s.scale))));
                 let mut descend = |batch: &mut Batch<'_>| {
                     let (outer, viewport) = (batch.scroll_snap, batch.viewport);
+                    let mut strip = None;
                     let mut canvas = Canvas { shifted: false, ..canvas };
                     if let Some(layout) = self.layout
                         && layout.layout.tree.nodes.get(command.element as usize)
                             .is_some_and(|node| matches!(node.kind, Kind::Scroll | Kind::HScroll))
                     {
+                        if let Some(covered) = self.scene.scroll_coverage(&body)
+                            && bend.is_none() && even(canvas.t) && canvas.alpha == 1. && !canvas.mixing
+                            && batch.depth == 0 && batch.blend.is_none() && layout.layout.tree.n(command.element).kind == Kind::Scroll
+                        {
+                            let covered = canvas.t.bounds(covered);
+                            strip = stage(|s| s.begin_strip(covered.y, covered.y + covered.height));
+                        }
                         let offset = layout.layout.tree.offset(command.element);
                         let scale = stage(|s| f64::from(s.scale));
                         let [x, y] = loom_render::clip::scroll_shift(canvas.t, [offset.x, offset.y], scale);
@@ -2096,6 +2147,7 @@ impl Painter<'_> {
                         Some(bend) => self.bent(batch, bend, draw),
                         None => draw(self, batch),
                     };
+                    if let Some(strip) = strip { stage(|s| s.end_strip(strip)); }
                     (batch.scroll_snap, batch.viewport) = (outer, viewport);
                     result
                 };
@@ -3419,6 +3471,7 @@ impl Painter<'_> {
         verbs: &[u8],
         points: &[f32],
     ) -> Result<(), Error> {
+        let keep_lines = batch.keeps_wholes && self.scene.exits.slides.has_lines();
         let mut paint = |verbs: &[u8], points: &[f32], dashes: &[f32], mut style: PathStyle, color| {
             if verbs.len() > 1 << 20 || dashes.len() > 32 {
                 return Err(Error::Limit);
@@ -3446,7 +3499,13 @@ impl Painter<'_> {
             } else {
                 (place, 1.)
             };
-            batch.path_direct(verbs, points, dashes, t, style, color, 1., scale);
+            if keep_lines && let PathStyle::Stroke { width, cap, join, .. } = style
+                && (width == 0. || verbs.is_empty())
+            {
+                super::exit_groups::empty_line(color, width, cap, join);
+            } else {
+                batch.path_direct(verbs, points, dashes, t, style, color, 1., scale);
+            }
             Ok(())
         };
         if let Some(color) = fill {
@@ -3461,7 +3520,7 @@ impl Painter<'_> {
                 )?;
             }
         }
-        let Some(stroke) = stroke.filter(|stroke| stroke.width > 0.) else {
+        let Some(stroke) = stroke.filter(|s| s.width > 0. || keep_lines && s.width == 0.) else {
             return Ok(());
         };
         let dash = stroke.dash.slice(&self.scene.dashes).ok_or(Error::Index)?;
@@ -3499,7 +3558,7 @@ impl Painter<'_> {
             return Ok(());
         }
         let traced = trimmed(verbs, points, [start, end], (dash, stroke.phase), inner)?;
-        if traced.verbs.is_empty() {
+        if traced.verbs.is_empty() && (!keep_lines || verbs.is_empty()) {
             return Ok(());
         }
         let range = TableRange {

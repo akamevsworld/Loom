@@ -13,7 +13,6 @@ LoomColorHex loom_color_hex(uint32_t value);
 uint64_t loom_color_short(uint64_t mode, uint64_t head, uint64_t tail, size_t size);
 uint32_t loom_color_parse(uint64_t mode, const char *_Nonnull text, size_t length, uint8_t *_Nonnull output, size_t capacity);
 LoomBridgeAnswer loom_color_transform(uint64_t reserved, const uint8_t *_Nonnull input, size_t length);
-LoomBridgeAnswer loom_expression_reads(uint64_t execution, const uint8_t *_Nonnull input, size_t length);
 typedef struct { uint64_t value; size_t offset; LoomBridgeAnswer failure; } LoomBinaryRead;
 typedef struct {
     uint32_t bytes, nodes, expressions, strings, collection, shapes, states, functions, depth, bundled;
@@ -34,12 +33,10 @@ typedef struct { size_t take, pad; } LoomHandlerArguments;
 LoomHandlerArguments loom_handler_arguments(size_t parameters, size_t supplied);
 bool loom_document_async(bool exclusive, uint32_t actions);
 uint16_t loom_document_run(const int32_t *_Nonnull children, size_t count);
-bool loom_document_index_slots(size_t count);
 uint16_t loom_binary_version(uint16_t requested, LoomBinaryUses uses, bool asynchronous, bool shapes, bool vectors);
 bool loom_binary_instruction(uint16_t version, uint8_t tag, uint8_t operand);
 bool loom_binary_action(uint16_t version, uint8_t tag);
 bool loom_binary_timer(uint8_t kind, bool keyed);
-size_t loom_document_property_count(void);
 size_t loom_document_matching(const uint16_t *_Nonnull fields, size_t count, const uint16_t *_Nonnull keys, size_t length, int32_t *_Nonnull output, size_t capacity);
 #define LOOM_HOST_DENIED ((uint8_t)255)
 #define LOOM_HOST_SENSITIVE ((uint8_t)254)
@@ -102,7 +99,6 @@ LoomColorComponents loom_format_lms(double r, double g, double b);
 LoomBridgeAnswer loom_format_fields(const char *_Nonnull text, size_t length);
 LoomBridgeAnswer loom_format_replacing(const char *_Nonnull text, size_t length, const uint8_t *_Nonnull fields, size_t bytes);
 uint8_t loom_format_zone_field(const char *_Nonnull text, size_t length);
-uint8_t loom_style_pointers(uint8_t kind, bool hover, bool cursor, bool actions, bool markup, bool selectable);
 uint8_t loom_style_rtl_align(uint8_t value, bool natural);
 bool loom_style_toggle(uint16_t key, bool missing, bool enabled);
 uint8_t loom_style_layers(bool enabled, bool inScroll);
@@ -117,7 +113,6 @@ uint16_t loom_style_kind_flags(uint8_t id);
 uint8_t loom_style_property_flags(uint16_t id);
 uint8_t loom_style_anchor(const char *_Nonnull name, size_t length, bool rtl);
 LoomBridgeAnswer loom_property_aliases(uint64_t reserved, const uint8_t *_Nonnull input, size_t length);
-LoomBridgeAnswer loom_document_lists(uint64_t reserved, const uint8_t *_Nonnull document, size_t length);
 LoomBridgeAnswer loom_document_function_uses(uint64_t reserved, const uint8_t *_Nonnull document, size_t length);
 LoomBridgeAnswer loom_expression_prepare(uint64_t reserved, const uint8_t *_Nonnull document, size_t length);
 LoomBridgeAnswer loom_expression_evaluate(uint64_t id, uint32_t expression, bool app, const uint8_t *_Nonnull input, size_t length, LoomPageAsk _Nonnull ask);

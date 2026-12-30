@@ -228,7 +228,7 @@ impl Scene {
     }
 
     pub fn is_still(&self) -> bool {
-        !self.scrolling() && self.next_thumb().is_none() && self.visible_cycles().next().is_none() && self.arcs().iter().all(|arc| self.is_behind(&(arc.item..arc.item + 1))) && !self.has_parts()
+        !self.handing_over() && !self.scrolling() && self.next_thumb().is_none() && self.visible_cycles().next().is_none() && self.arcs().iter().all(|arc| self.is_behind(&(arc.item..arc.item + 1))) && !self.has_parts()
     }
 
     pub fn next_turn(&self) -> Option<f64> {
@@ -236,7 +236,7 @@ impl Scene {
     }
 
     pub fn turns_by(&self, time: f64) -> bool {
-        self.scrolling() || self.next_thumb().is_some_and(|due| due <= time) || self.visible_cycles().any(|Cycling { cycle, .. }| cycle.turn(time) > cycle.turn(self.time))
+        self.advancing() || self.scrolling() || self.next_thumb().is_some_and(|due| due <= time) || self.visible_cycles().any(|Cycling { cycle, .. }| cycle.turn(time) > cycle.turn(self.time))
             || [true, false].into_iter().filter_map(|follows| self.next_part(follows)).any(|due| due <= time)
     }
 
@@ -247,7 +247,10 @@ impl Scene {
     fn turning(&self) -> Vec<Range<usize>> {
         let mut turning: Vec<Range<usize>> = Vec::new();
         let mut moving: Vec<_> = self.visible_cycles().map(Cycling::items).chain(self.visible_parts().map(|part| part.items.clone())).collect();
-        if let Some(scroll) = &self.scroll { moving.push(scroll.range()); }
+        if let Some(scroll) = &self.scroll {
+            moving.push(scroll.range());
+            moving.extend(scroll.panels.iter().map(|panel| panel.item..panel.item + 1));
+        }
         moving.sort_by_key(|items| items.start);
         for items in moving {
             match turning.last_mut() {

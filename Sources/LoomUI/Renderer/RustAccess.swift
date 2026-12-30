@@ -19,12 +19,12 @@ extension Screen {
         if LoomSwiftTrial.rustOnly, Self.rustTypist == nil { publish() } else { publishRustField() }
         if parent == nil { (GlassHost.size, GlassHost.scale) = (size, scale) }
         renderPageMedia { screen in
-            if screen.hostedPage?.sendMediaEvents() == true { redraw() }
+            if screen.hostedPage?.sendMediaEvents() == true { redraw(196) }
             guard screen.isDrawn(with: frameRoot ?? self), screen.drawsRustPage, !screen.isSecret, !screen.overlayEffects.isIdle else { return }
             if let wake = screen.hostEffects(at: time)?(canvas.moved(screen.placement)) { screen.painter.again(wake); screen.painter.asksFrame(wake) }
             for then in screen.overlayEffects.takeFinished() { then() }
         }
-        if hostedPage != nil, parent == nil, let next = describe(at: time) { RenderWindows.current.wake(after: next) }
+        if hostedPage != nil, parent == nil, let next = describe(at: time) { RenderWindows.current.wake(after: next, reason: 105) }
     }
 
     func rustNodes(readsSensitive: Bool, in area: CGRect) -> [Access.Node]? {
@@ -77,6 +77,7 @@ extension Screen {
             }
         }
         if row.count == 18 { (node.jump, node.horizontal) = (numbers[16], flags[17] == true) }
+        let chip = role == .button && node.selected != nil
         node.act = { [weak self, weak root = frameRoot, identity = whole[0], part = node.part, input = node.allowed.contains(.focus)] action, value, text in
             guard let self, !isReadSecretly, hostedPage === owner, owner.handle == page, let root, isDrawn(with: root), isReadable(sensitive), !isBusy(runtime.root) else { return }
             let index = Int(loom_access_index(value, offers.count))
@@ -87,8 +88,12 @@ extension Screen {
             guard runtime.pageSession?.access(page, revision: revision, part: part, command: 14, arguments: args, reply: { link = $0.text() }) == true else { return }
             _ = owner.readMotion(turnedAt: owner.now)
             if let link, !link.isEmpty { open(link: link) }
-            if input { takeRustKeys(except: self); Self.rustTypingScreen = self }
-            publishRustField(); redraw()
+            if input || chip && action == .press {
+                if Self.rustTypist !== self && (chip || painter.field?.element?.kind == .tokenField) { blurAll() }
+                takeRustKeys(except: self)
+                Self.rustTypingScreen = self
+            }
+            publishRustField(); redraw(197)
         }
         return node
     }

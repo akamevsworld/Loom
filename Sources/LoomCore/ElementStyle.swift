@@ -231,7 +231,6 @@ public struct ElementStyle {
     public var compact: Bool { element.storedStyle.compact }
     public var margin: Insets? { element.storedStyle.margin }
     public var widthPercent: CGFloat? { element.storedStyle.widthPercent }
-    public var heightPercent: CGFloat? { element.storedStyle.heightPercent }
     public var corners: Value {
         let corners = element.storedStyle.corners
         guard element.storedDirection & Element.directionRTL != 0, !flipsForRightToLeft, case var .record(r) = corners else { return corners }
@@ -249,7 +248,6 @@ public struct ElementStyle {
     public var scrollerInsets: Value { element.storedStyle.scrollerInsets }
     public var alignSelf: Value { element.storedStyle.alignSelf }
     public var layoutBox: (margin: Insets?, width: CGFloat?, height: CGFloat?)? { element.storedStyle.layoutBox }
-    public var hasBoxShape: Bool { element.storedStyle.hasBoxShape }
     public var progress: Double? { element.storedStyle.progress }
     public var pager: Bool { element.storedStyle.pager }
     public var elastic: LoomElastic { element.storedStyle.elastic }
@@ -283,8 +281,6 @@ public struct ElementStyle {
     public var chartRange: Value { element.storedStyle.chartRange }
     public var chartVisible: Value { element.storedStyle.chartVisible }
     public var chartOptions: Value { element.storedStyle.chartOptions }
-    public var chartRangeBinding: Int32? { element.storedStyle.chartRangeBinding }
-    public var chartVisibleBinding: Int32? { element.storedStyle.chartVisibleBinding }
     public var onZoom: Int32? { element.storedStyle.onZoom }
     public var onZoomOut: Int32? { element.storedStyle.onZoomOut }
     public var maskContent: Bool { element.storedStyle.maskContent }
@@ -357,12 +353,4 @@ package struct PointerCensus: OptionSet {
     package static let markupText = PointerCensus(rawValue: 4)
     package static let selectableText = PointerCensus(rawValue: 8)
     package static let textActions = PointerCensus(rawValue: 16)
-
-    init(of e: LoomCore.Element) {
-        guard e.hasExtendedStyle else { self = e.kind.hasCursor ? .cursor : []; return }
-        rawValue = e.withStyle {
-            loom_style_pointers(e.kind.rawValue, $0.hoverColor != nil, !$0.cursor.isEmpty,
-                                $0.onTextAction != nil, !$0.markdown.isEmpty || !$0.spans.isNull, $0.selectable)
-        }
-    }
 }

@@ -16,8 +16,6 @@ LoomSwipePositions loom_route_swipe(double width, double depth, double delta, do
 bool loom_swipe_begins(double x, double y);
 double loom_swipe_delta(double x, bool inverted, bool rtl);
 LoomSwipeSample loom_swipe_track(LoomSwipeSample state, double delta, double now);
-typedef struct { double value; bool possible; } LoomRevealEdgeResult;
-LoomRevealEdgeResult loom_reveal_launch(double shown, double target, double viewport, double limit);
 typedef struct { LoomControlRect frame; double offset; uint32_t node, ordinal; bool found; } LoomRevealLocation;
 LoomRevealLocation loom_reveal_location(uint64_t page, const uint8_t *_Nullable id, size_t count, uint32_t scroll);
 bool loom_reveal_ready(uint64_t page, const uint8_t *_Nullable id, size_t count);
@@ -25,7 +23,6 @@ uint8_t loom_reveal_pending(bool minimal, bool same, bool matching, bool waiting
 bool loom_reveal_due(bool minimal, bool waiting);
 double loom_reveal_center(double viewport, double top, double bottom, double content, double scale, double row, double height);
 typedef struct { double top, bottom, x, y; bool horizontal, hold, grid; } LoomDragInput;
-bool loom_flight_prune(intptr_t count);
 bool loom_reorder_spring(LoomDragInput drag, bool followed);
 intptr_t loom_reorder_offset(intptr_t index, intptr_t delta, intptr_t low, intptr_t high);
 bool loom_reorder_lift(LoomDragInput drag, double x, double y);

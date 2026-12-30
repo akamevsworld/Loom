@@ -19,6 +19,7 @@ mod hello;
 #[cfg(target_os = "windows")]
 mod passkey_creation;
 mod clipboard;
+mod inherited;
 #[cfg(target_os = "windows")]
 mod dialogs;
 #[cfg(target_os = "windows")]
@@ -37,6 +38,7 @@ mod field;
 mod fonts;
 mod glyph_atlas;
 mod frame;
+mod frame_log;
 #[cfg(any(target_os = "windows", test))]
 mod file_name;
 #[cfg(target_os = "linux")]
@@ -79,8 +81,13 @@ mod panes;
 #[cfg(target_os = "linux")]
 mod parent;
 mod passes;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod pasteboard;
+#[cfg(all(test, not(any(target_os = "linux", target_os = "windows"))))]
+mod pasteboard {
+    type Contents = Vec<(String, std::sync::Arc<[u8]>)>;
+    mod windows;
+}
 #[cfg(target_os = "windows")]
 mod pictures;
 mod pinch;
@@ -196,3 +203,6 @@ pub fn surface_lifecycle() -> bool {
 pub use stage::runtime_render;
 #[cfg(all(test, feature = "capture"))]
 mod tooltip_modal_box_tests;
+#[cfg(all(test, feature = "capture"))]
+#[path = "../../../../rust/render/row_replay_tests.rs"]
+mod row_replay_tests;

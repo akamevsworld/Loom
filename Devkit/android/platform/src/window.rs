@@ -1,4 +1,4 @@
-use crate::{activity, display::AndroidDisplay, pacing::Pacing, platform::stroke, signal};
+use crate::{activity, display::AndroidDisplay, motion::Motion, pacing::Pacing, platform::stroke, signal};
 use gpui::{
     BackdropEffect, Bounds, Capslock, DevicePixels, DrawOutcome, EffectBuild, EffectState, GpuSpecs, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformWindow, Point, RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks,
@@ -29,7 +29,7 @@ impl Surface {
     }
 
     fn config(&self) -> WgpuSurfaceConfig {
-        WgpuSurfaceConfig { size: self.size(), transparent: false, preferred_present_mode: None }
+        WgpuSurfaceConfig { size: self.size(), transparent: false, preferred_present_mode: Some(gpui_renderer_wgpu::wgpu::PresentMode::Mailbox) }
     }
 }
 
@@ -67,11 +67,15 @@ pub struct WindowInner {
     pointer: Cell<Point<Pixels>>,
     modifiers: Cell<Modifiers>,
     background: Cell<WindowBackgroundAppearance>,
+    preparing: Cell<bool>,
+    last_draw: Cell<Option<Instant>>,
     needs_frame: Cell<bool>,
     needs_redraw: Cell<bool>,
     pacing: RefCell<Pacing>,
+    motion: Motion,
     is_active: Cell<bool>,
     is_visible: Cell<bool>,
+    paused_particles: Cell<bool>,
     is_closed: Cell<bool>,
 }
 
@@ -97,18 +101,56 @@ impl WindowInner {
             Ok(()) => (state.surface, state.is_given_back) = (Some(surface.clone()), false),
             Err(error) => log::error!("surface: {error:#}"),
         }
-        self.require_redraw();
+        self.require_redraw(90);
     }
 
     pub fn detach(&self) {
+        self.motion.stop();
         let mut state = self.state.borrow_mut();
         state.renderer.unconfigure_surface();
         state.surface = None;
     }
 
-    pub fn give_back(&self) {
+    pub fn prepare_layers(self: &Rc<Self>, executor: &gpui::ForegroundExecutor) {
+        use gpui_renderer_wgpu::TransitionResource::*;
+        crate::fonts::collect_emoji(self.state.borrow().scale);
+        let weak = Rc::downgrade(self);
+        let worker = executor.background_executor();
+        executor.spawn_when_idle(None, async move {
+            let mut steps = [Layer, Images, Instances, Uploads, Uniforms].into_iter();
+            let mut interval = 16;
+            for _ in 0..90 {
+                worker.timer(Duration::from_millis(interval)).await;
+                interval = 16;
+                let Some(window) = weak.upgrade() else { break };
+                if !window.preparing.get() || window.is_closed() { break; }
+                if !window.is_active() || window.wants_frame() { continue; }
+                if window.last_draw.get().is_none_or(|at| at.elapsed() < Duration::from_millis(48)) { continue; }
+                let mut state = window.state.borrow_mut();
+                if state.surface.is_none() { continue; }
+                interval = 8;
+                if let Some(next) = steps.next() {
+                    if matches!(next, Images) && state.renderer.sprite_atlas().memory_stats().image_bytes != 0 { continue; }
+                    state.renderer.prepare_transition(next);
+                } else if !crate::fonts::prepare_emoji() {
+                    break;
+                }
+            }
+            crate::fonts::stop_collecting();
+            if let Some(window) = weak.upgrade() {
+                window.preparing.set(false);
+            }
+        }).detach();
+    }
+
+    pub fn give_back(&self, pressure: bool) {
+        self.preparing.set(false);
         let mut state = self.state.borrow_mut();
-        if state.surface.is_some() || state.is_given_back {
+        if state.is_given_back {
+            return;
+        }
+        if state.surface.is_some() || !pressure {
+            state.renderer.release_idle_buffers();
             return;
         }
         state.renderer.forget_uploads();
@@ -117,7 +159,8 @@ impl WindowInner {
         state.is_given_back = true;
     }
 
-    fn require_redraw(&self) {
+    fn require_redraw(&self, reason: u32) {
+        crate::requested(reason);
         self.needs_redraw.set(true);
         self.needs_frame.set(true);
     }
@@ -141,19 +184,26 @@ impl WindowInner {
         };
         if is_resized {
             self.callbacks.resize.with(|callback| callback(content, scale));
-            self.require_redraw();
+            self.require_redraw(91);
         }
         if let Some(insets) = moved {
             self.callbacks.insets_changed.with(|callback| callback(insets));
         }
         if is_recolored {
             self.callbacks.appearance_changed.with(|callback| callback());
-            self.require_redraw();
+            self.require_redraw(92);
         }
         if self.is_visible.replace(is_visible) != is_visible {
             self.callbacks.visibility_change.with(|callback| callback(self.visibility()));
         }
+        let pause = activity::pause_particles();
+        if self.paused_particles.replace(pause) && !pause && is_visible {
+            self.require_redraw(98);
+        }
         if self.is_active.replace(is_active) != is_active {
+            if !is_active {
+                self.motion.stop();
+            }
             self.callbacks.active_status_change.with(|callback| callback(is_active));
         }
     }
@@ -163,8 +213,14 @@ impl WindowInner {
     }
 
     pub fn dispatch(&self, input: PlatformInput) -> bool {
+        if matches!(&input, PlatformInput::Touch(_) | PlatformInput::Scroll(_)) { self.preparing.set(false); }
         match &input {
-            PlatformInput::Touch(touch) => self.pointer.set(touch.position),
+            PlatformInput::Touch(touch) => {
+                if touch.phase == gpui::TouchPhase::Started {
+                    self.begin_motion();
+                }
+                self.pointer.set(touch.position);
+            }
             PlatformInput::Scroll(scroll) => self.pointer.set(scroll.position),
             _ => {}
         }
@@ -233,17 +289,29 @@ impl WindowInner {
         self.pacing.borrow_mut().worked(Instant::now());
     }
 
+    fn begin_motion(&self) {
+        if self.is_active() && self.is_visible.get() {
+            self.motion.start(self.pacing.borrow().interval());
+        }
+    }
+
     pub fn show_frame(&self) {
         if !self.wants_frame() {
+            self.motion.stop();
             return;
         }
-        let Some(time) = self.pacing.borrow_mut().show(Instant::now()) else { return };
+        let start = Instant::now();
+        let Some(time) = self.pacing.borrow_mut().show(start) else { return };
         let _frame = traced("Loom frame");
         self.recover();
         self.needs_frame.set(false);
         let force_render = self.needs_redraw.take();
         let options = RequestFrameOptions { require_presentation: force_render, force_render, ..RequestFrameOptions::default() };
         signal::at(time, || self.callbacks.request_frame.with(|callback| callback(options)));
+        self.motion.report(self.pacing.borrow().interval(), start.elapsed());
+        if !self.wants_frame() {
+            self.motion.stop();
+        }
     }
 
     fn recover(&self) {
@@ -255,6 +323,7 @@ impl WindowInner {
         if let Err(error) = renderer.recover(surface) {
             log::error!("graphics: {error:#}");
         }
+        crate::requested(94);
         self.needs_redraw.set(true);
     }
 
@@ -271,11 +340,13 @@ impl WindowInner {
             state.renderer.draw(scene)
         };
         if state.renderer.needs_redraw() {
-            self.require_redraw();
+            self.require_redraw(93);
         }
         if is_presented {
+            if self.preparing.get() { self.last_draw.set(Some(Instant::now())); }
             return DrawOutcome::Presented;
         }
+        crate::requested(95);
         self.needs_frame.set(true);
         DrawOutcome::Deferred
     }
@@ -295,8 +366,8 @@ pub struct AndroidWindow {
 }
 
 impl AndroidWindow {
-    pub fn new(gpu: GpuContext, surface: Surface, display: Rc<AndroidDisplay>) -> anyhow::Result<Self> {
-        let renderer = WgpuRenderer::new(gpu.clone(), &surface, surface.config(), None)?;
+    pub fn new(gpu: GpuContext, surface: Surface, display: Rc<AndroidDisplay>, prepare: impl FnOnce(&gpui_renderer_wgpu::WgpuContext)) -> anyhow::Result<Self> {
+        let renderer = WgpuRenderer::new_with_options(gpu.clone(), &surface, surface.config(), None, false, prepare)?;
         if let Some(specs) = renderer.gpu_specs() {
             log::info!("{specs:?}");
         }
@@ -310,11 +381,15 @@ impl AndroidWindow {
             pointer: Cell::default(),
             modifiers: Cell::default(),
             background: Cell::new(WindowBackgroundAppearance::Opaque),
+            preparing: Cell::new(true),
+            last_draw: Cell::new(None),
             needs_frame: Cell::new(true),
             needs_redraw: Cell::new(true),
             pacing: RefCell::default(),
+            motion: Motion::default(),
             is_active: Cell::new(true),
             is_visible: Cell::new(true),
+            paused_particles: Cell::new(false),
             is_closed: Cell::new(false),
         };
         Ok(Self { inner: Rc::new(inner), display })
@@ -431,6 +506,7 @@ impl PlatformWindow for AndroidWindow {
         let inner = Rc::downgrade(&self.inner);
         Some(Rc::new(move || {
             if let Some(inner) = inner.upgrade() {
+                crate::requested(96);
                 inner.needs_frame.set(true);
             }
         }))
@@ -449,6 +525,8 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn schedule_frame(&self) {
+        crate::requested(97);
+        self.inner.begin_motion();
         self.inner.needs_frame.set(true);
     }
 
@@ -458,6 +536,10 @@ impl PlatformWindow for AndroidWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.inner.state.borrow().renderer.gpu_specs()
+    }
+
+    fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
+        self.inner.state.borrow().renderer.initial_effect_frame_time()
     }
 
     fn supports_backdrop_effects(&self) -> bool {

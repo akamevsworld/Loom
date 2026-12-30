@@ -79,7 +79,7 @@ pub(crate) struct TypedCode {
     pub is_focused: bool,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct CodeEntry {
     digits: Vec<Option<u8>>,
     pub focused: Option<usize>,
@@ -315,6 +315,13 @@ mod tests {
         assert!(!e.set(Some(3), 5));
         assert_eq!(e.code(), "2");
     }
+    #[test]
+    fn only_a_focused_unlocked_field_is_outlined() {
+        let entry = entry("12", Some(2));
+        let shown = [(true, false), (true, true), (false, false)].map(|(focused, locked)| entry.outlined(focused, locked));
+        assert_eq!(shown, [Some(2), None, None]);
+    }
+
     #[test]
     fn rests_on_first_empty_cell() {
         assert_eq!(entry("12", None).resting_focus(), 2);

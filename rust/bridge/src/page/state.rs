@@ -458,7 +458,7 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
                         || snapshot.moves_on && !matches!(event, Control::Hover { .. });
                     let handled = match event {
                         Control::Wheel { .. } => changes.iter().any(|change| matches!(change, Change::Consumed)),
-                        Control::Pinch { .. } => changes.iter().any(|change| matches!(change, Change::Pinch { .. })),
+                        Control::Pinch { .. } => changes.iter().any(|change| matches!(change, Change::Pinch { .. } | Change::LeavePinch { .. })),
                         Control::DragMove { .. } | Control::DragEnd { .. } => changes.iter().any(|change| matches!(change, Change::Drag { .. } | Change::LeaveDragged(_))),
                         _ => false,
                     };
@@ -632,12 +632,14 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
                     let flags: u32 = integer(*list(settings)?.get(5)?)?;
                     live.page.set_flat_tabs(flags & 2048 != 0);
                     live.page.set_tab_motion(flags & 131072 != 0);
+                    live.page.set_lifts_over_media(flags & 2097152 != 0);
                     live.page.set_host_rows(rows);
                     live.page.set_loop_pause(pause);
                     if let Some(names) = host_texts(settings)? {
                         let affected = live.page.set_host_texts(&names);
                         if !affected.is_empty() { live.metrics.forget_hosted_texts(live.page.session(), &affected); }
                     }
+                    live.page.forget_loose_codes(surface);
                     let pending = live.page.begin_host_frame();
                     let events: &[Event<'_>] = match &events {
                         Some(events) => events,

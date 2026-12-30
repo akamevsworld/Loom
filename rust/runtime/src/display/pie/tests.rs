@@ -74,6 +74,7 @@ fn items_read_records_with_defaults() {
     );
     assert_eq!(pie.items[0].look.particle.as_deref(), Some("dot"));
     assert!(read(Null).items.is_empty());
+    assert_eq!(read(Null).width, 1.);
 }
 
 const FRAME: Frame = Frame {
@@ -360,4 +361,73 @@ fn particles_stay_inside_their_slice() {
     assert!(!super::shade_holds(sector, 5., 60., 4.));
     let wrapped = Sector { index: 0, count: 1, start: 6., end: 7.2, radius: 90. };
     assert!(super::shade_holds(wrapped, 0.3, 60., 4.));
+}
+
+#[test]
+fn a_reorder_under_a_still_pointer_keeps_the_picked_slice_large_in_a_still_chart() {
+    let (mut motion, pie, points) = settled();
+    sample(&mut motion, &pie, 4., Some(points[0]));
+    sample(&mut motion, &pie, 5., Some(points[0]));
+    assert_eq!(motion.click(&pie, FRAME, points[0], 5.).as_deref(), Some("a"));
+    sample(&mut motion, &pie, 5., Some(points[0]));
+    let mut next = photos();
+    Arc::get_mut(&mut next).unwrap().items.reverse();
+    let (sectors, moving) = motion.sample(&next, INKS, FRAME, Some(points[0]), None, true);
+    assert_eq!(motion.hovered.as_deref(), Some("a"));
+    assert_eq!(radii(&sectors), [86., 86., 91.]);
+    assert!(!moving);
+}
+
+#[test]
+fn a_still_chart_shows_the_slices_of_a_new_model_at_once() {
+    let (mut motion, pie, points) = settled();
+    sample(&mut motion, &pie, 4., Some(points[0]));
+    sample(&mut motion, &pie, 5., Some(points[0]));
+    let mut next = sample_pie(&[("a", 50, Some("Photos"), None), ("b", 30, None, None), ("c", 20, None, None), ("d", 10, None, None)], "");
+    let mut theme = Theme::standard(false);
+    for item in &mut Arc::get_mut(&mut next).unwrap().items {
+        item.look.ink = theme.ink("#000001", false);
+    }
+    let (sectors, moving) = motion.sample(&next, INKS, FRAME, Some(points[0]), None, true);
+    assert_eq!(motion.hovered.as_deref(), Some("a"));
+    assert_eq!(radii(&sectors), [91., 86., 86., 86.]);
+    assert!(!moving);
+}
+
+#[test]
+fn after_a_click_the_pie_waits_for_the_pointer_to_move() {
+    let (mut motion, pie, points) = settled();
+    sample(&mut motion, &pie, 4., Some(points[0]));
+    sample(&mut motion, &pie, 5., Some(points[0]));
+    assert_eq!(motion.click(&pie, FRAME, point(0., 0.), 5.), None);
+    assert_eq!(motion.click(&pie, FRAME, points[0], 5.).as_deref(), Some("a"));
+    sample(&mut motion, &pie, 5., Some(points[0]));
+    assert_eq!(motion.hovered.as_deref(), Some("a"));
+    assert!(!motion.follows());
+    assert!(motion.bubble.is_none());
+    assert_eq!(motion.leaving.as_ref().unwrap().opacity(5.), 1.);
+
+    let mut reordered = photos();
+    Arc::get_mut(&mut reordered).unwrap().items.reverse();
+    let (sectors, _) = motion.sample(&reordered, INKS, FRAME, Some(points[0]), None, true);
+    assert_eq!(motion.hovered.as_deref(), Some("a"));
+    assert_eq!(radii(&sectors), [86., 86., 91.]);
+    assert!(motion.bubble.is_none());
+
+    let moved = [points[0][0] + 1., points[0][1]];
+    motion.sample(&reordered, INKS, FRAME, Some(moved), None, true);
+    assert!(motion.follows());
+    assert_eq!(motion.hovered.as_deref(), Some("b"));
+    motion.sample(&reordered, INKS, FRAME, Some(points[2]), None, true);
+    assert_eq!(motion.click(&reordered, FRAME, points[2], 8.).as_deref(), Some("a"));
+    sample(&mut motion, &reordered, 9., None);
+    assert!(motion.hovered.is_none());
+}
+
+#[test]
+fn a_still_chart_ends_the_hover_at_once() {
+    let (mut motion, pie, points) = settled();
+    let (sectors, moving) = motion.sample(&pie, INKS, FRAME, Some(points[0]), None, true);
+    assert_eq!(radii(&sectors), [91., 86., 86.]);
+    assert!(!moving);
 }

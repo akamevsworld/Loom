@@ -1,4 +1,3 @@
-#if !LOOM_ANDROID_DEMO
 import CLoomHost
 import Foundation
 import Loom3D
@@ -51,7 +50,7 @@ final class Scenes {
         }
         if listener == nil || listened !== scene {
             (listener, listened) = (SceneDriver3D(trust: screen.runtime.trust, models: models), scene)
-            listener?.modelsArrived = { loom_host_redraw() }
+            listener?.modelsArrived = { requestHostFrame(202) }
         }
         listener?.sync(scene)
         listener?.look()
@@ -98,7 +97,7 @@ final class Scenes {
 
     func drag(to point: CGPoint) {
         pointer = point
-        if let pressed, tell(1, point, to: pressed) { loom_host_redraw() }
+        if let pressed, tell(1, point, to: pressed) { requestHostFrame(204) }
     }
 
     func release(at point: CGPoint) { endPress(at: point) }
@@ -111,7 +110,7 @@ final class Scenes {
             pressed = nil
             _ = tell(point == nil ? 8 : 2, point ?? .zero, to: scene)
         }
-        if updateHover() { loom_host_redraw() }
+        if updateHover() { requestHostFrame(207) }
     }
 
     func hover(_ point: CGPoint?) -> Bool {
@@ -130,4 +129,3 @@ final class Scenes {
         return changed
     }
 }
-#endif

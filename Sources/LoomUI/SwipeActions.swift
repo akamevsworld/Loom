@@ -1,3 +1,4 @@
+import AppKit
 import CLoomBridge
 import Foundation
 import LoomBridge
@@ -22,6 +23,15 @@ public typealias LoomRevealIconFactory = (_ action: String, _ color: CGColor, _ 
 struct LoomSwipeHeldEvent {
     let event: LoomInputEvent
     let point: CGPoint
+}
+
+private enum LoomSwipeProperty: String {
+    case position
+    case bounds
+    case opacity
+    case cornerRadius
+    case transform
+    case contentScale = "sublayerTransform.scale"
 }
 
 private extension LoomSwipeLayerUpdate {
@@ -101,6 +111,13 @@ final class LoomSwipeButton {
     let titleSize: CGSize
     var highlighted = false
 
+    private static func darkened(_ color: CGColor, by factor: CGFloat) -> CGColor {
+        let color = (NSColor(cgColor: color) ?? .black).usingColorSpace(.deviceRGB) ?? .black
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return NSColor(hue: h, saturation: s, brightness: max(0, min(1, b * factor)), alpha: a).cgColor
+    }
+
     init(option: LoomSwipeOption, image: CGImage?, animatedIcon: LoomRevealIcon?, scale: CGFloat) {
         self.option = option
         self.image = image
@@ -118,7 +135,7 @@ final class LoomSwipeButton {
         slot.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         slot.allowsGroupOpacity = true
         background.backgroundColor = option.color
-        highlight.backgroundColor = LoomColorPickerPalette.darkened(option.color, by: 0.9)
+        highlight.backgroundColor = Self.darkened(option.color, by: 0.9)
         highlight.opacity = 0
         iconClip.masksToBounds = true
         if #available(macOS 10.15, *) {
@@ -186,7 +203,7 @@ final class LoomSwipeSession: LoomRowSwipe<LoomSwipeOption> {
         self.isHeld = isHeld
         self.pills = pills
         let bounds = row.bounds.size
-        let mount = loom_swipe_mount(bounds.width, bounds.height, trailingInset, Double(surface?.2 ?? 0), scale, row.masksToBounds, isHeld, row is FlatLayer, row.contents != nil)
+        let mount = loom_swipe_mount(bounds.width, bounds.height, trailingInset, Double(surface?.2 ?? 0), scale, row.masksToBounds, isHeld, row.contents != nil)
         self.mount = mount
         self.scale = mount.scale
         let size = CGSize(width: mount.width, height: bounds.height)

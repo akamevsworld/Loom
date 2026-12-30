@@ -248,6 +248,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_function_is_followed_by_its_lines_of_the_stdlib_page() {
+        let line = |start: &str| {
+            let page = page("stdlib").unwrap();
+            lines(page).find(|line| line.starts_with(start)).unwrap()
+        };
+        assert_eq!(
+            lookup("abs", false).unwrap(),
+            format!(
+                "`abs(value: number) -> number`\n\nReturns the absolute value of a number.\n\n\
+                 Example: `abs(delta)`\n\nstdlib topic: {}\n\nstdlib topic: {}",
+                line("- Numbers: "),
+                line("| Work with numbers ")
+            )
+        );
+    }
+
+    #[test]
     fn handlers_and_signatures_with_spaces_resolve_as_symbols() {
         for name in [
             "on key",
@@ -311,5 +328,37 @@ mod tests {
         assert!(!text.contains("## Theme colour tokens"));
         assert!(!text.contains("## Font styles"));
         assert!(!text.contains("## Images"));
+    }
+
+    #[test]
+    fn names_of_swiftui_that_loom_lacks_print_what_to_do_instead() {
+        let rows = |text: &str| text.split('\n').filter(|line| line.starts_with("| ")).count();
+        for (heading, names) in [
+            (
+                "start topic, What a document cannot see or do",
+                &[("task", "Appear and disappear"), ("sheet", "Sheets"), ("NSPasteboard", "Clipboard")][..],
+            ),
+            (
+                "start topic, SwiftUI names with a Loom form",
+                &[
+                    ("onScrollGeometryChange", "ScrollView(offset: $y)"),
+                    ("GeometryReader", ".geometry($size)"),
+                    ("ScrollViewReader", "scroll.to("),
+                    ("scrollTo", "scroll.to("),
+                    ("TextEditor", ".lineLimit(5)"),
+                    ("contextMenu", "rootX"),
+                    ("onKeyPress", "on key(name, modifiers)"),
+                ],
+            ),
+        ] {
+            for &(name, row) in names {
+                let text = lookup(name, false).unwrap();
+                assert!(text.starts_with(heading), "{name}: {text}");
+                assert!(text.contains(row), "{name}: {text}");
+                assert_eq!(rows(&text), 2, "{name}: {text}");
+            }
+        }
+        assert!(lookup("onMenu", false).unwrap().contains("### onMenu"));
+        assert!(lookup("onScroll", false).unwrap().contains("### onScroll"));
     }
 }

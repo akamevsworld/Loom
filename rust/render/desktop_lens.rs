@@ -110,7 +110,24 @@ impl Painter<'_> {
         let capture = batch.hosted_depth == 0 && !self.scene.exits.sources.is_empty();
         let start = capture.then(|| stage(|s| s.frame.items.len()));
         let is_drawn = match kept {
-            Some(resolved) => {
+            Some(mut resolved) => {
+                if lens.path.is_none() && glass::starting() {
+                    use crate::desktop::backdrop::{Backdrop, LoomBackdrop};
+                    let f = self.frost(style);
+                    let magnitude = canvas.t.magnitude();
+                    let look = LoomBackdrop {
+                        blur: (f.blur * magnitude) as f32,
+                        saturation: f.saturation as f32,
+                        brightness: f.brightness as f32,
+                        opacity: canvas.alpha as f32,
+                        tone: super::packed(f.tone, 1.),
+                        tint: super::packed(f.tint, 1.),
+                        ..Default::default()
+                    };
+                    let [x, y, w, h] = super::placement(screen);
+                    let bounds = super::host::rect(x, y, w, h);
+                    resolved.start_with(Backdrop::opening(bounds, (lens.radius * magnitude) as f32, look));
+                }
                 super::host::glass(resolved);
                 true
             }
@@ -414,10 +431,34 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_menu_can_slide_within_one_blurred_region() {
+        let menu = |y| {
+            let frame = Frame { x: 70., y, width: 220., height: 178. };
+            let viewport = Frame { width: 360., height: 800., ..Default::default() };
+            let bytes = loom_render::scene_lens::program(plain_glass(Some(24.)), None, frame, 24., viewport, 2., true, 1.).unwrap();
+            let effect = crate::glass::decode_transient(&bytes).unwrap();
+            let mut filters = Vec::new();
+            for step in &effect.steps {
+                if let EffectStep::Compute { entry, bindings, workgroups, .. } = step {
+                    let EffectBinding::Uniform(params) = &bindings[2] else { panic!() };
+                    filters.push((*entry, *workgroups, params.clone()));
+                }
+            }
+            assert!(!filters.is_empty());
+            ((effect.bounds, effect.textures, filters), bytes)
+        };
+        let (source, panel) = menu(251.);
+        let (near, moved) = menu(252.);
+        assert_eq!(source, near);
+        assert_ne!(panel, moved);
+        assert_ne!(source, menu(380.).0);
+    }
+
     pub(in super::super) fn glass_uniforms(shape: &host::Shape) -> Option<Vec<f32>> {
         let host::Shape::Glass(glass) = shape else { return None };
         glass.effect.steps.iter().find_map(|step| match step {
-            EffectStep::Draw { fragment: "glass_frag", bindings, .. } => match bindings.get(2) {
+            EffectStep::Draw { fragment: "glass_frag" | "glass_rim_frag", bindings, .. } => match bindings.get(2) {
                 Some(EffectBinding::Uniform(values)) => Some(values.to_vec()),
                 _ => None,
             },
@@ -496,7 +537,7 @@ pub(super) mod tests {
                     let shape = &s.frame.items.last()?.shape;
                     let host::Shape::Glass(glass) = shape else { return None };
                     let refraction = *glass_uniforms(shape)?.get(6)?;
-                    let has_rim = glass.effect.steps.iter().any(|step| matches!(step, EffectStep::Draw { fragment: "rim_frag", .. }));
+                    let has_rim = glass.effect.steps.iter().any(|step| matches!(step, EffectStep::Draw { fragment: "rim_frag" | "glass_rim_frag", .. }));
                     Some((refraction, has_rim, Rc::clone(&glass.effect), glass::cached_lens_totals()))
                 })
             })

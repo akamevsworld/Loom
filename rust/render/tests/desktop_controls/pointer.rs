@@ -1,7 +1,7 @@
 use crate::desktop_input::{Host, Screen, at};
 use loom_runtime::{
     access::{AccessNode, Told},
-    controls::{Point, batch::Input as Touch},
+    controls::{Point, actions::Tap, batch::{Change, Input as Touch, TimedInput}},
     layout::box_model::Size,
     model::Frame,
     page::{AccessAction, Surface},
@@ -19,14 +19,54 @@ pub fn surface(width: f64, height: f64) -> Surface {
 }
 
 impl Screen {
+    pub fn changes_after(&mut self, event: Touch<'_>) -> Vec<Change> {
+        self.surface.now = self.now;
+        let input = TimedInput { time: self.now, event };
+        let tap = |_, local: Option<Point>, _| Tap { local: local.unwrap_or_default(), ..Tap::default() };
+        let (_, changes) = self.page.step_inputs(&[], &[input], self.surface, &mut Host, tap).unwrap();
+        let changes = changes.to_vec();
+        self.hear();
+        changes
+    }
+
     pub fn down(&mut self, x: f64, y: f64) {
+        self.down_again(x, y, 1);
+    }
+
+    pub fn down_again(&mut self, x: f64, y: f64, clicks: u32) {
+        self.move_to(x, y);
+        self.press_here(x, y, clicks);
+    }
+
+    pub fn press_here(&mut self, x: f64, y: f64, clicks: u32) {
         let point = at(x, y);
-        self.input(&[hover(point)]);
         self.input(&[
             Touch::DragBegin { point },
             Touch::PressHandlerBegin { point, replacing: true },
-            Touch::ClickPress { point, clicks: 1 },
+            Touch::ClickPress { point, clicks },
         ]);
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        self.input(&[hover(at(x, y))]);
+    }
+
+    pub fn look_again(&mut self, x: f64, y: f64) {
+        self.page.set_keeps_hovered(true);
+        self.input(&[Touch::Hover { point: at(x, y), leave_local: None, content_changed: true }]);
+    }
+
+    pub fn exit(&mut self) {
+        self.input(&[Touch::LeaveLook, Touch::HoverAction { point: None, slide: None }]);
+    }
+
+    pub fn hold_until(&mut self, x: f64, y: f64, time: f64) {
+        self.frame_at(time);
+        self.input(&[Touch::CheckHold { point: at(x, y), window_hit: true, shown: true }]);
+    }
+
+    pub fn right_click(&mut self, x: f64, y: f64) {
+        self.input(&[Touch::ContextMenu { point: at(x, y), segments: None }]);
     }
 
     pub fn drag_to(&mut self, x: f64, y: f64) {
@@ -39,17 +79,26 @@ impl Screen {
     }
 
     pub fn up(&mut self, x: f64, y: f64) {
+        self.up_again(x, y, 1);
+    }
+
+    pub fn up_again(&mut self, x: f64, y: f64, clicks: u32) {
         let point = at(x, y);
         self.input(&[
-            Touch::DragEnd { point, threshold: SLOP, modifiers: 0 },
             Touch::PressHandlerEnd { point: Some(point) },
+            Touch::DoubleTap { point, clicks },
+            Touch::DragEnd { point, threshold: SLOP, modifiers: 0 },
             Touch::Release { point, window_local: None, cancelled: false },
         ]);
     }
 
     pub fn click(&mut self, x: f64, y: f64) {
-        self.down(x, y);
-        self.up(x, y);
+        self.click_again(x, y, 1);
+    }
+
+    pub fn click_again(&mut self, x: f64, y: f64, clicks: u32) {
+        self.down_again(x, y, clicks);
+        self.up_again(x, y, clicks);
     }
 
     pub fn tab(&mut self) {

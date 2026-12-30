@@ -338,7 +338,7 @@ impl Slide {
                 fraction: None,
             });
         }
-        if e.id != self.id {
+        if e.id != self.id || e.detached {
             scrub.clear_active();
             return;
         }
@@ -397,7 +397,7 @@ pub(super) enum Tracking {
     Switch(ToggleDrag, u32),
     Slider(Slide),
     Color,
-    Titles(Box<super::segments::Segments>),
+    Titles(Box<super::choice::HeldTitles>),
     Steps,
     Bar(Option<f64>, Point),
 }

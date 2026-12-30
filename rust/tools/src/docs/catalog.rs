@@ -144,7 +144,9 @@ impl Catalog {
 }
 
 pub fn symbol(raw: &str) -> Option<String> {
-    let name = raw.trim().trim_start_matches('.').split('(').next()?;
+    let name = raw.trim();
+    let name = name.strip_prefix('.').unwrap_or(name);
+    let name = name.split('(').next().filter(|name| !name.is_empty())?;
     let all: Vec<_> = super::topics()
         .into_iter()
         .filter(|t| SYMBOL_PAGES.contains(t))
@@ -174,6 +176,11 @@ pub fn symbol(raw: &str) -> Option<String> {
             all.iter()
                 .filter(|(_, s)| sections::names(s.heading).any(|v| v == p.1.name())),
         );
+    }
+    if exact.is_empty()
+        && let Some(row) = swiftui(name)
+    {
+        return Some(row);
     }
     if exact.is_empty()
         && !with(|c| {
@@ -207,7 +214,7 @@ pub fn symbol(raw: &str) -> Option<String> {
         ));
     }
     with(|c| {
-        let found: Vec<_> = c
+        let mut found: Vec<_> = c
             .entries
             .iter()
             .filter(|e| {
@@ -221,7 +228,35 @@ pub fn symbol(raw: &str) -> Option<String> {
                 text
             })
             .collect();
+        found.extend(stdlib_lines(name));
         (!found.is_empty()).then(|| sections::clip(&found.join("\n\n"), 4000))
+    })
+}
+
+fn stdlib_lines(name: &str) -> impl Iterator<Item = String> {
+    let quoted = [format!("`{name}`"), format!("`{name}(")];
+    super::page("stdlib")
+        .into_iter()
+        .flat_map(super::lines)
+        .filter(move |line| quoted.iter().any(|form| line.contains(form.as_str())))
+        .map(|line| format!("stdlib topic: {}", line.trim()))
+}
+
+fn swiftui(name: &str) -> Option<String> {
+    let start = sections::sections(super::page("start")?);
+    let forms = [format!("`{name}`"), format!("`{name}(")];
+    [
+        ("SwiftUI names with a Loom form", format!("`{name}` in Loom")),
+        ("What a document cannot see or do", format!("Loom has no `{name}`")),
+    ]
+    .into_iter()
+    .find_map(|(heading, title)| {
+        let section = start.iter().find(|section| section.heading == heading)?;
+        let mut rows = section.body.iter().filter(|line| line.starts_with("| "));
+        let header = rows.next()?;
+        let names = |row: &str| row.split('|').nth(1).is_some_and(|names| forms.iter().any(|form| names.contains(form)));
+        let found: Vec<_> = rows.copied().filter(|row| names(row)).collect();
+        (!found.is_empty()).then(|| format!("start topic, {heading}: {title}\n\n{header}\n|---|---|\n{}", found.join("\n")))
     })
 }
 

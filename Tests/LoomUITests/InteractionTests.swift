@@ -486,25 +486,26 @@ final class InteractionTests: LoomUITestCase {
         let window = window()
         let view = try makeView(Self.fixture("interaction-stationary-press-still-activates-and-can-restore-scaling"), window: window)
         let action = try XCTUnwrap(view.element(id: "action"))
-        let layer = try XCTUnwrap(action.renderObject as? CALayer)
+        let playing = { view.rustPage?.layers(id: "action").map { $0.animationKeys() ?? [] } }
         let point = CGPoint(x: view.rect(of: action).midX, y: view.rect(of: action).midY)
         var taps = 0
         view.onEmit = { name, _ in if name == "forward" { taps += 1 } }
         LoomView.allowsPressScaling = false
+        view.updateNow()
         for host in [false, true] {
             view.scalesHostLayerOnPress = host
             view.mouseDown(with: try pointerEvent(.leftMouseDown, in: view, at: point))
-            XCTAssertNil(layer.animation(forKey: LoomView.pressScaleKey))
+            XCTAssertEqual(playing(), [[]])
             XCTAssertNil(view.layer?.animation(forKey: LoomView.pressScaleKey))
             view.mouseUp(with: try pointerEvent(.leftMouseUp, in: view, at: point))
         }
         XCTAssertEqual(taps, 2)
         XCTAssertTrue(view.pressScale(action, on: true))
-        XCTAssertNil(layer.animation(forKey: LoomView.pressScaleKey))
+        XCTAssertEqual(playing(), [[]])
         XCTAssertTrue(view.pressScale(action, on: false))
         LoomView.allowsPressScaling = true
         XCTAssertTrue(view.pressScale(action, on: true))
-        XCTAssertNotNil(layer.animation(forKey: LoomView.pressScaleKey))
+        XCTAssertEqual(playing(), [[LoomView.pressScaleKey]])
         XCTAssertTrue(view.pressScale(action, on: false))
     }
 
@@ -769,11 +770,7 @@ final class InteractionTests: LoomUITestCase {
     func testProxyWithoutMorphRadiusKeepsTheClippedLayerRadius() throws {
         let window = window()
         let view = try makeView(Self.fixture("interaction-proxy-without-morph-radius-keeps-the-clipped-layer-radius"), window: window)
-        for id in ["glass", "rounded", "clipped"] {
-            let e = try XCTUnwrap(view.element(id: id))
-            XCTAssertEqual(try XCTUnwrap(view.interactionView(id: id)).layer?.cornerRadius, (e.renderObject as? CALayer)?.cornerRadius ?? 0, id)
-        }
-        XCTAssertEqual(try XCTUnwrap(view.interactionView(id: "glass")).layer?.cornerRadius, 0)
+        XCTAssertEqual(["glass", "rounded", "clipped", "picture"].map { view.interactionView(id: $0)?.layer?.cornerRadius }, [0, 8, 6, 10])
     }
 
     func testProxySitsOverTheElementAndFollowsIt() throws {
@@ -808,15 +805,14 @@ final class InteractionTests: LoomUITestCase {
             parent.addSubview(view)
             view.updateNow()
             let source = { [weak view] in view?.interactionView(id: "row") }
-            let rowLayer = try XCTUnwrap(view.element(id: "row")?.renderObject as? CALayer)
-            let neighborLayer = try XCTUnwrap(view.element(id: "neighbor")?.renderObject as? CALayer)
+            let hidden = { ["row", "neighbor"].map { view.attachmentLayers(id: $0).map(\.isHidden) } }
+            XCTAssertEqual(hidden(), [[false, false], [false, false]])
             XCTAssertEqual(source()?.layer?.cornerRadius, 20)
             let initialFrame = try XCTUnwrap(source()?.frame)
 
             let modal = LoomModalView.present(NSView(), size: NSSize(width: 180, height: 120), in: parent, morphFrom: source)
             XCTAssertTrue(modal.view.subviews.contains { $0.layer?.animation(forKey: "modalMorph.position") != nil })
-            XCTAssertTrue(rowLayer.isHidden)
-            XCTAssertFalse(neighborLayer.isHidden)
+            XCTAssertEqual(hidden(), [[true, true], [false, false]])
 
             view.runtime.set("offset", .int(offset))
             view.runtime.set("title", .string("Updated balance"))
@@ -830,7 +826,7 @@ final class InteractionTests: LoomUITestCase {
             XCTAssertEqual(remainsVisible, offset == 30)
             if remainsVisible {
                 XCTAssertEqual(source()?.frame, updatedFrame)
-                XCTAssertTrue((updatedRow.renderObject as? CALayer)?.isHidden == true)
+                XCTAssertEqual(hidden()[0], [true, true])
             } else {
                 XCTAssertNil(source())
                 XCTAssertTrue(view.interactionProxies["row"]?.superview === view)
@@ -856,9 +852,7 @@ final class InteractionTests: LoomUITestCase {
             view.runtime.set("offset", .int(0))
             view.updateNow()
             XCTAssertEqual(source()?.frame, initialFrame)
-            let restoredLayer = try XCTUnwrap(view.element(id: "row")?.renderObject as? CALayer)
-            XCTAssertFalse(restoredLayer.isHidden)
-            XCTAssertFalse(neighborLayer.isHidden)
+            XCTAssertEqual(hidden(), [[false, false], [false, false]])
         }
     }
 

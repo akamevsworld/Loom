@@ -60,6 +60,7 @@ extension Screen {
         takeRustKeys(except: self)
         Self.rustTypingScreen = self
         guard sendRust([[.int(16), target, .int(found)]]) else { if last !== self { Self.rustTypingScreen = nil }; return false }
+        release(except: self)
         sendRust([[.int(19)]])
         return true
     }
@@ -88,18 +89,17 @@ extension Screen {
             case let .element(_, beep), let .whole(_, beep):
                 shake(item.whole)
                 if beep { Self.beep() }
-            case let .input(found, silent) where !silent && !found.style.disabled && Field.secret(found):
-                painter.shakes.begin(found, at: clock.now)
-                _ = focus(found, selectAll: true)
-                Self.beep()
             case let .input(found, silent):
-                shake(false)
+                let secret = Field.secret(found)
+                if secret && !silent && !found.style.disabled { painter.shakes.begin(found, at: clock.now) }
+                else { shake(false) }
                 guard !silent else { continue }
-                if rustFieldElement === found, let id = Self.rustField.identity?.asList?[1] { findRustField(id, 1) }
+                if !found.style.disabled, secret || painter.field?.element === found { _ = focus(found, selectAll: true) }
+                else if rustFieldElement === found, let id = Self.rustField.identity?.asList?[1] { findRustField(id, 1) }
                 Self.beep()
             }
         }
-        redraw()
+        redraw(199)
     }
 
     var rustCodeInput: (element: Element, field: RenderedField)? { Self.typesCode ? rustFieldElement.map { ($0, Self.rustField.shown) } : nil }
@@ -154,11 +154,16 @@ extension Screen {
         RenderWindows.current.publish(RenderedField(session: 0))
     }
 
+    private func stays(in editor: Value?, unless taken: Bool) -> Bool {
+        if wantedFocus != nil, !runtime.hasPendingChanges { answerRustWishes() }
+        return !taken && wantedFocus == nil && Self.rustField.identity == editor
+    }
+
     func rustKey(_ name: String, modifiers: UInt32, window: (() -> Bool)?, reserved: Bool = false) {
         let composing = Self.rustTypist === self && Self.composesInRust
         let held = Self.rustTypist === self && top.keepsKey(name, modifiers: modifiers, session: Self.rustField.shown.session, marked: composing)
         guard let takes = reserved || focused == nil ? reserved : hostedPage?.focusTakes(name) else { return }
-        if !held, !takes, documentTakes(name, typedInto: rustFieldElement, modifiers: modifiers, window: window) == true { return }
+        if !held, !takes, !stays(in: Self.rustField.identity, unless: documentTakes(name, typedInto: rustFieldElement, modifiers: modifiers, window: window) == true) { return }
         let flags = [(1, 17), (2, 18), (4, 19), (16, 20)].reduce(UInt32(0)) { modifiers & $1.0 != 0 ? $0 | 1 << $1.1 : $0 }
         if name == "tab" {
             if Self.rustTypist === self, Self.typesCode, sendRust([[.int(11), .string(name), .null, .int(Int(flags))]]) { return }
@@ -196,11 +201,8 @@ extension Screen {
         case 2: sendRust([[.int(15)]])
         case 3: sendRust([[.int(18)] + place])
         case 4:
-            if runtime.hasHandler("paste"), var target = askRustField([.string("paste")]), let id = target.text(), let secret = target.byte() {
-                if offers("paste", [.string(id), .string(secret == 0 ? text : "")]) { return }
-                if wantedFocus != nil { answerRustWishes() }
-                guard Self.rustTypist === self, Self.rustField.identity == editor else { return }
-            }
+            if runtime.hasHandler("paste"), var target = askRustField([.string("paste")]), let id = target.text(), let secret = target.byte(),
+               !stays(in: editor, unless: offers("paste", [.string(id), .string(secret == 0 ? text : "")])) { return }
             sendRust([[.int(13), .string(text)]])
         default: break
         }
@@ -208,7 +210,7 @@ extension Screen {
 
     @discardableResult
     private func sendRust(_ events: [[Value]], modifiers: UInt32 = 0, followsTab: Bool = false) -> Bool {
-        defer { redraw() }
+        defer { redraw(200) }
         let edit = !followsTab && events.first?.first?.asInt.map { (11...15).contains($0) || $0 == 18 || $0 == 21 } == true
         guard let data = hostedPage?.send(events, at: .zero, modifiers: modifiers, editor: edit ? Self.rustField.identity : nil, activation: hostActivation), data.count > 4, events.first?.first != .int(5) else { return false }
         return receiveRust(data, at: 4)

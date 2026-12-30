@@ -132,6 +132,10 @@ pub fn is_opening() -> bool {
     !(OPENING.with_borrow(Vec::is_empty) && ASKED.with_borrow(Vec::is_empty))
 }
 
+pub(super) fn shares_redraw() -> bool {
+    OPEN.with_borrow(|open| open.iter().any(|pane| pane.id != CURRENT.get())) || is_opening()
+}
+
 pub fn has_others(id: u32) -> bool {
     is_opening() || OPEN.with_borrow(|open| open.iter().any(|pane| pane.id != id && !place::floats(pane.id)))
 }
@@ -414,7 +418,16 @@ pub fn loom_host_select_window(id: u32) -> u32 {
 }
 
 #[ffi_export]
-pub fn loom_host_redraw_window(id: u32) {
+pub fn loom_host_redraw_window(id: u32, track: stage::navigation::LoomPageTrack, reason: u32) -> bool {
+    if track.clock != 0 {
+        return CURRENT.get() == id && stage::navigation::offer(track);
+    }
+    if CURRENT.get() == id && window::requested(reason, true) { return true; }
+    redraw_window(id);
+    true
+}
+
+pub(super) fn redraw_window(id: u32) {
     if CURRENT.get() == id {
         window::redraw_alone();
     } else if is_open(id) {
@@ -427,7 +440,7 @@ pub fn loom_show_damage(on: bool) {
     if stage::SHOWS_DAMAGE.replace(on) != on {
         let open: Vec<_> = OPEN.with_borrow(|open| open.iter().map(|pane| pane.id).collect());
         for id in open {
-            loom_host_redraw_window(id);
+            redraw_window(id);
         }
         window::loom_host_signal();
     }
@@ -744,7 +757,7 @@ mod tests {
     }
 
     fn image(id: u32, tint: u32, side: f32) {
-        media::loom_image_paint(id, 0., 0., 0., side, side, 0., 0., side, side, 0., 0., 0., 0., tint, 1., 1.);
+        media::loom_image_paint(id, 0., 0., 0., side, side, 0., 0., side, side, 0., 0., 0., 0., tint, 1., 1., None);
     }
 
     fn pattern(id: u32) {
@@ -1405,11 +1418,11 @@ mod tests {
             let waiting = || KEPT.with_borrow(|kept| kept.values().any(|kept| kept.window.waits()));
             for (front, other) in [(0, 1), (1, 0)] {
                 loom_host_select_window(front);
-                loom_host_redraw_window(front);
-                loom_host_redraw_window(99);
+                redraw_window(front);
+                redraw_window(99);
                 share_requests();
                 assert!(!waiting());
-                loom_host_redraw_window(other);
+                redraw_window(other);
                 assert!(waiting());
                 KEPT.take();
                 window::loom_host_redraw();

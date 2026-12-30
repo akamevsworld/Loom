@@ -1154,12 +1154,15 @@ impl Presenter {
         let mut held = self.held.clone();
         held.extend(shader_sources(&s, scene));
         let has_pins = self.keys.pins || !held.is_empty();
-        let mut path = if self.keys.planes || has_pins || !self.routes.is_empty() {
+        let lifted = crate::page::lifted(&s);
+        let has_planes = self.keys.planes || !lifted.is_empty();
+        let mut path = if has_planes || has_pins || !self.routes.is_empty() {
             Vec::with_capacity(s.session.instances().len() + 1)
         } else {
             Vec::new()
         };
         let mut planes = Planes { rule: loom_render::planes::Planes::new(self.routes.clone(), if self.raises_in_scrolls { loom_render::planes::Raised::InScrolls } else { loom_render::planes::Raised::OutsideScrolls }), ..Planes::default() };
+        planes.rule.lifted = lifted;
         let mut pin_scroll: Option<(usize, usize, usize)> = None;
         let mut pins = Pins { held: &held, ..Pins::default() };
         let mut groups = std::mem::take(&mut self.groups);
@@ -1224,7 +1227,7 @@ impl Presenter {
         let marked = if scene.exits.sources.is_empty() { 0 } else { scene.body() };
         let blank = Tree::default();
         let known = if initial { &blank } else { &self.previous };
-        let mut leaving = leaving::Leaving::of(scene, known, if self.keys.planes || !self.routes.is_empty() { tree.nodes.len() } else { 1 });
+        let mut leaving = leaving::Leaving::of(scene, known, if self.keys.planes || s.layout.lifts_over_media && s.session.document().has_media() || !self.routes.is_empty() { tree.nodes.len() } else { 1 });
         let failure = std::cell::Cell::new("invalid display operands");
         let mut draw = |i: usize, cmd: &loom_runtime::display::Command, omitted: bool| -> Option<()> {
             if marked > 0 && i <= marked {
@@ -1285,7 +1288,7 @@ impl Presenter {
             if !protected.get() && scene.lifted == Some(i) {
                 plane = lift?;
                 parent = plane;
-            } else if !protected.get() && Some(plane) != lift && (!self.routes.is_empty() || (plane == 0 && self.keys.planes)) {
+            } else if !protected.get() && Some(plane) != lift && (!self.routes.is_empty() || (plane == 0 && has_planes)) {
                 let inside = std::mem::replace(&mut plane, planes.rule.of(s.session, cmd.instance, &mut path));
                 if plane >= ROOTS.len() && plane != inside {
                     parent = plane;
@@ -2467,7 +2470,7 @@ impl Presenter {
                                 && matches!(child.step, Step::Control { kind: Kind::Media, .. })
                                 && scene.lifted.is_none()
                                 && !leaving.waits(stop as usize)
-                                && (child.instance == cmd.instance || !self.keys.planes && self.routes.is_empty() && !has_pins)
+                                && (child.instance == cmd.instance || !has_planes && self.routes.is_empty() && !has_pins)
                             {
                                 fill_opacity = Some((i + 1, a));
                                 return Some(());
@@ -3005,6 +3008,20 @@ impl Presenter {
                     style.rect(frame);
                     style.args = [f64::from(image.width), f64::from(image.height), 0., 0., frame.width, frame.height];
                     node.pixels = Some(image);
+                }
+                Step::Control { kind: Kind::CodeField, frame } if labels.is_some() => {
+                    let frame = snap_frame(frame);
+                    node.children = steps::code_field(
+                        scene, &s, cmd, frame, node.identity, labels.as_deref_mut()?, scale, &mut tree, &mut reserve,
+                    )?;
+                    let mut field = Node { identity: node.identity, instance: cmd.instance, resource: s.resources, ..Node::default() };
+                    field.style.control(frame, Kind::CodeField as u8);
+                    field.style.args[5] = scale;
+                    field.look = self.looks.of(&s, cmd.element, cmd.instance);
+                    node.children.extend(tree.add_parts([Some(field)], &mut reserve)?);
+                    style.kind = 5;
+                    style.rect(canvas);
+                    style.args[0] = 1.;
                 }
                 Step::Control { kind, frame } => {
                     let error = kind == Kind::Chart && cmd.chart(s.session, s.layout).ok().flatten()
@@ -3794,6 +3811,40 @@ pub(crate) fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink
     state.stamp = Some(stamp);
     crate::page_presented(page, stamp.1);
     Some(changed.into())
+}
+
+#[cfg(test)]
+pub(crate) struct Shown {
+    pub(crate) kind: u32,
+    pub(crate) frame: [f64; 4],
+    pub(crate) color: [f64; 4],
+    pub(crate) args: [f64; 6],
+    pub(crate) text: String,
+    pub(crate) label: Vec<u8>,
+    pub(crate) rows: Vec<[f64; 7]>,
+    pub(crate) parts: Vec<Shown>,
+}
+
+#[cfg(test)]
+pub(crate) fn shown(page: u64, scale: f64, instance: u32) -> Vec<Shown> {
+    fn part(tree: &Tree, labels: &crate::page::ControlResources<'_>, id: u64) -> Shown {
+        let node = &tree.nodes.iter().find(|(at, _)| *at == id).unwrap().1;
+        Shown {
+            kind: node.style.kind,
+            frame: node.style.frame,
+            color: node.style.color,
+            args: node.style.args,
+            text: node.name.clone(),
+            rows: node.looped.as_ref().map_or_else(Vec::new, |looped| node.loop_rows(&looped.0, looped.1)),
+            label: labels.label(node.resource_instance).unwrap_or_default().to_vec(),
+            parts: node.children.iter().map(|&id| part(tree, labels, id)).collect(),
+        }
+    }
+    crate::page::with_display(page, |s, labels| {
+        let tree = Presenter::default().collect_frame(s, scale, &mut None, Some(&mut *labels)).unwrap();
+        let field = tree.nodes.iter().find(|(_, node)| node.instance == instance && node.style.kind == 5).unwrap();
+        part(&tree, labels, field.0).parts
+    }).unwrap()
 }
 
 #[test]

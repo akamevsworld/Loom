@@ -18,6 +18,10 @@ use std::sync::Arc;
 pub struct DesktopPictures;
 
 impl PictureSource for DesktopPictures {
+    fn filter_across_enlarged_crops(&self) -> bool {
+        true
+    }
+
     fn edge_width(&self) -> EdgeWidth {
         if cfg!(target_os = "macos") { EdgeWidth::Projected } else { EdgeWidth::Fixed }
     }
@@ -74,11 +78,45 @@ use loom_render::{clip::RoundedRect, planes::{self, CONTENT, Part}};
 
 #[path = "desktop_page.rs"]
 mod desktop_page;
+#[cfg(all(test, feature = "capture"))]
+pub(crate) use desktop_page::desktop_text::{loom_host_page_inline_media, loom_host_page_inline_reply};
 pub(crate) use desktop_page::{DesktopPages, Placing, Split, plan_atlas};
 #[cfg(all(test, feature = "capture"))]
 use desktop_page::DesktopPage;
 #[cfg(any(feature = "capture", feature = "desktop-tools"))]
 pub use desktop_page::{DesktopMeasurer, NativePage};
+
+pub(super) use desktop_page::desktop_tooltip::Overlay;
+
+pub(in crate::desktop) fn queue_tooltip(handle: u64, text: &str, at: [f64; 2], viewport: [f32; 2], colors: [u32; 3]) {
+    if text.is_empty() {
+        stage(|s| {
+            if s.tooltip.as_ref().is_some_and(|tip| tip.handle == handle) {
+                s.tooltip = None;
+            }
+        });
+        return;
+    }
+    let mut overlay = stage(|s| s.tooltip.take()).unwrap_or_default();
+    if overlay.prepare(handle, text, at, viewport, colors).is_ok() {
+        stage(|s| s.tooltip = Some(overlay));
+    }
+}
+
+pub(super) fn draw_tooltip() {
+    let Some(tip) = stage(|s| s.tooltip.take()) else { return };
+    if !tip.active || !loom_bridge::is_kept(tip.handle) { return; }
+    let Some(drawing) = &tip.drawing else { return };
+    let list = drawing.list();
+    let mut retained = text::batch::Retained::default();
+    retained.replace(list.text.iter().map(|line| line.block));
+    if Batch::new(list, false).submit().is_ok() {
+        stage(|s| {
+            s.frame.page_text.push(std::rc::Rc::new(retained));
+            s.tooltip = Some(tip);
+        });
+    }
+}
 
 #[path = "cut.rs"]
 mod cut;
@@ -297,9 +335,12 @@ impl Presenter {
         let solid_clip = list.validated_solid_clip()?;
         let effects = glass::loom_glass_supported();
         glass::set_window_effects(surface.effects);
+        let mut navigation = stage(|s| std::mem::take(&mut s.navigation));
+        navigation.marks.clear();
         super::swap(&mut self.stage);
         super::expect_single_frame();
         super::begin(rect(0., 0., surface.width, surface.height), surface.scale);
+        stage(|s| s.navigation = navigation);
         let mut batch = Batch::new(DisplayList::default(), surface.effects);
         if compare.is_none() { batch.recovery = Some(std::mem::take(&mut self.recovery)); }
         batch.vector_revision = Some((revision.session, revision.resources));
@@ -398,6 +439,7 @@ impl Presenter {
             changed
         });
         super::swap(&mut self.stage);
+        stage(|s| s.navigation = std::mem::take(&mut self.stage.navigation));
         glass::set_window_effects(effects);
         super::retire(&mut self.stage);
         if committed.is_err() {
@@ -579,6 +621,7 @@ struct Batch<'a> {
     recovery: Option<Recovery>,
     hosted_depth: usize,
     host_path: Vec<u32>,
+    swap_page: swap_groups::Page,
     airborne: Vec<(Vec<u32>, loom_render::geometry::Affine)>,
     scroll_snap: [f64; 2],
     exit_space: loom_render::geometry::Affine,
@@ -646,6 +689,7 @@ impl<'a> Batch<'a> {
             recovery: None,
             hosted_depth: 0,
             host_path: Vec::new(),
+            swap_page: Default::default(),
             airborne: Vec::new(),
             scroll_snap: [0.; 2],
             exit_space: loom_render::geometry::Affine::IDENTITY,
@@ -879,6 +923,7 @@ impl<'a> Batch<'a> {
                     any_zoom
                 });
                 if any_zoom {
+                    crate::desktop::frame_log::source(113);
                     crate::desktop::window::loom_host_redraw();
                 }
                 return Ok(());
@@ -997,6 +1042,7 @@ impl<'a> Batch<'a> {
                 (f64::from(p.opacity) * opacity) as f32
             },
             p.grows,
+            None,
         );
         super::loom_smooth_corners(false);
         scene_batch::note(&p, drawn || unseen);

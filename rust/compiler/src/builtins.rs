@@ -56,11 +56,11 @@ fn clusters(text: &str) -> Vec<&str> {
 }
 
 pub(crate) fn upper(text: &str) -> String {
-    text.chars().flat_map(char::to_uppercase).collect()
+    loom_strings::compiler_case::<true>(text)
 }
 
 pub(crate) fn lower(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
+    loom_strings::compiler_case::<false>(text)
 }
 
 pub fn fixed(x: f64, digits: usize) -> String {
@@ -184,6 +184,7 @@ pub(crate) fn ask(host: &mut dyn Host, f: Builtin, args: &[Value]) -> Value {
             }
             _ => None,
         },
+        Builtin::KeyLabel => args.first().and_then(Value::as_str).and_then(|text| host.key_label(text)),
         _ => None,
     };
     match answer {

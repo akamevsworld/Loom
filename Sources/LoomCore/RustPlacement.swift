@@ -18,11 +18,6 @@ public final class LoomHostLayout {
     private weak var lastPage: LoomRustSession?
     public var holdsHiddenPages = false
     public private(set) var hasDeferredResize = false
-    public func takeDeferredResize() -> Bool {
-        guard hasDeferredResize, var reply = lastPage?.handle?.observe([.string("finishResize")]) else { return false }
-        hasDeferredResize = false
-        return reply.byte() == 1
-    }
     public var rowsResized = false
     package var awaitsRows = false
     public func pagesToShape(in pager: Element) -> [Element] {
@@ -35,9 +30,9 @@ public final class LoomHostLayout {
     package func proposedSize(_ page: LoomRustSession, _ limit: CGSize, rows: Bool = false) -> CGSize {
         guard limit.width >= 0, limit.height >= 0, page.prepareLayout(self) else { return .zero }
         defer { page.measuring = nil }
-        let hosted = page.owner != nil || hostedSession === page, details = rows && !hosted
+        let details = rows && page.owner == nil && hostedSession !== page
         var request: [Value] = [.string(details ? "measureHost" : "measure"), .double(limit.width.isFinite ? limit.width : -1), .double(limit.height.isFinite ? limit.height : -1)]
-        if !hosted { request += [.int(page.layoutRevision &+ mediaGeneration), .double(scale / interfaceScale), .double(interfaceScale), .bool(rightToLeft)] }
+        if page.owner == nil { request += [.int(page.layoutRevision &+ mediaGeneration), .double(scale / interfaceScale), .double(interfaceScale), .bool(rightToLeft)] }
         guard var reader = page.handle?.observe(request), let size = reader.size() else { return .zero }
         if details {
             guard let count = reader.count(), let range = reader.byte().flatMap(MeasureWidthRange.init(rawValue:)) else { return .zero }

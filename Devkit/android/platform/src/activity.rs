@@ -25,7 +25,8 @@ struct Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
-static MEMORY_ASKED: AtomicBool = AtomicBool::new(false);
+static PAUSE_PARTICLES: AtomicBool = AtomicBool::new(false);
+static MEMORY_ASKED: AtomicU32 = AtomicU32::new(0);
 static SURROUNDINGS: Mutex<Surroundings> = Mutex::new(Surroundings { insets: [0; 4], system_dark: false, chrome_dark: false });
 static SYSTEM_OBSERVER: Mutex<Option<extern "C" fn()>> = Mutex::new(None);
 static CHROME: AtomicU32 = AtomicU32::new(0);
@@ -82,10 +83,15 @@ pub fn in_window(x: f32, y: f32) -> Point<Pixels> {
     point(px((x - origin.x) / scale), px((y - origin.y) / scale))
 }
 
+pub fn pause_particles() -> bool {
+    PAUSE_PARTICLES.load(Ordering::Relaxed)
+}
+
 fn keep(env: &Env<'_>, state: &JIntArray<'_>) -> jni::errors::Result<()> {
-    let mut values = [0; 5];
+    let mut values = [0; 6];
     state.get_region(env, 0, &mut values)?;
-    let [left, top, right, bottom, dark] = values;
+    let [left, top, right, bottom, dark, pause] = values;
+    PAUSE_PARTICLES.store(pause != 0, Ordering::Relaxed);
     let system_dark = dark != 0;
     let mut guard = SURROUNDINGS.lock().unwrap_or_else(PoisonError::into_inner);
     let previous = *guard;
@@ -119,17 +125,20 @@ extern "system" fn native_host_changed<'local>(mut env: EnvUnowned<'local>, _cla
     wake();
 }
 
-extern "system" fn native_memory_asked<'local>(_env: EnvUnowned<'local>, _class: JClass<'local>) {
-    ask_memory();
+extern "system" fn native_memory_asked<'local>(_env: EnvUnowned<'local>, _class: JClass<'local>, pressure: jni::sys::jboolean) {
+    ask_memory(pressure);
     wake();
 }
 
-pub fn ask_memory() {
-    MEMORY_ASKED.store(true, Ordering::Release);
+pub fn ask_memory(pressure: bool) {
+    MEMORY_ASKED.fetch_max(if pressure { 2 } else { 1 }, Ordering::Release);
 }
 
-pub fn take_memory_ask() -> bool {
-    MEMORY_ASKED.swap(false, Ordering::AcqRel)
+pub fn take_memory_ask() -> Option<bool> {
+    match MEMORY_ASKED.swap(0, Ordering::AcqRel) {
+        0 => None,
+        level => Some(level == 2),
+    }
 }
 
 pub fn init(app: &AndroidApp) -> anyhow::Result<()> {
@@ -143,7 +152,8 @@ pub fn init(app: &AndroidApp) -> anyhow::Result<()> {
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeHostChanged"), jni_str!("([I)V"), native_host_changed as *mut c_void),
-                NativeMethod::from_raw_parts(jni_str!("nativeMemoryAsked"), jni_str!("()V"), native_memory_asked as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeWorkloadIncrease"), jni_str!("(Ljava/lang/Object;)V"), crate::motion::raise as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeMemoryAsked"), jni_str!("(Z)V"), native_memory_asked as *mut c_void),
             ]
         };
         unsafe { env.register_native_methods(&class, &methods)? };
@@ -155,7 +165,7 @@ pub fn init(app: &AndroidApp) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn with_activity<R>(work: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<R>) -> Option<R> {
+pub(crate) fn with_activity<R>(work: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<R>) -> Option<R> {
     let host = HOST.get()?;
     let result = JavaVM::singleton().and_then(|vm| vm.attach_current_thread(|env| work(env, host.activity.as_ref())));
     result.inspect_err(|error| log::error!("activity: {error:?}")).ok()

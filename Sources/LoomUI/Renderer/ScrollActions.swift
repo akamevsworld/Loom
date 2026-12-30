@@ -14,7 +14,7 @@ final class ScrollActions {
             result.implementAction(name) { [weak self] args, _ in
                 guard let self, let request = parse(args) else { return }
                 self.requests.append(request)
-                loom_host_redraw()
+                requestHostFrame(262)
             }
         }
         return result
@@ -61,18 +61,4 @@ final class ScrollActions {
         }
         for request in pending where request.enqueue(jump) { page.dirty = true }
     }
-
-    #if !LOOM_NO_SWIFT_ENGINE
-    var continues: Bool { movingPage?.dirty == false && isIdle }
-    func update(_ screen: Screen, time: Double) -> Bool {
-        guard movingPage != nil || !isIdle, let page = screen.runtime.pageSession else { return false }
-        submit(screen)
-        let owner = screen.glideTarget?.element.scrollInstance.map { Value.int(Int(truncatingIfNeeded: $0)) }
-        guard var reply = page.request([.string("advanceScrolls"), .double(time), .bool(screen.reducesMotion), owner ?? .null], observing: true),
-              let moves = reply.byte(), let jumped = reply.byte(), page.adoptFrames(page, placed: true) else { movingPage = nil; return false }
-        if jumped == 1 { screen.endGlide() }
-        movingPage = moves == 1 ? page : nil
-        return movingPage != nil
-    }
-    #endif
 }

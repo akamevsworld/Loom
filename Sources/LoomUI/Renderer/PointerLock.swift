@@ -78,7 +78,7 @@ public final class PointerLock {
         if Self.capture.isLocked() { _ = collect() }
         Self.capture.unlock()
         report(locked: false)
-        loom_host_redraw()
+        requestHostFrame(181)
     }
 
     public static func frame(scale: Double) {
@@ -91,7 +91,7 @@ public final class PointerLock {
     public func route(_ kind: UInt32, _ p: CGPoint, button: UInt32) -> CGPoint? {
         switch kind {
         case 0:
-            if !collect() || !travel.isEmpty { loom_host_redraw() }
+            if !collect() || !travel.isEmpty { requestHostFrame(182) }
             return nil
         case 1:
             if LoomPointerLockPolicy.shouldReleaseOnMonitor(kind: button == 1 ? .secondaryDown : .primaryDown, keyCode: 0, hasCommand: false, hasControl: false, sameWindow: true) { release() }
@@ -143,12 +143,6 @@ public final class PointerLock {
         let elapsed = time - start
         return LoomCaptureHintPlan.isVisible(after: elapsed) ? (hint, elapsed) : nil
     }
-
-    static func paintHint(on screen: Screen, _ canvas: Canvas, at time: Double) -> Double? {
-        guard let (hint, elapsed) = shownHint(on: screen, at: time), LoomCaptureHintPlan.canShow(text: hint, width: screen.size.width) else { return nil }
-        screen.painter.paint(hint: hint, opacity: LoomCaptureHintPlan.opacity(after: elapsed), in: screen.size, on: canvas)
-        return LoomCaptureHintPlan.nextFrameDelay(after: elapsed)
-    }
 }
 
 extension Screen {
@@ -173,17 +167,6 @@ extension Screen {
         guard let action = e.style.onLook else { return }
         painter.followsPointer = true
         runtime.perform(action: action, on: e, arguments: arguments)
-        loom_host_redraw()
-    }
-}
-
-extension Painter {
-    func paint(hint text: String, opacity: Double, in size: CGSize, on canvas: Canvas) {
-        var face = palette.face(.init())
-        (face.size, face.weight) = (12, 500)
-        let block = type.block(Typesetter.Key(spans: [Span(text: text, face: face, ink: palette.ink(.token("background"), "background"))], width: Double(max(40, size.width - 40)), limit: 1))
-        let plan = LoomCaptureHintPlan(text: block.size, width: size.width, top: 0), canvas = canvas.opaque(opacity)
-        canvas.fill(plan.frame, Radii(Double(plan.frame.height / 2)), palette.ink(.token("text"), "text").opaque(0.86))
-        canvas.text(block, x: Double(plan.frame.minX + plan.label.minX), y: Double(plan.frame.minY + plan.label.minY), width: Double(plan.label.width), align: .start)
+        requestHostFrame(183)
     }
 }

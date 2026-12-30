@@ -76,7 +76,8 @@ public final class HostedText {
     let shapedLines: Zip2Sequence<[LoomShapedLine], [CGPoint]>
     let splitsLetters: Bool
     let steps: [Step]
-    let tiles: (() -> Tiles)?
+    let tiles: Tiles?
+    let pictureTiles: Tiles
     let links: [(text: String, target: String, range: Range<Int>, frames: [CGRect])]
     let actions: [Action]
     let spoilers: [CGRect]
@@ -115,12 +116,11 @@ public final class HostedText {
                 }
             }
         }
-        tiles = layout.decoration == nil && layout.backgroundFills.isEmpty && layout.fills.isEmpty && layout.lineFills.allSatisfy(\.isEmpty) ? nil : {
-            let tiles = LoomHostTextTiles(layout) { FlightPicture($0) }
-            return { visible, scale, ink in
-                tiles.tiles(in: visible, scale: CGFloat(scale), color: .loomSRGB(red: ink.r, green: ink.g, blue: ink.b, alpha: ink.a))
-            }
+        let pictures = LoomHostTextTiles(layout) { FlightPicture($0) }
+        pictureTiles = { visible, scale, ink in
+            pictures.tiles(in: visible, scale: CGFloat(scale), color: .loomSRGB(red: ink.r, green: ink.g, blue: ink.b, alpha: ink.a))
         }
+        tiles = layout.decoration == nil && layout.backgroundFills.isEmpty && layout.fills.isEmpty && layout.lineFills.allSatisfy(\.isEmpty) ? nil : pictureTiles
         links = layout.links.compactMap { link in
             guard let range = string.bytes(link.range) else { return nil }
             return (layout.string.substring(with: link.range), link.target, range, layout.frames(of: link.range))
@@ -141,17 +141,25 @@ public final class HostedText {
     init?() { nil }
     #endif
 
-    func rustPacket(id: String, generation: Int64) -> Value {
+    func rustSteps(at origin: CGPoint, current: Ink?, covers: Bool) -> [Value] {
         func rgba(_ ink: Ink) -> [Value] { [ink.r, ink.g, ink.b, ink.a].map { .double(min(1, max(0, $0))) } }
-        var encoded: [Value] = tiles == nil ? steps.compactMap { step in
-            guard case let .letters(p) = step else { return nil }
-            let s = p.span, f = s.face, color: Value = p.ink.map { .list(rgba($0)) } ?? .null
-            return .list([.int(1), .string(s.text), .string(f.family), .double(f.size), .double(f.weight), .string(LoomFontFeatures.tags(of: f.features) ?? ""), .double(s.kern), .int(Int(s.flags | (f.tabular ? 8 : 0))), color, .double(p.x), .double(p.baseline)])
-        } : []
-        let cover = spoilerInk.map(rgba) ?? [.null]
-        for r in spoilers {
-            encoded.append(.list([.int(2), .double(Double(r.minX)), .double(Double(r.minY)), .double(Double(r.width)), .double(Double(r.height))] + cover))
+        func rect(_ r: CGRect, _ tag: Int, _ ink: Ink?) -> Value {
+            .list([.int(tag), .double(Double(r.minX + origin.x)), .double(Double(r.minY + origin.y)), .double(Double(r.width)), .double(Double(r.height))] + (ink.map(rgba) ?? [.null]))
         }
+        var encoded: [Value] = current == nil && tiles != nil ? [] : steps.map { step in
+            switch step {
+            case let .fill(frame, ink): return rect(frame, 0, ink)
+            case let .letters(p):
+                let s = p.span, f = s.face, color: Value = (p.ink ?? current).map { .list(rgba($0)) } ?? .null
+                return .list([.int(1), .string(s.text), .string(f.family), .double(f.size), .double(f.weight), .string(LoomFontFeatures.tags(of: f.features) ?? ""), .double(s.kern), .int(Int(s.flags | (f.tabular ? 8 : 0))), color, .double(p.x + Double(origin.x)), .double(p.baseline + Double(origin.y))])
+            }
+        }
+        if covers { encoded += spoilers.map { rect($0, 2, spoilerInk ?? current) } }
+        return encoded
+    }
+
+    func rustPacket(id: String, generation: Int64) -> Value {
+        let encoded = rustSteps(at: .zero, current: nil, covers: true)
         return .list([.string(id), .int(Int(truncatingIfNeeded: generation)), .int(0), .double(Double(size.width)), .double(Double(size.height)), baseline.map { .double(Double($0)) } ?? .null, .int(lines), .list(encoded)])
     }
 
@@ -203,7 +211,7 @@ extension Painter {
     }
 
     private func tiles(of text: HostedText, _ look: Look, at origin: CGPoint, ink: Ink, _ c: Canvas, _ visible: Area) -> [HostedText.Tile]? {
-        if look.tiles?.text !== text { look.tiles = text.tiles.map { (text, $0()) } }
+        if look.tiles?.text !== text { look.tiles = text.tiles.map { (text, $0) } }
         guard let draw = look.tiles?.draw, let back = c.t.inverse else { return nil }
         var place = origin
         if c.t.isStraight {

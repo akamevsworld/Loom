@@ -154,7 +154,7 @@ final class RowSwipes {
 
     func move(by dx: CGFloat) {
         let now = clock.now
-        loom_host_redraw()
+        requestHostFrame(190)
         switch gesture {
         case .row:
             guard let swipe = open else { return gesture = nil }
@@ -170,7 +170,7 @@ final class RowSwipes {
         guard let ended = gesture else { return }
         let now = clock.now
         gesture = nil
-        loom_host_redraw()
+        requestHostFrame(191)
         switch ended {
         case .row:
             guard let swipe = open else { return }
@@ -198,7 +198,7 @@ final class RowSwipes {
         if let index = swipe.layout.button(at: p, in: swipe.motion) {
             swipe.pressed = index
             swipe.aimed = true
-            loom_host_redraw()
+            requestHostFrame(192)
             return true
         }
         close()
@@ -208,20 +208,14 @@ final class RowSwipes {
     func aim(_ p: CGPoint) {
         guard let swipe = open, let pressed = swipe.pressed else { return }
         swipe.aimed = swipe.layout.button(at: p, in: swipe.motion) == pressed
-        loom_host_redraw()
+        requestHostFrame(193)
     }
 
     func release(_ p: CGPoint) {
         guard let swipe = open, let pressed = swipe.pressed else { return }
         swipe.pressed = nil
-        loom_host_redraw()
+        requestHostFrame(194)
         if swipe.layout.button(at: p, in: swipe.motion) == pressed, swipe.options.indices.contains(pressed) { deliver(swipe, swipe.options[pressed]) }
-    }
-
-    func update(root: Element) -> Bool {
-        let now = clock.now
-        for swipe in ([open] + closing).compactMap({ $0 }) where !sync(swipe, root, now) { drop(swipe) }
-        return ([open] + closing).contains { $0?.motion.isAtRest == false }
     }
 
     private func sync(_ swipe: RowSwipe, _ root: Element, _ now: Double) -> Bool {
@@ -304,7 +298,7 @@ final class RowSwipes {
     private func settle(_ swipe: RowSwipe) {
         swipe.deadline = nil
         swipe.close(at: clock.now, animated: !reducesMotion())
-        loom_host_redraw()
+        requestHostFrame(195)
     }
 
     private func deliver(_ swipe: RowSwipe, _ option: SwipeOption) {

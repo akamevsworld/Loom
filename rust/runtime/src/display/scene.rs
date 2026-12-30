@@ -393,6 +393,8 @@ pub struct Scene {
     dust_clock: super::media_dust::Clock,
     pub dashes: Vec<f64>,
     pub missing: Vec<(u32, u16)>,
+    /// Views whose backdrop bends. Without a window they draw nothing.
+    pub bent_backdrops: Vec<u32>,
     pub guarded: bool,
     guarded_before: bool,
     pub(crate) focused_field_seen: bool,
@@ -435,6 +437,7 @@ pub struct Scene {
     retained_rows: usize,
     windows: Map<u32, keep::ClippedRows>,
     rolling: Option<(u32, f64)>,
+    coverage: Option<(std::ops::Range<usize>, Frame)>,
     settling_rows: usize,
     last_spinner: usize,
     pictures: usize,
@@ -982,6 +985,7 @@ impl Scene {
 
     fn clear(&mut self) {
         self.rolling = None;
+        self.coverage = None;
         self.timer_wall = None;
         self.timer_events.clear();
         self.swaps.clear();
@@ -1044,6 +1048,7 @@ impl Scene {
         self.shaders.clear();
         self.dashes.clear();
         self.missing.clear();
+        self.bent_backdrops.clear();
         self.hscrolls.clear();
         self.order.clear();
         self.open.clear();
@@ -1059,6 +1064,7 @@ impl Scene {
 }
 
 struct Pass<'a> {
+    viewport: Option<Frame>,
     includes: Option<&'a dyn Fn(u32) -> bool>,
     stage: Option<Stage>,
     answers: super::answers::AnswerTargets,
@@ -1191,6 +1197,14 @@ impl<'a> Scope<'a> {
     #[inline(always)]
     fn is_shifted(&self) -> bool {
         self.rare.is_some_and(|rare| rare.shift.is_some_and(|shift| shift.is_uneven))
+    }
+
+    #[inline(always)]
+    fn visible_clip(&self) -> Frame {
+        match self.pass.viewport {
+            Some(viewport) if self.shift().is_none() => crossing(self.clip, viewport),
+            _ => self.clip,
+        }
     }
 
     #[inline(always)]
@@ -1709,7 +1723,7 @@ impl PageLayout {
         }
         into.cleanup = self.entrances.cleanup().into_iter().chain(self.matching.cleanup()).chain(self.content_cleanup()).reduce(f64::min);
         if stage.is_some() {
-            self.begin_motion([viewport.width, viewport.height], grid);
+            self.begin_motion([viewport.width, viewport.height], grid, self.layout.right_to_left);
         }
         self.begin_naps(stage);
         self.tilts.begin();
@@ -1757,7 +1771,7 @@ impl PageLayout {
             self.reaches.resize(self.paints.len(), Reach::UNKNOWN);
             let transforms = !self.poses.is_empty() || !self.watched.is_empty()
                 || self.effects.has_scroll_paths() || self.entrances.moves() || self.matching.has_transforms() || !self.row_flights.is_empty() || self.row_drag.is_some();
-            let pass = Pass { includes: None, stage, answers: self.answers.targets(), grid, presenting: stage.is_some(), transforms, signs: self.signs.shows() };
+            let pass = Pass { viewport: None, includes: None, stage, answers: self.answers.targets(), grid, presenting: stage.is_some(), transforms, signs: self.signs.shows() };
             let scope = Scope { pass: &pass, rare: None, clip, origin: [0.0; 2], ink: Ink::NONE };
             let root = self.root();
             Traversal::Layout(self).compose(root, &scope, into);
@@ -2109,7 +2123,7 @@ impl PageLayout {
         {
             return false;
         }
-        if self.cycle_is_far(e, scope.clip, scope.origin) {
+        if self.cycle_is_far(e, scope.visible_clip(), scope.origin) {
             return true;
         }
         let paint = &self.paints[e as usize];
@@ -2175,6 +2189,12 @@ impl PageLayout {
 
     pub fn sprite_particles(&self, element: u32) -> bool {
         self.effects.get(&element).and_then(|fx| fx.emitter()).is_some_and(|emitter| emitter.is_sprite())
+    }
+
+    pub(crate) fn covered_for_picture(&self, element: u32, scene: Option<&Scene>) -> bool {
+        self.covers_words(element) || self.effects.get(&element).and_then(|fx| fx.dust()).is_some_and(|dust| {
+            dust.shown() > 0. || scene.and_then(|s| s.dusts.get(&self.identity(element))).is_some_and(|fade| fade.moves)
+        })
     }
 
     pub fn draws_particles(&self, element: u32) -> bool {
@@ -2489,7 +2509,7 @@ impl PageLayout {
         let frame = self.layout.tree.n(root).frame;
         let size = Size { width: frame.width, height: frame.height };
         let mut drawing = Scene { reduced_transparency: self.reduces_transparency, ..Scene::default() };
-        let pass = Pass { includes: None, stage: None, answers: self.answers.targets(), grid, presenting: false, transforms: true, signs: self.signs.shows() };
+        let pass = Pass { viewport: None, includes: None, stage: None, answers: self.answers.targets(), grid, presenting: false, transforms: true, signs: self.signs.shows() };
         let scope = Scope { pass: &pass, rare: None, clip: Frame { x: 0., y: 0., ..frame }, origin: [-frame.x, -frame.y], ink: Ink::NONE };
         Traversal::Displayed(self).compose(root, &scope, &mut drawing);
         drawing.is_complete().then_some((size, drawing))
@@ -2537,7 +2557,7 @@ impl PageLayout {
         into.set_reduced_transparency(self.reduces_transparency);
         into.exits = Default::default();
         into.shown = None;
-        let pass = Pass { includes: None, stage: None, answers: self.answers.targets(), grid, presenting: false, transforms: true, signs: self.signs.shows() };
+        let pass = Pass { viewport: None, includes: None, stage: None, answers: self.answers.targets(), grid, presenting: false, transforms: true, signs: self.signs.shows() };
         let scope = Scope { pass: &pass, rare: None, clip: Frame { x: 0., y: 0., ..frame }, origin: [-frame.x, -frame.y], ink: self.inherited_ink(source, NIL, Ink::NONE) };
         Traversal::Displayed(self).compose_layer(source, &scope, true, into);
         into.is_complete().then_some(size)
@@ -2569,7 +2589,7 @@ impl PageLayout {
         into.shown = None;
         if self.root() != NIL {
             let clip = Frame { x: 0., y: 0., width: size.width, height: size.height };
-            let pass = Pass { includes, stage: None, answers: self.answers.targets(), grid, presenting: display.presenting, transforms: true, signs: self.signs.shows() };
+            let pass = Pass { viewport: None, includes, stage: None, answers: self.answers.targets(), grid, presenting: display.presenting, transforms: true, signs: self.signs.shows() };
             let scope = Scope { pass: &pass, rare: None, clip, origin: [0.; 2], ink: Ink::NONE };
             Traversal::Displayed(self).compose(self.root(), &scope, into);
         }
@@ -2862,7 +2882,7 @@ impl Traversal<'_> {
         into.visited.push(e);
         if let Self::Layout(page) = self && name != NIL && page.effects.has_tilts() {
             let frame = Frame { x: own.x + scope.origin[0], y: own.y + scope.origin[1], ..own };
-            if page.tilts.aims() {
+            if page.tilts.point().is_some() && !page.paints[e as usize].is_disabled {
                 page.tilts.aim(name, frame, scope.transform());
             }
             if into.shown.is_some() && let Some(inverse) = scope.transform().inverse() {
@@ -3237,7 +3257,7 @@ impl Traversal<'_> {
                 }
                 let mut shell = None;
                 if seen {
-                    if self.active_field(pen.instance).is_some() && !empty(frame) && !empty(crossing(frame, clip)) {
+                    if self.active_field(pen.instance).is_some() && overlaps(frame, scope.visible_clip()) {
                         pen.into.focused_field_seen = true;
                     }
                     if let Some(shades) = effects.and_then(|fx| fx.gradient.as_ref()) {
@@ -3479,7 +3499,8 @@ impl Traversal<'_> {
         if let Some(tilt) = tilt {
             let mut light_moves = false;
             let bounds = around(own);
-            if let Self::Layout(page) = self && page.tilts.follow(e, &tilt, scope.stage(), bounds, scope.transform()) {
+            let aimed = if self.paints[e as usize].is_disabled { Frame::default() } else { bounds };
+            if let Self::Layout(page) = self && page.tilts.follow(e, &tilt, scope.stage(), aimed, scope.transform()) {
                 into.wake = Some(into.wake.map_or(FRAME, |wake| wake.min(FRAME)));
                 light_moves = tilt.argument.is_some();
             }
@@ -3937,7 +3958,7 @@ impl Traversal<'_> {
                 if hscroll {
                     pen.into.hscrolls.push(e);
                 }
-                if active_field {
+                if active_field && (clip != scope.clip || overlaps(frame, scope.visible_clip())) {
                     pen.into.focused_field_seen = true;
                 }
             }
@@ -4007,7 +4028,7 @@ impl Traversal<'_> {
                         true
                     });
                     pen.close(emitter_depth);
-                    if let Some(wake) = wake && runs && self.movers.loops().is_some() && flow.reaches(frame, clip) {
+                    if let Some(wake) = wake && runs && self.movers.loops().is_some() && flow.reaches(frame, clip, base) {
                         let end = pen.into.commands.len();
                         if !pen.unseen && first < end && emitter.loops_separately() {
                             let particles = super::ParticleLoop::new(flow, now, base, [frame.x, frame.y], wake);
@@ -4025,6 +4046,9 @@ impl Traversal<'_> {
                 }
                 if effects.missing != 0 && !(displacement && pen.into.native_loops && effects.missing == key::BACKDROP) {
                     pen.into.missing.push((e, effects.missing));
+                    if displacement {
+                        pen.into.bent_backdrops.push(e);
+                    }
                 }
                 if effects.loses_particles && effects.missing != key::PARTICLES {
                     pen.into.missing.push((e, key::PARTICLES));
@@ -4203,8 +4227,15 @@ impl Traversal<'_> {
                 holding_exit: inner_holding_exit,
                 rim: None,
             });
+            let pass;
             let inner = Scope {
-                pass: scope.pass,
+                pass: if kind == Kind::Scroll && clips {
+                    let visible = if clip == scope.clip { scope.visible_clip() } else { clip };
+                    pass = Pass { viewport: Some(crossing(visible, frame)), ..*scope.pass };
+                    &pass
+                } else {
+                    scope.pass
+                },
                 rare: inner_rare.as_ref(),
                 clip: next,
                 origin: if transparent { scope.origin } else { [content.x - offset.x - slide[0], content.y - offset.y - slide[1]] },
@@ -4879,11 +4910,15 @@ impl Traversal<'_> {
             into.rolling = Some((e, y));
             into.last.rolling.filter(|(last, _)| *last == e && into.keeps).map_or(0., |(_, previous)| y - previous)
         } else { 0. };
-        let full;
+        let (pass, full);
         let scope = if list
             && let Some(clip) = self.layout.tree.rows(e).covering_rows(scope.clip, scope.origin[1], travel)
         {
-            full = Scope { clip, ..*scope };
+            if into.rolling.is_some_and(|(moving, _)| moving == e) && self.row_drag.is_none() {
+                into.coverage = Some((start..start, clip));
+            }
+            pass = Pass { viewport: Some(scope.visible_clip()), ..*scope.pass };
+            full = Scope { pass: &pass, clip, ..*scope };
             &full
         } else {
             scope
@@ -4993,6 +5028,11 @@ impl Traversal<'_> {
             for &child in views.as_slice() {
                 self.compose(child, &Scope { origin, ..*scope }, into);
             }
+        }
+        if rows && into.rolling.is_some_and(|(moving, _)| moving == e)
+            && let Some((range, _)) = &mut into.coverage && range.start == start
+        {
+            range.end = into.commands.len();
         }
         if kind == Kind::VStack && start < into.commands.len()
             && matches!(into.commands[start].step, Step::Shade { .. })
@@ -5383,7 +5423,8 @@ impl PageLayout {
         }
         if let Some(path) = &effects.path() {
             let color = edge.flatten().unwrap_or_else(|| self.color(paint.border_ink, Named::Separator));
-            let stroke = (paint.border > 0.0).then(|| {
+            let keeps_line = paint.border > 0.0 || paint.border == 0.0 && self.movers.keeps_line_width(&self.layout.tree, pen.element);
+            let stroke = keeps_line.then(|| {
                 let dash = stored(&mut pen.into.dashes, &effects.line().dash);
                 stroke(effects, paint.border, color, dash)
             });
@@ -5708,6 +5749,9 @@ impl PageLayout {
         scope: &Scope,
         pen: &mut Pen<'_>,
     ) {
+        if scope.pass.viewport.is_some() && clip == scope.clip && matches!(kind, Kind::InfiniteProgress | Kind::FireTimer | Kind::Spinner | Kind::RadialProgress) {
+            pen.unseen |= !overlaps(frame, scope.visible_clip());
+        }
         let frame = if kind == Kind::Segments { super::list::inset(frame, self.insets(e)) } else { frame };
         if let Some(effects) = effects {
             if let Some(pie) = effects.pie().as_ref() {
@@ -5782,7 +5826,8 @@ impl PageLayout {
                 let ends = wave.colors.map(|ink| self.theme.color(ink.or(paint.foreground), "accent"));
                 let state = pen.into.waves.of(self.view(e));
                 let active = self.wave_seed.is_some() || self.movers.is_active;
-                let moving = state.update(pen.instance, wave, ends, self.wave_seed, active, self.movers.time.unwrap_or_default(), self.movers.is_calm, frame);
+                state.instance = pen.instance;
+                let moving = state.update(wave.seeded(self.wave_seed), wave.level, ends, self.movers.time.unwrap_or_default(), (self.movers.is_calm, active), frame);
                 let flat = state.sample.flat_bar(frame);
                 if moving { pen.again(FRAME); }
                 if let Some(bar) = flat { return bar.draw(pen); }
@@ -5923,13 +5968,24 @@ impl PageLayout {
                 .unwrap_or("");
             let caret = active.map(|(_, caret)| caret);
             let now = self.movers.time.unwrap_or(0.);
+            let native = pen.into.native_loops && self.movers.time.is_some();
             let digits = pen.into.code_digits.of(self.view(e));
-            let wake = digits.update(pen.instance, typed, count, text, caret, active.is_some(), disabled, self.draws_frame, now);
+            let wake = digits.update(pen.instance, typed, count, text, caret, active.is_some(), disabled, self.draws_frame, native, now);
             digits.sample.shifts.clear();
-            digits.sample.shifts.extend(self.signs.cell_shifts(e));
+            digits.sample.shakes.clear();
+            if native {
+                digits.sample.shakes.extend(self.signs.cell_shakes(e));
+            } else {
+                digits.sample.shifts.extend(self.signs.cell_shifts(e));
+            }
             let wake = wake.or((!digits.sample.shifts.is_empty()).then_some(FRAME));
             let (outlined, shifts) = (digits.sample.outlined, digits.sample.shifts.clone());
+            let tracks = digits.sample.digits.iter().filter_map(|digit| digit.track.as_ref()).chain(digits.sample.shakes.iter().map(|shake| &shake.1));
+            let end = tracks.filter_map(super::Loop::cleanup).reduce(f64::min);
             pen.into.breaks += 1;
+            if let Some(end) = end {
+                pen.finish_at(end);
+            }
             if let Some(wake) = wake {
                 pen.again(wake);
             }
@@ -6172,6 +6228,7 @@ fn static_plain_layer_fast_path_matches_full_compose_and_effect_predicates() {
         || page.effects.has_scroll_paths() || page.entrances.moves() || page.matching.has_transforms() || !page.row_flights.is_empty() || page.row_drag.is_some();
     let root = page.root();
     let unstaged = Pass {
+        viewport: None,
         includes: None,
         stage: None,
         answers: page.answers.targets(),
@@ -6192,6 +6249,7 @@ fn static_plain_layer_fast_path_matches_full_compose_and_effect_predicates() {
     let mut warmed = Scene::default();
     page.scene_at(stage, viewport, Grid::default(), &mut warmed);
     let staged = Pass {
+        viewport: None,
         includes: None,
         stage: Some(stage),
         answers: page.answers.targets(),
@@ -6253,6 +6311,7 @@ fn plain_border_fast_path_matches_slow_compose() {
     let clip = Frame { x: 0., y: 0., width: viewport.width, height: viewport.height };
     let root = page.root();
     let pass = Pass {
+        viewport: None,
         includes: None,
         stage: None,
         answers: page.answers.targets(),
@@ -6352,6 +6411,7 @@ fn hint_static_gradient_sides_and_image_match_slow_compose() {
     let clip = Frame { x: 0., y: 0., width: viewport.width, height: viewport.height };
     for grid in [Grid::default(), Grid { factor: 1.0, backing: 1.5 }] {
         let pass = Pass {
+            viewport: None,
             includes: None,
             stage: None,
             answers: page.answers.targets(),
@@ -6432,6 +6492,7 @@ fn culled_empty_spacer_preserves_scene_seen_while_offscreen_child_breaks() {
     let stage = Stage::at(1.0);
     let clip = Frame { x: 0., y: 0., width: viewport.width, height: viewport.height };
     let pass = Pass {
+        viewport: None,
         includes: None,
         stage: Some(stage),
         answers: page.answers.targets(),

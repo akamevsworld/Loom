@@ -324,7 +324,7 @@ class LoomLayer: LoomMotionLayer, LoomThemeBoundLayer {
         if modelHasMask { animatedImageMask?.follow(anim, forKey: key) }
         guard owner != nil, canHaveNativeDescendants else { return }
         if let hub = followHub, hub.tracksStamps {
-            noteFollowable(LoomNativeFollow.role(of: anim, forKey: key), forKey: key)
+            noteFollowable(anim, forKey: key)
         }
     }
 
@@ -334,7 +334,7 @@ class LoomLayer: LoomMotionLayer, LoomThemeBoundLayer {
         let followed = forgetFollowable(forKey: key)
         super.removeAnimation(forKey: key)
         animatedImageMask?.removeAnimation(forKey: key)
-        if followed { followHub?.note(self, move: LoomNativeFollow.moveKeys.contains(key)) }
+        if followed { followHub?.note(self) }
     }
 
     override func removeAllAnimations() {
@@ -400,15 +400,15 @@ protocol LoomSurfaceHost: LoomMaterialHost {
     var particleEmitters: NSHashTable<LoomEmitterLayer>? { get set }
     var mediaDust: NSHashTable<LoomMediaDustLayer>? { get set }
     var dustFrozen: Bool { get }
-    func applyGlass(_ layer: LoomLayer, _ style: LoomBackdropStyle, _ element: Element?)
+    func applyGlass(_ layer: LoomLayer, _ style: LoomBackdropStyle)
 }
 
 extension LoomSurfaceHost {
     var limits: LoomLimits { LoomLimits.of(trust) }
 
-    func applyBackdropSurface(_ l: LoomLayer, _ s: LoomBackdropStyle, element: Element? = nil) {
+    func applyBackdropSurface(_ l: LoomLayer, _ s: LoomBackdropStyle) {
         applyBackdrop(l, s.backdrop)
-        applyGlass(l, s, element)
+        applyGlass(l, s)
         applyMaterial(l, s)
         applyVariableBlur(l, s.backdrop)
         applyDisplacement(l, s.backdrop)
@@ -427,19 +427,17 @@ extension LoomSurfaceHost {
     }
 
     func applyEmitter(_ l: LoomLayer, _ e: Element, hosted enabled: Bool) {
-        guard enabled else {
-            l.surface?.emitter?.retireFromSuperlayer()
-            l.surface?.emitter = nil
-            return
-        }
-        let surface = l.surfaceIfNeeded(), v = e.style.particles
+        guard enabled || l.surface?.emitter != nil else { return }
+        let v = e.style.particles
         let dustMode: LoomMediaDustLayer.Mode? = LoomSurfaceValues.field(v, "style")?.text == "spoiler"
             ? (LoomSurfaceValues.field(v, "stationary")?.isTruthy == true ? .stationary : .moving)
             : nil
-        if let old = surface.emitter, (old as? LoomMediaDustLayer)?.mode != dustMode {
+        if let old = l.surface?.emitter, !enabled || (old as? LoomMediaDustLayer)?.mode != dustMode {
             old.retireFromSuperlayer()
-            surface.emitter = nil
+            l.surface?.emitter = nil
         }
+        guard enabled else { return }
+        let surface = l.surfaceIfNeeded()
         if let dustMode {
             applyMediaDust(l, surface, mode: dustMode, revealed: LoomSurfaceValues.field(v, "revealed")?.isTruthy ?? false)
             return
@@ -454,8 +452,7 @@ extension LoomSurfaceHost {
         }
         emitter.frame = l.bounds
         let area = LoomParticles.area(v, in: l.bounds.size)
-        emitter.emitterPosition = area.center
-        emitter.emitterSize = area.size
+        (emitter.emitterPosition, emitter.emitterSize) = (area.center, area.size)
         emitter.emitterShape = CAEmitterLayerEmitterShape(rawValue: LoomSurfaceValues.field(v, "shape")?.text ?? "point")
         emitter.emitterMode = CAEmitterLayerEmitterMode(rawValue: LoomSurfaceValues.field(v, "mode")?.text ?? "volume")
         emitter.renderMode = CAEmitterLayerRenderMode(rawValue: LoomSurfaceValues.field(v, "renderMode")?.text ?? "unordered")
@@ -469,16 +466,16 @@ extension LoomSurfaceHost {
             emitter.playing = playing
             return burst(emitter, seconds: emitter.burstSeconds)
         }
-        emitter.signature = signature
+        (emitter.signature, emitter.spill) = (signature, 0)
         let asked = LoomParticles.duration(v)
         let seconds = effectBudget.map { min(asked ?? $0.emitterSeconds, $0.emitterSeconds) } ?? asked.map { min($0, limits.duration) }
         let cap = Double(effectBudget.map { min(limits.particles, $0.emitterParticles) } ?? limits.particles)
         let described = LoomParticles.configuredCells(v, image: e.kind == .particles ? e.style.image : "", maxDuration: limits.duration, maxParticles: cap, maxLife: effectBudget?.emitterLifetime, burst: seconds) { $0.lifetime }
-        let cells = zip(described, colors).map { $0.emitterCell(color: $1, theme: theme, contentsScale: scale) }
+        let cells = zip(described, colors).map { $0.emitterCell(emitter, color: $1, theme: theme, contentsScale: scale) }
+        emitter.isHidden = keyframes.isEmpty ? cells.allSatisfy { $0.color?.alpha == 0 && $0.alphaRange == 0 && $0.alphaSpeed <= 0 } : keyframes.allSatisfy { $0.alpha == 0 }
         if LoomParticleColors.apply(keyframes, to: emitter) { LoomParticleColors.start(keyframes, on: cells) }
         else { LoomParticleColors.approximate(keyframes, on: cells) }
-        emitter.emitterCells = cells
-        emitter.beginTime = CACurrentMediaTime()
+        (emitter.emitterCells, emitter.beginTime) = (cells, CACurrentMediaTime())
         (emitter.playing, emitter.burstSeconds) = (playing, seconds)
         burst(emitter, seconds: seconds)
     }
@@ -529,8 +526,8 @@ extension LoomSurfaceHost {
 }
 
 extension LoomParticleCell {
-    func emitterCell(color: CGColor, theme: LoomTheme, contentsScale: CGFloat) -> CAEmitterCell {
-        let c = CAEmitterCell()
+    func emitterCell(_ emitter: LoomEmitterLayer, color: CGColor, theme: LoomTheme, contentsScale: CGFloat) -> CAEmitterCell {
+        let c = CAEmitterCell(), range = Float(colorRange)
         c.birthRate = Float(birthRate)
         (c.lifetime, c.lifetimeRange) = (Float(lifetime), Float(lifetimeRange))
         (c.velocity, c.velocityRange) = (CGFloat(velocity), CGFloat(velocityRange))
@@ -540,11 +537,13 @@ extension LoomParticleCell {
         (c.alphaSpeed, c.alphaRange) = (Float(alphaSpeed), Float(alphaRange))
         (c.xAcceleration, c.yAcceleration) = (CGFloat(xAcceleration), CGFloat(yAcceleration))
         c.color = color
-        let range = Float(colorRange)
         (c.redRange, c.greenRange, c.blueRange) = (range, range, range)
         let size = CGFloat(self.size), name = image
-        c.contents = name.isEmpty ? Self.dot(size: size, scale: contentsScale) : (theme.images?(name) ?? ImageLayer.render(name, size: CGSize(width: size, height: size), color: LoomTheme.rgb(0xFFFFFF), scale: contentsScale, weight: nil))
-        c.contentsScale = contentsScale
+        let bitmap = name.isEmpty ? Self.dot(size: size, scale: contentsScale) : (theme.images?(name) ?? ImageLayer.render(name, size: CGSize(width: size, height: size), color: LoomTheme.rgb(0xFFFFFF), scale: contentsScale, weight: nil))
+        (c.contents, c.contentsScale) = (bitmap, contentsScale)
+        let life = CGFloat(c.lifetime + c.lifetimeRange), travel = life * (abs(c.velocity) + abs(c.velocityRange) + life * hypot(c.xAcceleration, c.yAcceleration) / 2)
+        let radius = hypot(CGFloat(bitmap?.width ?? 0), CGFloat(bitmap?.height ?? 0)) / (2 * contentsScale)
+        emitter.spill = max(emitter.spill, travel + radius * (abs(c.scale) + abs(c.scaleRange) + max(0, c.scaleSpeed) * life))
         return c
     }
 
@@ -843,24 +842,6 @@ final class StreamedText {
               let top = next.unchangedHeight(since: box) else { return nil }
         let rows = Int(((top + canvas.origin.y + canvas.outset.height) * new.scale).rounded(.up))
         return rows > 0 && rows <= min(canvas.height, pixels.height) ? (top, rows) : nil
-    }
-}
-
-final class LoomAfterFrameWork {
-    private let queue: DispatchQueue
-    private var held: [() -> Void] = []
-
-    init(queue: DispatchQueue) { self.queue = queue }
-
-    func add(_ work: @escaping () -> Void) {
-        held.append(work)
-        if held.count == 1 { DispatchQueue.main.async { self.start() } }
-    }
-
-    func start() {
-        var taken: [() -> Void] = []
-        swap(&taken, &held)
-        for work in taken { queue.async(execute: work) }
     }
 }
 
@@ -1692,11 +1673,7 @@ final class TextLayer: LoomLayer {
     override func configure(_ e: Element, theme: LoomTheme) {
         var newBox = e.textLayout as? TextBox
         if let whole = newBox, let range = TextPieceRange(e.style.glyphRange), whole.supportsPieces {
-            if let current = box, current.isPiece(of: whole, range) {
-                newBox = current
-            } else {
-                newBox = whole.piece(range)
-            }
+            newBox = box.flatMap { $0.isPiece(of: whole, range) ? $0 : nil } ?? whole.piece(range)
         }
         let keepsColor = configured && stateColor == nil && newBox === box && newBox?.ownsEveryColor == true && configuredInk == newBox?.inkVersion
         configuredInk = newBox?.inkVersion ?? 0
@@ -2922,7 +2899,6 @@ extension CALayer {
 
 final class ScrollLayer: LoomLayer {
     let content = CALayer()
-    var lastOffset = CGPoint(x: -1, y: -1)
     let indicator = CALayer()
     var horizontal = false
     var showsIndicator = true {
@@ -2956,21 +2932,9 @@ final class ScrollLayer: LoomLayer {
         return scroll?.content === content ? scroll : nil
     }
 
-    var revealFrom: CGPoint?
-    var glideTrack: LoomGlideTrack?
-    var glideChanged: (() -> Void)?
-    var trackingBlend: LoomTrackingBlend?
-    var glidePins: [CALayer] = []
-    var glideLead: CGFloat = 0
-    var glideBehind: CGFloat = 0
-    var glideReach: CGFloat = 0
     private var appliedOffset = CGPoint.zero
     private(set) var appliedContentSize = CGSize.zero
     private var appliedViewport = CGSize.zero
-    var indicatorGlide: [CGFloat]?
-    var contentStamp = LoomFollowStamp.none
-    var minimalRevealActive = false
-    weak var pendingRevealFlash: LoomHostLayer?
 
     override func commonInit() {
         super.commonInit()
@@ -2991,17 +2955,6 @@ final class ScrollLayer: LoomLayer {
         indicator.backgroundColor = LoomScrollIndicator.color(dark: theme.isDark, style: style) ?? LoomTheme.faded(theme.color(nil, default: "secondary"), to: 0.6)
         let radius = LoomScrollIndicator.radius(width: LoomScrollIndicator.width(expanded: false, style: style), expanded: false, style: style)
         if !indicatorExpanded, indicator.cornerRadius != radius { indicator.cornerRadius = radius }
-    }
-
-    func apply(offset: CGPoint, contentSize: CGSize) {
-        bend?.layout(bounds.size)
-        let s = max(1, contentsScale)
-        let position = CGPoint(x: (-offset.x * s).rounded() / s, y: (-(offset.y - glideLead) * s).rounded() / s)
-        if content.position != position { content.position = position }
-        let size = CGRect(x: 0, y: 0, width: (contentSize.width * s).rounded() / s, height: (contentSize.height * s).rounded() / s)
-        if content.bounds != size { content.bounds = size }
-        mirrorDocument?.follow(content)
-        placeIndicator(offset: offset, contentSize: contentSize, viewport: bounds.size)
     }
 
     func placeIndicator(offset: CGPoint, contentSize: CGSize, viewport: CGSize) {
@@ -3070,215 +3023,6 @@ final class ScrollLayer: LoomLayer {
         if indicator.opacity != 1 { indicator.opacity = 1 }
     }
 
-    var trail: ClosedRange<CGFloat>?
-    var trailEnd: CFTimeInterval = 0
-    static let residualPrefix = "loom.scroll."
-    private var residualSerial = 0
-
-    var localTime: CFTimeInterval { content.convertTime(CACurrentMediaTime(), from: nil) }
-
-    var activeTrail: ClosedRange<CGFloat>? {
-        if trail != nil, localTime > trailEnd { trail = nil }
-        return trail
-    }
-
-    func extendTrail(_ a: CGFloat, _ b: CGFloat, until end: CFTimeInterval) {
-        let lo = min(a, b), hi = max(a, b)
-        if let t = activeTrail {
-            trail = min(t.lowerBound, lo)...max(t.upperBound, hi)
-        } else {
-            trail = lo...hi
-        }
-        trailEnd = max(trailEnd, end)
-    }
-
-    static let pinPrefix = "loom.pin."
-
-    var counterKeys: Set<String> = []
-    var pinnedCounterLayers = false
-
-    typealias Navigation = (bottom: Bool, end: CFTimeInterval, key: String)
-
-    private(set) var navigation: Navigation?
-
-    func installNavigation(_ animation: CABasicAnimation, bottom: Bool, key: String? = nil) {
-        residualSerial &+= 1
-        let key = key ?? ScrollLayer.residualPrefix + String(residualSerial)
-        if animation.beginTime == 0 { animation.beginTime = localTime }
-        let end = animation.beginTime + animation.duration / Double(animation.speed)
-        navigation = (bottom, end, key)
-        addContentAnimation(animation, forKey: key)
-    }
-
-    var activeNavigation: Navigation? {
-        if let navigation, localTime >= navigation.end { self.navigation = nil }
-        return navigation
-    }
-
-    private struct Record {
-        let key: String
-        let from: CGFloat
-        let begin: CFTimeInterval
-        let animation: CAAnimation
-    }
-
-    private var records: [Record] = []
-
-    private func residual(_ r: Record, at time: CFTimeInterval) -> CGFloat {
-        r.from * CGFloat(1 - LoomResidualCurve.progress(r.animation, elapsed: time - r.begin))
-    }
-
-    private func pruneRecords() {
-        guard !records.isEmpty else { return }
-        var list: [Record] = []
-        swap(&list, &records)
-        let current = activeNavigation?.key
-        list.removeAll { $0.key != current && content.animation(forKey: $0.key) == nil }
-        swap(&list, &records)
-    }
-
-    func residualPositionY() -> CGFloat {
-        pruneRecords()
-        let glide = glideTrack.map { $0.residualPositionY(at: localTime, lead: glideLead) } ?? 0
-        guard !records.isEmpty else { return glide }
-        let now = localTime
-        return records.reduce(glide) { $0 + residual($1, at: now) }
-    }
-
-    weak var mirrorDocument: LoomMediaScrollContainer.Document?
-    var mirror: CALayer? { mirrorDocument?.layer }
-
-    func addContentAnimation(_ a: CAAnimation, forKey key: String, counter: Bool = true) {
-        content.add(a, forKey: key)
-        mirror?.add(a, forKey: key)
-        if mirror == nil { noteContentMotion() }
-        if let b = a as? CABasicAnimation, let from = (b.fromValue as? NSValue)?.pointValue {
-            let record = Record(key: key, from: from.y, begin: b.beginTime == 0 ? localTime : b.beginTime, animation: b)
-            var list: [Record] = []
-            swap(&list, &records)
-            list.append(record)
-            swap(&list, &records)
-        }
-        guard counter else { return }
-        if counterKeys.count > 32 { counterKeys = counterKeys.filter { content.animation(forKey: $0) != nil } }
-        counterKeys.insert(key)
-        for sub in content.sublayers ?? [] where sub.zPosition == 1 {
-            ScrollLayer.counter(a, key: key, on: sub)
-            pinnedCounterLayers = true
-        }
-    }
-
-    static func counter(_ a: CAAnimation, key: String, on layer: CALayer) {
-        func negated(_ value: Any?) -> NSValue? {
-            guard let p = (value as? NSValue)?.pointValue else { return nil }
-            return NSValue(point: CGPoint(x: -p.x, y: -p.y))
-        }
-        if let k = a as? CAKeyframeAnimation, k.isAdditive, let values = k.values, let c = k.copy() as? CAKeyframeAnimation {
-            c.values = values.map { negated($0) ?? NSValue(point: .zero) }
-            c.delegate = nil
-            layer.add(c, forKey: ScrollLayer.pinPrefix + key)
-            return
-        }
-        guard let b = a as? CABasicAnimation, let from = negated(b.fromValue), let c = b.copy() as? CABasicAnimation else { return }
-        c.fromValue = from
-        if let to = negated(b.toValue), (b.toValue as? NSValue)?.pointValue != .zero { c.toValue = to }
-        c.delegate = nil
-        layer.add(c, forKey: ScrollLayer.pinPrefix + key)
-    }
-
-    func syncPinned(_ layers: [CALayer], unpinned: [CALayer]) {
-        if glideTrack != nil {
-            glidePins.removeAll { pin in unpinned.contains { $0 === pin } }
-            for l in layers where !glidePins.contains(where: { $0 === l }) { glidePins.append(l) }
-        }
-        guard !counterKeys.isEmpty || pinnedCounterLayers else { return }
-        for l in unpinned {
-            for key in l.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.pinPrefix) { l.removeAnimation(forKey: key) }
-        }
-        let keys = counterKeys.filter { content.animation(forKey: $0) != nil }
-        counterKeys = keys
-        var anyPinned = false
-        for l in layers {
-            let have = Set(l.animationKeys() ?? [])
-            for key in have where key.hasPrefix(ScrollLayer.pinPrefix) && !keys.contains(String(key.dropFirst(ScrollLayer.pinPrefix.count))) { l.removeAnimation(forKey: key) }
-            for key in keys {
-                if have.contains(ScrollLayer.pinPrefix + key) {
-                    anyPinned = true
-                } else if let a = content.animation(forKey: key) {
-                    ScrollLayer.counter(a, key: key, on: l)
-                    anyPinned = true
-                }
-            }
-        }
-        pinnedCounterLayers = anyPinned || pinnedCounterLayers && !keys.isEmpty
-    }
-
-    func presentedRect(offset: CGPoint, size: CGSize) -> CGRect {
-        var rect = CGRect(origin: offset, size: size)
-        if let from = revealFrom { rect = rect.union(CGRect(origin: from, size: size)) }
-        if let trail = activeTrail { rect = rect.union(CGRect(x: offset.x, y: trail.lowerBound, width: size.width, height: trail.upperBound - trail.lowerBound + size.height)) }
-        if hasResiduals { rect = rect.union(CGRect(x: offset.x, y: offset.y + residualOffsetY(), width: size.width, height: size.height)) }
-        return rect
-    }
-
-    func glideAhead(at y: CGFloat) -> ClosedRange<CGFloat>? {
-        guard glideReach != 0 || glideBehind != 0 else { return nil }
-        return (y + min(0, glideReach, glideBehind))...(y + max(0, glideReach, glideBehind))
-    }
-
-    func reachGlide(_ reach: CGFloat, behind: CGFloat, from y: CGFloat) {
-        glideReach = reach
-        glideBehind = behind
-        guard let mirrorDocument, let ahead = glideAhead(at: y) else { return }
-        mirrorDocument.cover(ahead.lowerBound...ahead.upperBound + bounds.height)
-    }
-
-    func clearGlideReach() {
-        glideReach = 0
-        glideBehind = 0
-        mirrorDocument?.cover(nil)
-    }
-
-    func clearGlideLead() {
-        guard glideLead != 0 else { return }
-        glideLead = 0
-        apply(offset: appliedOffset, contentSize: appliedContentSize)
-    }
-
-    var hasResiduals: Bool {
-        guard !records.isEmpty else { return false }
-        pruneRecords()
-        return !records.isEmpty
-    }
-
-    func residualOffsetY() -> CGFloat {
-        -residualPositionY()
-    }
-
-    func dropResiduals() {
-        navigation = nil
-        records.removeAll()
-        let glided = glideTrack != nil || trackingBlend != nil
-        dropTrackingBlend()
-        glideTrack = nil
-        glidePins = []
-        clearGlideReach()
-        clearGlideLead()
-        dropIndicatorGlide()
-        for key in content.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.residualPrefix) || key.hasPrefix(LoomRevealMotion.key) {
-            content.removeAnimation(forKey: key)
-            mirror?.removeAnimation(forKey: key)
-            followHub?.note(self)
-        }
-        if pinnedCounterLayers {
-            for sub in content.sublayers ?? [] where sub.zPosition == 1 {
-                for key in sub.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.pinPrefix) { sub.removeAnimation(forKey: key) }
-            }
-            pinnedCounterLayers = false
-        }
-        trail = nil
-        if glided { glideChanged?() }
-    }
 
     var indicatorScrollable: Bool { !horizontal && showsIndicator && scrollTrack(contentSize: appliedContentSize) != nil }
 

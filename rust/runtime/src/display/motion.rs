@@ -17,6 +17,7 @@ use crate::layout::tree::{Kind, NIL, Tree, bit};
 use crate::model::Frame;
 use loom_motion::{Curve, CurveKind, KeyframeOptions, Timing};
 use loom_motion::transforms::Matrix;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::Arc;
@@ -648,6 +649,7 @@ fn around(tree: &Tree, e: u32, mut turns: &[Lean]) -> Affine {
 #[derive(Clone)]
 struct Keyed {
     playing: Playing,
+    resting_path: Option<Arc<str>>,
     flips: bool,
     mirrored: bool,
     moves_anchor: bool,
@@ -775,11 +777,16 @@ impl Glide {
         })
     }
 
-    fn line(&self, keyed: &[Keyed], now: f64) -> Option<([f64; 2], f64)> {
-        let keyed = keyed.get(self.keyed as usize).filter(|keyed| keyed.playing.moves_line())?;
-        let value = |channel| keyed.playing.value(channel, keyed.playing.progress(now)?);
+    fn line(&self, dresses: &[GlideDress], keyed: &[Keyed], now: f64) -> Option<([f64; 2], f64, Option<f64>)> {
+        let keyed = keyed.get(self.keyed as usize).filter(|keyed| keyed.resting_path.is_some() || keyed.playing.moves_line())?;
+        let progress = keyed.playing.progress(now);
+        let value = |channel| keyed.playing.value(channel, progress?);
         let [start, end] = keyed.trim.value(now);
-        Some(([value(Channel::StrokeStart).unwrap_or(start), value(Channel::StrokeEnd).unwrap_or(end)], value(Channel::DashPhase).unwrap_or(keyed.phase)))
+        let trim = [value(Channel::StrokeStart).unwrap_or(start), value(Channel::StrokeEnd).unwrap_or(end)];
+        let width = keyed.playing.has_channel(Channel::LineWidth).then(|| {
+            value(Channel::LineWidth).unwrap_or_else(|| self.dress(dresses).map_or(0., |dress| dress.border.value(now))).max(0.)
+        });
+        Some((trim, value(Channel::DashPhase).unwrap_or(keyed.phase), width))
     }
 
     fn shade(&self, keyed: &[Keyed], start: f64, now: f64) -> Option<f64> {
@@ -1084,8 +1091,17 @@ impl ExitSlides {
             .map_or(frame, |owner| owner.reframed(&self.dresses, &self.keyed, frame, since, now))
     }
 
-    pub fn line(&self, part: usize, now: f64) -> Option<([f64; 2], f64)> {
-        self.glides.get(self.parts[part].own as usize)?.1.line(&self.keyed, now)
+    pub fn line(&self, part: usize, now: f64) -> Option<([f64; 2], f64, Option<f64>)> {
+        self.glides.get(self.parts[part].own as usize)?.1.line(&self.dresses, &self.keyed, now)
+    }
+
+    pub fn line_path(&self, part: usize, now: f64) -> Option<Cow<'_, super::PathData>> {
+        let own = &self.glides.get(self.parts[part].own as usize)?.1;
+        let keyed = self.keyed.get(own.keyed as usize)?;
+        let resting = keyed.resting_path.as_deref()?;
+        let path = keyed.playing.source.path.as_ref()?;
+        keyed.playing.progress(now).and_then(|u| path.shape(u))
+            .or_else(|| super::Outline::Text(resting).prefix().map(|(path, _)| Cow::Owned(path)))
     }
 
     pub fn shade(&self, part: usize, since: f64, now: f64) -> Option<f64> {
@@ -1315,9 +1331,17 @@ impl ExitSlides {
             );
             let phase = line.map_or(0., |line| line.phase);
             let shade = motion.shadow.as_deref().and_then(|shadow| shadow.plan).map_or(0., |plan| plan.opacity);
-            self.has_lines |= playing.moves_line();
+            let moves_line = playing.moves_line();
+            let resting_path = if playing.source.path.is_some() && !motion.moves_mask()
+                && (moves_line || motion.shown.as_deref().is_some_and(|shown| shown.border > 0.))
+            {
+                effects.and_then(Effects::path).cloned()
+            } else {
+                None
+            };
+            self.has_lines |= moves_line || resting_path.is_some();
             let way = glide.way(&self.dresses, playing, flips);
-            self.keyed.push(Keyed { playing: playing.clone(), flips, mirrored, moves_anchor, way, trim, phase, shade });
+            self.keyed.push(Keyed { playing: playing.clone(), resting_path, flips, mirrored, moves_anchor, way, trim, phase, shade });
             glide.keyed = self.keyed.len() as u32 - 1;
         }
         if !self.is_turned {
@@ -1913,8 +1937,9 @@ pub(crate) struct Movers {
     exit_channels: u8,
     size: [f64; 2],
     grid: Grid,
+    right_to_left: bool,
     pub is_still: bool,
-    is_rescaled: bool,
+    lands_moves: bool,
     pub is_settled: bool,
     pub lending: bool,
     pub time: Option<f64>,
@@ -2011,7 +2036,14 @@ impl Movers {
         self.updates.move_on(by, moves);
     }
 
-    pub fn begin(&mut self, size: [f64; 2], grid: Grid, effects: &super::EffectTable, tree: &mut Tree) {
+    pub fn begin(
+        &mut self,
+        size: [f64; 2],
+        grid: Grid,
+        right_to_left: bool,
+        effects: &super::EffectTable,
+        tree: &mut Tree,
+    ) {
         if self.painted < self.motions.len() {
             let paint = self.paint;
             let motion_bits = &mut self.motion_bits;
@@ -2047,11 +2079,12 @@ impl Movers {
         self.exit_channels = 0;
         self.lettered = false;
         self.paint = self.paint.wrapping_add(1);
-        self.is_rescaled = grid != self.grid;
-        self.is_still = size != self.size || self.is_rescaled;
+        self.lands_moves = grid != self.grid || right_to_left != self.right_to_left;
+        self.is_still = size != self.size || self.lands_moves;
         self.is_settled = !self.lending && self.updates.is_quiet();
         self.size = size;
         self.grid = grid;
+        self.right_to_left = right_to_left;
     }
 
     pub fn keyed_path(&self, e: u32) -> Option<&Arc<str>> {
@@ -2310,6 +2343,12 @@ impl Movers {
             .or_else(|| self.looped(e).filter(|track| track.has(super::LoopPart::Shadow)))
     }
 
+    pub(super) fn keeps_line_width(&self, tree: &Tree, e: u32) -> bool {
+        self.shows_exits && self.glides
+            && self.channel_track_ref(tree, e, Channel::LineWidth).is_some()
+            && self.motions.get(&e).is_some_and(Motion::goes_on)
+    }
+
     pub(super) fn line_loop(&self, e: u32) -> Option<&super::Loop> {
         let motion = self.motions.get(&e).filter(|motion| motion.paint == self.paint)?;
         motion.trim_loop().or_else(|| motion.looped().filter(|known| known.has(super::LoopPart::Line)))
@@ -2452,7 +2491,7 @@ fn held(origin: f64, length: f64, shown: Option<f64>, anchor: f64, moves_anchor:
     (origin + (length - shown) * anchor + shift, shown)
 }
 
-fn keyframe_turn(turn: &mut Turn, sample: impl Fn(Channel) -> Option<f64>, flips: bool, mirrored: bool) {
+pub(super) fn keyframe_turn(turn: &mut Turn, sample: impl Fn(Channel) -> Option<f64>, flips: bool, mirrored: bool) {
     if let Some(angle) = sample(Channel::Rotation) {
         turn.angle = angle;
     }
@@ -2913,7 +2952,7 @@ impl PageLayout {
                 *motion = Motion { lands, keyed, ..Motion::new(shown, traits) };
             }
         }
-        if (motion.lands || self.movers.is_rescaled) && lag == 0.0 {
+        if (motion.lands || self.movers.lands_moves) && lag == 0.0 {
             let traits = full_traits.get_or_insert_with(|| {
                 traits_of(&self.layout.tree, &self.paints, &self.poses, self.pictures, e, kind, fx_opt)
             });
@@ -3314,7 +3353,8 @@ impl PageLayout {
                 }
                 let has_shadow = shown.shadow.is_some();
                 if lag == 0.0 {
-                    keyed.goes_on = progress.is_some() && motions.scrub.is_none() && keyed.settling.is_none() && !playing.is_paused() && playing.moves();
+                    let stroked_path = traits.is_path && !keyed.moves_mask && shown.border > 0.;
+                    keyed.goes_on = progress.is_some() && motions.scrub.is_none() && keyed.settling.is_none() && !playing.is_paused() && playing.moves(stroked_path);
                 }
                 if let Some(progress) = progress
                     && (play(playing, traits, shown, &self.theme, blur_limit, progress)
@@ -3421,9 +3461,9 @@ impl PageLayout {
         lands
     }
 
-    pub(crate) fn begin_motion(&mut self, size: [f64; 2], grid: Grid) {
+    pub(crate) fn begin_motion(&mut self, size: [f64; 2], grid: Grid, right_to_left: bool) {
         self.movers.projected_elements.clear();
-        self.movers.begin(size, grid, &self.effects, &mut self.layout.tree);
+        self.movers.begin(size, grid, right_to_left, &self.effects, &mut self.layout.tree);
     }
 }
 
@@ -3655,10 +3695,10 @@ fn movers_flags_match_motions_and_left_across_lifecycle() {
     check(&page.movers, &tested);
 
     page.movers.painted = 0;
-    page.movers.begin([100.0, 100.0], Grid::default(), &page.effects, &mut page.layout.tree);
+    page.movers.begin([100.0, 100.0], Grid::default(), false, &page.effects, &mut page.layout.tree);
     check(&page.movers, &tested);
 
-    page.movers.begin([100.0, 100.0], Grid::default(), &page.effects, &mut page.layout.tree);
+    page.movers.begin([100.0, 100.0], Grid::default(), false, &page.effects, &mut page.layout.tree);
     check(&page.movers, &tested);
 
     page.movers.end_updates();
@@ -3791,3 +3831,77 @@ fn a_turn_settles_from_the_angle_on_screen() {
     assert_eq!(blend(nearest_turn(90.0), nearest_turn(360.0), 1.0), 0.0);
     assert!(!settle(&settling, &mut shown, 1.0));
 }
+
+#[test]
+fn keyframes_of_a_size_keep_the_edge_or_the_anchor_of_the_view() {
+    let frame = |width: Option<f64>, height: Option<f64>, [across, down]: [f64; 2], moves_anchor: bool| {
+        let (x, width) = held(10., 40., width, across, moves_anchor);
+        let (y, height) = held(20., 30., height, down, moves_anchor);
+        [x, y, width, height]
+    };
+    assert_eq!(frame(Some(100.), None, [0.5, 0.5], true), [10., 20., 100., 30.]);
+    assert_eq!(frame(Some(0.), Some(10.), [0.5, 0.5], true), [10., 20., 0., 10.]);
+    assert_eq!(frame(Some(100.), Some(10.), [0.5, 1.], false), [-20., 40., 100., 10.]);
+    assert_eq!(frame(None, Some(0.), [0., 0.], false), [10., 20., 40., 0.]);
+    assert_eq!(frame(Some(-8.), None, [0.5, 0.5], true), [10., 20., 0., 30.]);
+    let edge_offset = |value, anchor| held(10., 40., Some(value), anchor, true).0 - held(10., 40., Some(value), anchor, false).0;
+    assert_eq!([edge_offset(40., 0.5), edge_offset(60., 0.5), edge_offset(60., 0.)], [0., 10., 0.]);
+}
+
+#[test]
+fn direction_flip_lands_in_flight_motion_and_resumes_normal_animation() {
+    let mut page = PageLayout::default();
+    let e = page.layout.tree.create_default(Kind::Rect);
+    page.paints.push(Default::default());
+    let mut fx = Effects::default();
+    fx.motions = Some(Motions {
+        duration: 1.0,
+        curve: Some(Curve::named("linear", 1.0, 0.0)),
+        ..Default::default()
+    });
+    let fx = Arc::new(fx);
+    page.effects.insert(e, Arc::clone(&fx));
+
+    let step = |page: &mut PageLayout, time: f64, rtl: bool, x: f64| {
+        let frame = Frame { x, y: 0.0, width: 4.0, height: 4.0 };
+        page.layout.tree.put(e, frame);
+        page.movers.time = Some(time);
+        page.begin_motion([16.0, 4.0], Grid::default(), rtl);
+        let mut shown = page.model(e, Kind::Rect, &page.paints[e as usize], &fx, frame);
+        let moved = page.moving_with(e, Kind::Rect, Some(&fx), &mut shown, &Stage::at(time));
+        (shown.frame.x, moved)
+    };
+
+    let (x0, m0) = step(&mut page, 0.0, false, 0.0);
+    assert_eq!(x0, 0.0);
+    assert!(!m0.active && m0.wake.is_none());
+
+    let (x1, m1) = step(&mut page, 0.1, false, 8.0);
+    assert_eq!(x1, 0.0);
+    assert!(m1.active && m1.wake.is_some());
+
+    let (x2, m2) = step(&mut page, 0.6, false, 8.0);
+    assert_eq!(x2, 4.0);
+    assert!(m2.active && m2.wake.is_some());
+
+    let (x3, m3) = step(&mut page, 0.6, true, 4.0);
+    assert_eq!(x3, 4.0);
+    assert!(!m3.active && m3.rests && m3.wake.is_none());
+
+    let (x4, m4) = step(&mut page, 0.85, true, 4.0);
+    assert_eq!(x4, 4.0);
+    assert!(!m4.active && m4.wake.is_none());
+
+    let (x5, m5) = step(&mut page, 0.85, false, 8.0);
+    assert_eq!(x5, 8.0);
+    assert!(!m5.active && m5.rests && m5.wake.is_none());
+
+    let (x6, m6) = step(&mut page, 1.0, false, 12.0);
+    assert_eq!(x6, 8.0);
+    assert!(m6.active && m6.wake.is_some());
+
+    let (x7, m7) = step(&mut page, 1.5, false, 12.0);
+    assert_eq!(x7, 10.0);
+    assert!(m7.active && m7.wake.is_some());
+}
+

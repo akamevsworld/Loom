@@ -1,11 +1,9 @@
 import CLoomBridge
 import Foundation
+import LoomCore
 
 protocol TextEditorHistory: AnyObject {
-    var closesPendingGroup: (() -> Void)? { get set }
-    var hasPendingGroup: (() -> Bool)? { get set }
-    var allowsChanges: (() -> Bool)? { get set }
-    var didApply: (() -> Void)? { get set }
+    var editor: LoomTextEditor? { get set }
     var canUndo: Bool { get }
     var canRedo: Bool { get }
     var groupingLevel: Int { get }
@@ -19,24 +17,21 @@ protocol TextEditorHistory: AnyObject {
 }
 
 final class TextEditorUndoStack: TextEditorHistory {
-    static let limit = loom_history_limit()
+    static let limit = 100
 
-    var closesPendingGroup: (() -> Void)?
-    var hasPendingGroup: (() -> Bool)?
-    var allowsChanges: (() -> Bool)?
-    var didApply: (() -> Void)?
+    weak var editor: LoomTextEditor?
 
-    private let id = loom_history_new()
+    private let id = loom_history_new(limit)
     private var state = LoomHistoryState()
-    private var actions: [UInt64: () -> Void] = [:]
+    private var actions: [UInt64: (identity: NSObject?, apply: () -> Void)] = [:]
     private var next: UInt64 = 0
 
     deinit { _ = loom_bridge_free(id) }
 
     var groupingLevel: Int { state.level }
     var isApplying: Bool { state.applying }
-    var canUndo: Bool { allowsChanges?() != false && (hasPendingGroup?() == true || state.undo) }
-    var canRedo: Bool { allowsChanges?() != false && state.redo }
+    var canUndo: Bool { editor?.allowsHistoryChanges?() != false && (editor?.openGroup != nil || state.undo) }
+    var canRedo: Bool { editor?.allowsHistoryChanges?() != false && state.redo }
 
     func beginUndoGrouping() { update(loom_history_group(id, true)) }
     func endUndoGrouping() { update(loom_history_group(id, false)) }
@@ -44,15 +39,14 @@ final class TextEditorUndoStack: TextEditorHistory {
     func removeActions(of editor: LoomTextEditor) { update(loom_history_remove(id, editor.historyOwner)) }
 
     func register(for editor: LoomTextEditor, _ action: @escaping (LoomTextEditor) -> Void) {
-        add(editor.historyOwner) { [weak editor] in if let editor { action(editor) } }
+        register(owner: editor) { [weak editor] in if let editor { action(editor) } }
     }
 
-    func register(_ action: @escaping () -> Void) { add(0, action) }
-
-    private func add(_ owner: UInt64, _ action: @escaping () -> Void) {
+    func register(owner: LoomTextEditor? = nil, _ action: @escaping () -> Void) {
+        if let owner, owner.history !== self { owner.sharedHistories.insert(self) }
         next += 1
-        actions[next] = action
-        update(loom_history_add(id, owner, next))
+        actions[next] = (owner?.historyIdentity, action)
+        update(loom_history_add(id, owner?.historyOwner ?? 0, next))
     }
 
     private func update(_ result: LoomHistoryState) {
@@ -68,15 +62,15 @@ final class TextEditorUndoStack: TextEditorHistory {
     func redo() { apply(undo: false) }
 
     private func apply(undo: Bool) {
-        guard allowsChanges?() != false, !isApplying else { return }
-        closesPendingGroup?()
+        guard editor?.allowsHistoryChanges?() != false, !isApplying else { return }
+        editor?.closeUndoGroup()
         var step = loom_history_start(id, undo)
         update(step)
         while step.action != 0 {
-            actions.removeValue(forKey: step.action)?()
+            actions.removeValue(forKey: step.action)?.apply()
             step = loom_history_next(id)
             update(step)
         }
-        didApply?()
+        editor?.onHistoryApplied?()
     }
 }

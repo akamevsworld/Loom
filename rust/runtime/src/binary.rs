@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str;
 
@@ -198,6 +200,8 @@ pub(crate) struct Cursor<'a> {
     pub(crate) input: &'a [u8],
     pub(crate) position: usize,
 }
+
+type Fields<'a> = BTreeMap<Cow<'a, str>, (StringId, Value)>;
 
 struct Open {
     shape: u32,
@@ -524,16 +528,24 @@ impl<'a> Reader<'a> {
 
     fn legacy_record(&mut self, depth: usize) -> Result<Value> {
         let count = self.uint(LIMITS.collection)?;
-        let mut fields = std::collections::BTreeMap::new();
+        let mut fields = Fields::new();
         for _ in 0..count {
             let key = self.string_id()?;
             let text = self.constants.strings[key.0 as usize];
             let value = self.value(depth)?;
-            fields
-                .entry(loom_strings::canonical(text))
-                .and_modify(|pair: &mut (StringId, Value)| pair.1 = value)
-                .or_insert((key, value));
+            Self::keep(&mut fields, text, key, value);
         }
+        Ok(self.sorted_record(fields))
+    }
+
+    fn keep(fields: &mut Fields<'a>, text: &'a str, key: StringId, value: Value) {
+        fields
+            .entry(loom_strings::canonical(text))
+            .and_modify(|pair| pair.1 = value)
+            .or_insert((key, value));
+    }
+
+    fn sorted_record(&mut self, fields: Fields<'a>) -> Value {
         let count = fields.len() as u32;
         let keys = TableRange {
             start: self.constants.keys.len() as u32,
@@ -547,11 +559,18 @@ impl<'a> Reader<'a> {
             self.constants.keys.push(key);
             self.constants.values.push(value);
         }
-        Ok(self.record_value(keys, values))
+        self.record_value(keys, values)
     }
 
     #[inline(always)]
     pub(crate) fn value(&mut self, depth: usize) -> Result<Value> {
+        let mut value = Value::Null;
+        let tag = self.scalar_or_tag(depth, &mut value)?;
+        if tag > 5 { self.nested(tag, depth + 1) } else { Ok(value) }
+    }
+
+    #[inline]
+    fn scalar_or_tag(&mut self, depth: usize, scalar: &mut Value) -> Result<u8> {
         self.values_left = self
             .values_left
             .checked_sub(1)
@@ -560,19 +579,19 @@ impl<'a> Reader<'a> {
             return Err(self.error("value too deep"));
         }
         let tag = self.byte()?;
-        if tag > 5 {
-            return self.nested(tag, depth + 1);
+        if tag <= 5 {
+            self.cursor.scalar(tag, self.constants.strings.len(), |value| *scalar = value)?;
         }
-        let mut scalar = Value::Null;
-        self.cursor.scalar(tag, self.constants.strings.len(), |value| scalar = value)?;
-        Ok(scalar)
+        Ok(tag)
     }
 
     #[inline(never)]
     pub(crate) fn nested(&mut self, first: u8, depth: usize) -> Result<Value> {
-        if first == 7 {
-            return self.legacy_record(depth);
-        }
+        if first == 7 { self.legacy_record(depth) } else { self.collection(first, depth) }
+    }
+
+    #[inline]
+    fn collection(&mut self, first: u8, depth: usize) -> Result<Value> {
         let deepest = self.profile.depth();
         let strings = self.constants.strings.len();
         let mut at = self.cursor;
@@ -763,6 +782,30 @@ mod tests {
     }
 
     #[test]
+    fn the_deepest_values_are_read_on_a_thread_with_a_small_stack() {
+        let read = |level: &[u8], levels: usize| {
+            let bytes = [&level.repeat(levels - 1)[..], &[1]].concat();
+            let mut r = reader(&bytes);
+            r.profile = DecodeProfile::Bundled;
+            r.constants.strings = vec!["a"];
+            r.constants.keys.push(StringId(0));
+            r.constants.shapes.push(TableRange { start: 0, count: 1 });
+            r.value(0).map(|_| ()).map_err(|e| e.message)
+        };
+        std::thread::Builder::new()
+            .stack_size(512 << 10)
+            .spawn(move || {
+                for level in [&[6, 1][..], &[7, 1, 0], &[8, 0]] {
+                    assert_eq!(read(level, 128), Ok(()), "{level:?}");
+                    assert_eq!(read(level, 129), Err("value too deep".into()), "{level:?}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn varint_values_and_failure_offsets() {
         for b in 0..=u8::MAX {
             let bytes = if b < 128 { vec![b, 85] } else { vec![b, 1, 85] };
@@ -818,6 +861,36 @@ mod tests {
         }
         let e = reader(&[4, 1, 2, 3, 4, 5, 6, 7]).value(0).unwrap_err();
         assert_eq!((e.message.as_str(), e.offset), ("unexpected end", 1));
+    }
+
+    #[test]
+    fn numbers_written_longer_than_needed_are_read_the_same() {
+        for (bytes, value) in [
+            (&[5][..], 5),
+            (&[0x85, 0], 5),
+            (&[0x85, 0x80, 0], 5),
+            (&[0x80, 1], 128),
+            (&[0xff, 0x7f], 16_383),
+            (&[0x80, 0x80, 1], 16_384),
+            (&[0x80, 0], 0),
+        ] {
+            for rest in [&[][..], &[9]] {
+                let input = [bytes, rest].concat();
+                let mut r = reader(&input);
+                assert_eq!(
+                    (r.uint(i32::MAX as u32).unwrap(), r.position),
+                    (value, bytes.len())
+                );
+            }
+        }
+        for bytes in [&[][..], &[0x80], &[0x80, 0x80], &[0xff, 0xff]] {
+            let e = reader(bytes).uint(i32::MAX as u32).unwrap_err();
+            assert_eq!(
+                (e.message.as_str(), e.offset),
+                ("unexpected end", bytes.len())
+            );
+        }
+        assert_eq!(reader(&[0x80, 1]).uint(127).unwrap_err().offset, 2);
     }
 
     #[test]
@@ -940,5 +1013,28 @@ mod tests {
             };
             assert_eq!(v.to_bits(), bits);
         }
+    }
+
+    #[test]
+    fn a_name_is_made_of_letters_numbers_and_underscores() {
+        let allowed = |name: &str, limit: usize, dotted: bool| {
+            let characters: Vec<_> = loom_strings::characters(name).collect();
+            let is_word = |character: &str| character == "_" || dotted && character == "." || character.chars().next().unwrap().is_alphanumeric();
+            !name.is_empty() && characters.len() <= limit && (!dotted || name.contains('.')) && characters.into_iter().all(is_word)
+        };
+        let long = [("a", 64), ("a", 65), ("é", 64)].map(|(letter, count)| letter.repeat(count));
+        let dotted = "b".repeat(127) + ".";
+        let names = [
+            "", "a", "a.b", "app.open_chat", "a b", "a-b", "a.", ".", "_", "é", "é.b", "ab\u{301}.c", "١٢.x", "x٣", "a\0b", "a.b.c", "Z9_.q",
+            "日本.語", "😀.x", &dotted,
+        ];
+        let mut valid = [0; 2];
+        for name in names.into_iter().chain(long.iter().map(String::as_str)) {
+            for (at, limit, dotted) in [(0, 128, true), (1, 64, false)] {
+                assert_eq!(valid_name(name, limit, dotted), allowed(name, limit, dotted), "{name:?} {limit}");
+                valid[at] += usize::from(valid_name(name, limit, dotted));
+            }
+        }
+        assert_eq!(valid, [11, 6]);
     }
 }

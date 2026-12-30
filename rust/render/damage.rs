@@ -285,6 +285,8 @@ mod tests {
             time: 0.,
             parts: Vec::new(),
             scroll: None,
+            navigation: None,
+            particles: None,
         }
     }
 

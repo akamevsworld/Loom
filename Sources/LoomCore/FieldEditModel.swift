@@ -18,13 +18,6 @@ public struct LoomUTF16Range: Equatable, Hashable, Sendable {
     }
 }
 
-public struct LoomFieldSurrounding: Equatable, Hashable, Sendable {
-    public let text: String
-    public let selectionStart: Int
-    public let selectionEnd: Int
-    public let offset: Int
-}
-
 public struct LoomFieldEditResult: Equatable, Hashable, Sendable {
     public var textChanged: Bool
     public var selectionChanged: Bool
@@ -74,7 +67,6 @@ public struct LoomFieldEditor: Equatable, Sendable {
     public var selection: Range<Int> { characters(edit.selection) }
     public var marked: Range<Int>? { edit.marked.map(characters) }
     public var selectedText: String { edit.selected }
-    public var markedText: String? { edit.marked.map { edit[$0] } }
     public var utf16Count: Int { edit.length }
     public var utf16Selection: LoomUTF16Range { Self.units(edit.selection) }
     public var utf16Marked: LoomUTF16Range? { edit.marked.map(Self.units) }
@@ -97,8 +89,6 @@ public struct LoomFieldEditor: Equatable, Sendable {
 
     private func unit(_ offset: Int, _ rounding: LoomUTF16Boundary) -> Int { edit.offset(character: characterIndex(forUTF16: offset, rounding: rounding)) }
 
-    public mutating func beginSession(_ id: UInt64) { edit.send(.beginSession, session: id) }
-
     @discardableResult
     public mutating func event(_ action: LoomTextEdit.Action, _ text: String = "", start: Int = 0, end: Int = 0, cursor: Int = 0, session: UInt64? = nil) -> LoomFieldEditResult {
         let result = edit.send(action, text, start: start, end: end, position: cursor, session: session)
@@ -113,12 +103,5 @@ public struct LoomFieldEditor: Equatable, Sendable {
     public func textAfterCursor(maxUTF16: Int) -> String {
         let start = edit.selection.upperBound
         return maxUTF16 > 0 ? edit[start..<max(start, unit(start + min(edit.length, maxUTF16), .down))] : ""
-    }
-
-    public func surroundingText(beforeUTF16: Int, afterUTF16: Int) -> LoomFieldSurrounding {
-        let selection = edit.selection, before = textBeforeCursor(maxUTF16: beforeUTF16)
-        let offset = selection.lowerBound - before.utf16.count
-        return LoomFieldSurrounding(text: before + edit.selected + textAfterCursor(maxUTF16: afterUTF16),
-                                    selectionStart: selection.lowerBound - offset, selectionEnd: selection.upperBound - offset, offset: offset)
     }
 }

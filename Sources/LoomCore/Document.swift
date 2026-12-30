@@ -396,7 +396,7 @@ public enum PropKey: UInt16, CaseIterable {
         return Dictionary(pairs, uniquingKeysWith: { _, last in last })
     }()
 
-    private static let flags = (0...(PropKey.allCases.map(\.rawValue).max() ?? 0)).map(loom_style_property_flags)
+    static let flags = (0...(PropKey.allCases.map(\.rawValue).max() ?? 0)).map(loom_style_property_flags)
     public var isInternal: Bool { Self.flags[Int(rawValue)] & 1 != 0 }
     public var affectsLayout: Bool { Self.flags[Int(rawValue)] & 4 != 0 }
 }
@@ -681,7 +681,7 @@ struct LoomSlotIndex: Hashable {
     let names: [String: Int]?
 
     init(_ state: [StateSlot]) {
-        guard loom_document_index_slots(state.count) else { names = nil; return }
+        guard state.count > 12 else { names = nil; return }
         var d: [String: Int] = [:]
         d.reserveCapacity(state.count)
         for (i, s) in state.enumerated() where d[s.name] == nil { d[s.name] = i }
@@ -743,7 +743,7 @@ final class LoomDocumentFacts {
 
 struct LoomDocumentFactsBox: Hashable {
     let facts = LoomDocumentFacts()
-
+    var bundledBytes: [UInt8]?
     static func == (a: LoomDocumentFactsBox, b: LoomDocumentFactsBox) -> Bool { true }
     func hash(into h: inout Hasher) {}
 }
@@ -776,15 +776,12 @@ public struct Document: Hashable {
     private var slotIndex: LoomSlotIndex
     public var exprs: [Expr] { didSet { facts = LoomDocumentFactsBox() } }
     public var actions: [Action] {
-        didSet {
-            hasAsyncActions = actions.contains(where: \.isAsync)
-            facts = LoomDocumentFactsBox()
-        }
+        didSet { hasAsyncActions = actions.contains(where: \.isAsync); facts = LoomDocumentFactsBox() }
     }
     private(set) var hasAsyncActions: Bool
     public var nodes: [Node] { didSet { facts = LoomDocumentFactsBox() } }
     public var root: Int32 { didSet { facts = LoomDocumentFactsBox() } }
-    private var facts = LoomDocumentFactsBox()
+    private var facts: LoomDocumentFactsBox
     public var functions: [String] { didSet { facts = LoomDocumentFactsBox() } }
     public var handlers: [Handler] { didSet { facts = LoomDocumentFactsBox() } }
     public var sources: [Source] { didSet { facts = LoomDocumentFactsBox() } }
@@ -805,12 +802,11 @@ public struct Document: Hashable {
     }
 
     public init(title: String = "", state: [StateSlot] = [], exprs: [Expr] = [], actions: [Action] = [], nodes: [Node] = [], root: Int32 = 0, functions: [String] = [], handlers: [Handler] = [], sources: [Source] = [], meta: LoomRecord = LoomRecord(), vectors: [LoomVector] = []) {
-        var linked = exprs
-        Expr.link(&linked, execution: false)
-        self.init(title: title, state: state, linked: linked, actions: actions, nodes: nodes, root: root, functions: functions, handlers: handlers, sources: sources, meta: meta, vectors: vectors)
+        self.init(title: title, state: state, linked: exprs, actions: actions, nodes: nodes, root: root, functions: functions, handlers: handlers, sources: sources, meta: meta, vectors: vectors)
     }
 
-    init(title: String, state: [StateSlot], linked exprs: [Expr], actions: [Action], nodes: [Node], root: Int32, functions: [String], handlers: [Handler], sources: [Source], meta: LoomRecord, vectors: [LoomVector]) {
+    init(title: String, state: [StateSlot], linked exprs: [Expr], actions: [Action], nodes: [Node], root: Int32, functions: [String], handlers: [Handler], sources: [Source], meta: LoomRecord, vectors: [LoomVector], bundledBytes: [UInt8]? = nil) {
+        facts = LoomDocumentFactsBox(bundledBytes: bundledBytes)
         self.vectors = vectors
         self.sources = sources
         self.meta = meta
@@ -826,17 +822,15 @@ public struct Document: Hashable {
         self.root = root
     }
 
+    var bundledBytes: [UInt8]? { facts.bundledBytes }
     var cacheIdentity: LoomDocumentFacts { facts.facts }
-
     package var identityToken: AnyObject { facts.facts }
 
-    public func memoized<T>(_ key: String, _ make: () -> T) -> T {
-        facts.facts.memo(key, make)
-    }
+    public func memoized<T>(_ key: String, _ make: () -> T) -> T { facts.facts.memo(key, make) }
 
     public func uses(_ keys: PropKey...) -> Bool {
         facts.facts.uses(keys) {
-            var used = [Bool](repeating: false, count: loom_document_property_count())
+            var used = [Bool](repeating: false, count: PropKey.flags.count)
             for node in nodes { for prop in node.props { used[Int(prop.key.rawValue)] = true } }
             return used
         }
@@ -947,20 +941,4 @@ extension Document {
         }
     }
 
-    public var keyedListSlots: [LoomKeyedListSlot] {
-        memoized("keyedListSlots") {
-            let input = Array(encoded())
-            guard let bytes = try? loom_document_lists(0, input, input.count).bytes() else { return [] }
-            var reader = LoomRustReader(bytes)
-            let slots: [LoomKeyedListSlot]? = reader.items(minimum: 6) { r in
-                guard let slot = r.count(), state.indices.contains(slot), let hasField = r.byte(), hasField <= 1 else { return nil }
-                let field = hasField == 1 ? r.text() : nil
-                guard hasField == 0 || field != nil, let hasPath = r.byte(), hasPath <= 1 else { return nil }
-                let path = hasPath == 1 ? r.items(minimum: 4) { $0.text() } : nil
-                guard hasPath == 0 || path != nil else { return nil }
-                return LoomKeyedListSlot(slot: slot, slotName: state[slot].name, field: field, keyPath: path, isLazy: true)
-            }
-            return reader.isAtEnd ? slots ?? [] : []
-        }
-    }
 }

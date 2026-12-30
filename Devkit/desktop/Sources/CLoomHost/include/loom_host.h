@@ -775,6 +775,8 @@ static inline void loom_inherited_give(const uint8_t *_Nonnull data, size_t leng
 static inline bool loom_inherited_take(size_t index, uint8_t *_Nonnull data, size_t length) {
     return loom_inherited_read(index, (LoomInheritedBuffer){data, length});
 }
+uint64_t loom_host_speller(void);
+int32_t loom_host_spell(const char *_Nonnull text, bool verbose);
 #ifdef _WIN32
 #include <stddef.h>
 void loom_host_run_main_queue(void);
@@ -914,8 +916,6 @@ void loom_microphone_close(uint32_t id);
 static inline LoomRecorded loom_microphone_copy(uint32_t id, int16_t *_Nonnull data, size_t length) {
     return loom_microphone_read(id, (LoomMicrophoneSamples){data, length});
 }
-uint64_t loom_host_speller(void);
-int32_t loom_host_spell(const char *_Nonnull text, bool verbose);
 typedef struct { int32_t x, y, width, height; } LoomWebArea;
 typedef struct { const LoomWebArea *_Nonnull data; size_t length; } LoomWebAreas;
 uint64_t loom_window_handle(uint32_t id);

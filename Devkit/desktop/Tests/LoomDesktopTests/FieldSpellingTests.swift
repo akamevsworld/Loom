@@ -223,8 +223,16 @@ final class FieldSpellingTests: DesktopTextTestCase {
         let field = try XCTUnwrap(screen.typing)
         XCTAssertGreaterThan(try layout(screen, field).block.lines, 8)
         XCTAssertEqual(try layout(screen, field).visible, 0..<0)
+        var frames = 0
+        Screen.speller?.onChange = { frames += 1 }
         type("wrold ", screen, field)
-        XCTAssertEqual(field.spelling.marks, [0..<5])
+        for _ in 0..<2 {
+            XCTAssertEqual(frames, 1)
+            draw(screen)
+            XCTAssertEqual(field.spelling.marks, [0..<5])
+            XCTAssertGreaterThan(screen.painter.wake ?? .infinity, 0.1)
+        }
+        XCTAssertEqual(frames, 1)
     }
 
     func testAPrefixAndASuffixOfManyLinesDoNotCountAsText() throws {

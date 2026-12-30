@@ -417,12 +417,9 @@ extension LoomSplit {
     }
 
     private func slot(_ name: String) -> LoomNativeControl? {
-        guard name == "trailing" else {
-            let pane = entries.first { $0.slot == name }?.pane ?? docked.first { Entry.slot($0.key) == name && inTrailing($0.value.pane) }?.value.pane
-            return pane.map { LoomViewSlot($0.splitPaneView) }
-        }
-        host.trailingContainer.autoresizingMask = []
-        return LoomViewSlot(host.trailingContainer)
+        if name == "trailing" { return LoomViewSlot(host.trailingContainer) }
+        let pane = entries.first { $0.slot == name }?.pane ?? docked.first { Entry.slot($0.key) == name && inTrailing($0.value.pane) }?.value.pane
+        return pane.map { LoomViewSlot($0.splitPaneView) }
     }
 
     private func inTrailing(_ pane: LoomSplitPane) -> Bool {

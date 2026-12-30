@@ -363,21 +363,25 @@ pub(crate) fn draw_again(id: u64, page: u64) {
 
 pub(crate) struct Shown {
     drawing: Option<Drawing>,
-    has_stepped: bool,
+    has_news: bool,
 }
 
 pub(crate) fn show(id: u64, page: u64, frame: Option<f64>) -> Option<Shown> {
     hold(id, |held| {
         if let Some((beside, split)) = held.beside(page) {
-            return beside.draw(split).map(|drawing| Shown { drawing: Some(drawing), has_stepped: false });
+            return beside.draw(split).map(|drawing| Shown { drawing: Some(drawing), has_news: false });
         }
         let comes = frame.is_some() && std::mem::replace(&mut held.frame, frame) != frame;
-        let has_stepped = comes && !held.is_timed && (held.split.frame(now()) || held.split.act_count() > 0);
+        let ran = held.split.runs();
+        if comes && !held.is_timed {
+            held.split.frame(now());
+        }
+        let has_news = comes && !held.is_timed && (held.split.act_count() > 0 || ran != held.split.runs());
         if std::mem::replace(&mut held.page, page) != page {
             held.split.draw_again();
         }
         let drawing = held.split.take_drawing();
-        (has_stepped || drawing.is_some()).then_some(Shown { drawing, has_stepped })
+        (has_news || drawing.is_some()).then_some(Shown { drawing, has_news })
     })
 }
 
@@ -392,9 +396,9 @@ fn numbers(frame: Rect) -> [Input<'static>; 4] {
 
 impl Shown {
     pub(crate) fn tell<R>(&self, slot: Option<SlotId>, work: impl FnOnce(Vec<Event<'_>>) -> R) -> R {
-        let step = self.has_stepped.then_some(Event::Handler("step", &[]));
+        let news = self.has_news.then_some(Event::Handler("tell", &[]));
         let (Some(drawing), Some(slot)) = (&self.drawing, slot) else {
-            return work(step.into_iter().collect());
+            return work(news.into_iter().collect());
         };
         let names: Vec<_> = drawing.panes.iter().map(|drawn| format!("pane:{}", drawn.pane)).collect();
         let frames: Vec<_> = drawing.panes.iter().map(|drawn| numbers(drawn.frame)).collect();
@@ -414,7 +418,7 @@ impl Shown {
             ("trailing", dock.as_ref().map_or(Input::Null, |frame| Input::List(frame))),
             ("moves", Input::Bool(drawing.moves)),
         ];
-        work([Event::Set(slot, Input::Record(&view))].into_iter().chain(step).collect())
+        work([Event::Set(slot, Input::Record(&view))].into_iter().chain(news).collect())
     }
 }
 

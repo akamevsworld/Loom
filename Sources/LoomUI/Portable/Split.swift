@@ -351,7 +351,7 @@ public final class LoomSplit {
 
     private func handle(_ name: String, _ arguments: [Value]) {
         switch name {
-        case "step": step()
+        case "tell": hear()
         case "dismiss": docked[plan.current]?.pane.splitPaneDismissOverlay()
         case "drag" where arguments.count >= 6 && !arguments[0].isTruthy:
             let numbers = arguments[2...5].map { $0.asFiniteDouble ?? 0 }, allowed = delegate?.splitViewIsCanMinimisize() == true
@@ -387,7 +387,7 @@ public final class LoomSplit {
         split.use { loom_split_can_show($0, width, minimumLeadingWidth) }
     }
 
-    private func step() {
+    private func hear() {
         let steps = isStepping
         isStepping = true
         if !needsLayout, Host.laysOutAfterFrame { laidOutForFrame = true }
@@ -401,6 +401,15 @@ public final class LoomSplit {
 extension LoomSplit {
     public func setFrameSize(_ newSize: CGSize) {
         view.setFrameSize(CGSize(width: Swift.max(0, newSize.width), height: Swift.max(0, newSize.height)))
+    }
+
+    public static func owning(_ pane: LoomSplitPane) -> LoomSplit? {
+        guard pane.splitPaneIsLoaded, let host = pane.splitPaneView.superview, let split = hosting(host), split.contains(pane: pane) else { return nil }
+        return split
+    }
+
+    public static func hosting(_ view: LoomPlatformView) -> LoomSplit? {
+        LoomView.liveSplits.live.first { $0.view === view }
     }
 
     private func slot(_ name: String) -> LoomNativeControl? {
@@ -423,7 +432,8 @@ extension LoomSplit {
 
     final class Host {
         weak var split: LoomSplit?
-        private(set) lazy var trailingContainer = page(), ownerLayer = page()
+        private(set) lazy var trailingContainer = page()
+        private(set) lazy var ownerLayer = page()
         var explicitRightToLeft: Bool?
         var endResize: (() -> Void)?
 

@@ -100,13 +100,14 @@ impl Window {
         }
     }
 
-    fn slide_all(&mut self, arrives: bool) -> Vec<[Option<Frame>; 3]> {
-        let (mut shown, mut arrivals) = (Vec::new(), 0);
+    fn slide_all(&mut self, arrives: bool) -> (Vec<[Option<Frame>; 3]>, usize) {
+        let (mut shown, mut arrivals, mut wakes) = (Vec::new(), 0, 0);
         while [&self.stage, &self.owner, &self.dock].into_iter().any(turns) {
             assert!(shown.len() < 1000, "the slide ends");
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.draw_all();
-            let acts = self.settle(LoomSplitAsk::default());
+            wakes += self.steps();
+            let acts = if self.steps() > 0 { self.settle(LoomSplitAsk::default()) } else { Vec::new() };
             let app = [2, 3, 5, 11, 15, 16];
             arrivals += usize::from(!acts.iter().all(|kind| app.contains(kind)));
             assert!(arrivals <= usize::from(arrives), "nothing is placed by the host: {acts:?}");
@@ -121,7 +122,7 @@ impl Window {
             assert_eq!(place(other, "trailing"), None);
             shown.push([place(page, "trailing"), place(&self.dock, "pane:8"), place(&self.dock, "pane:9")]);
         }
-        shown
+        (shown, wakes)
     }
 
     fn steps(&self) -> usize {
@@ -165,8 +166,9 @@ fn a_slide_runs_with_the_frames_of_the_page_and_the_host_asks_only_for_what_the_
         std::thread::sleep(std::time::Duration::from_millis(5));
         let time = window.stage.time + 0.01;
         window.stage.draw(time, &[]);
-        assert_eq!(window.steps(), 1, "each frame wakes the host once");
-        let (_, acts) = window.tell(LoomSplitAsk::default());
+        let wakes = window.steps();
+        assert!(wakes <= 1, "a frame wakes the host at most once");
+        let acts = if wakes == 1 { window.tell(LoomSplitAsk::default()).1 } else { Vec::new() };
         assert!(acts.iter().all(|kind| [2, 5, 16].contains(kind)), "no pane is placed by the host: {acts:?}");
         if acts.contains(&2) {
             window.lay_out();
@@ -210,20 +212,21 @@ fn the_pages_of_the_dock_place_it_and_its_panes_without_the_host() {
         window.has_owner = has_owner;
         window.draw_all();
         window.show(8);
-        let shown = window.slide_all(true);
+        let (shown, _) = window.slide_all(true);
         let steps: Vec<_> = shown.iter().filter_map(|shown| shown[0]).map(|frame| frame.x).collect();
         assert!(steps.is_sorted_by(|a, b| a >= b) && steps.iter().any(|&x| x > 800. && x < 1000.), "{steps:?}");
         assert_eq!(shown.last(), Some(&[Some(dock(800.)), Some(dock(0.)), None]), "{has_owner}");
         assert!(shown.iter().filter_map(|shown| shown[1]).all(|frame| frame == dock(0.)));
 
         assert!(window.show(9).contains(&12), "the pane that comes is laid out before it moves");
-        let shown = window.slide_all(false);
+        let (shown, wakes) = window.slide_all(false);
+        assert_eq!(wakes, 2, "the app hears that the old pane is gone and that the resize ends");
         let steps: Vec<_> = shown.iter().filter_map(|shown| shown[2]).map(|frame| frame.x).collect();
         assert!(steps.is_sorted_by(|a, b| a >= b) && steps.iter().any(|&x| x > 0. && x < 200.), "{steps:?}");
         assert!(shown.iter().all(|shown| shown[0] == Some(dock(800.))));
         assert_eq!(shown.last(), Some(&[Some(dock(800.)), None, Some(dock(0.))]));
 
         window.show(0);
-        assert_eq!(window.slide_all(false).last(), Some(&[None; 3]), "{has_owner}");
+        assert_eq!(window.slide_all(false).0.last(), Some(&[None; 3]), "{has_owner}");
     }
 }

@@ -2200,7 +2200,7 @@ pub(crate) fn motion(id: u64) -> LoomBridgeAnswer {
         let live = guard.as_mut()?;
         let slides = live.page.slide_targets();
         let (moving, due) = live.page.host_motion_schedule();
-        let moving = moving || crate::split::moves(live.split);
+        let moving = moving || crate::split::moves(live.split, id);
         let is_busy = live.page.shows_busy().ok()?;
         let rows = u8::from(live.page.is_reordering()) << 5;
         let snapshot = live.page.snapshot().ok()?;
@@ -2588,7 +2588,7 @@ pub fn page_wait(id: u64, host_time: f64, turns: bool) -> Option<f64> {
         return Some(0.);
     }
     let (moving, due) = live.page.schedule_without(turns);
-    Some(if moving || crate::split::moves(live.split) { 0. } else { (due + clock - host_time).max(0.) })
+    Some(if moving || crate::split::moves(live.split, id) { 0. } else { (due + clock - host_time).max(0.) })
 }
 
 #[cfg(test)]

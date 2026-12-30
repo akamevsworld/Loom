@@ -2,7 +2,7 @@ meta framesPerSecond = 0
 state wallpaper = nil
 state view = ["panes": [], "handle": nil, "backdrop": nil, "trailing": nil, "trailingCorner": 0, "moves": false]
 
-on step { emit("step") }
+on tell { emit("tell") }
 
 ZStack(alignment: .topLeading) {
     if wallpaper != nil {

@@ -271,8 +271,8 @@ impl Split {
         frame
     }
 
-    pub(super) fn undock(&mut self) -> bool {
-        self.dock.slot.take().is_some()
+    pub(super) fn undock(&mut self) {
+        self.dock.slot = None;
     }
 
     pub fn slot(&self) -> Option<Rect> {
@@ -285,10 +285,10 @@ impl Split {
 
     pub(super) fn replace(&mut self) {
         let dock = &mut self.dock;
-        let Some(outgoing) = dock.outgoing.filter(|_| dock.replacing.is_none()) else {
+        if dock.outgoing.is_none() || dock.replacing.is_some() {
             return;
-        };
-        let top = if dock.is_pop { Some(outgoing) } else { dock.current };
+        }
+        let top = self.top();
         self.steps.extend(top.map(Step::Raise));
         if self.host.is_shown {
             let (duration, start) = (self.tokens.replace, self.host.now);
@@ -320,6 +320,10 @@ impl Split {
         if self.dock.queued.is_some() {
             self.push(Step::Resume);
         }
+    }
+
+    pub(super) fn top(&self) -> Option<u64> {
+        self.dock.outgoing.filter(|_| self.dock.is_pop).or(self.dock.current)
     }
 
     pub(super) fn shift(&self, pane: u64, width: f64) -> f64 {

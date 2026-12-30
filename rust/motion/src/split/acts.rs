@@ -1,7 +1,13 @@
 use super::{
-    Accessory, Docked, Drag, Drawing, Host, Insets, Mode, Point, Proportion, Rect, Request, Size, Split, Step,
-    TrailingHost,
+    Accessory, Docked, Drag, Drawing, DrawnPane, Host, Insets, Mode, Point, Proportion, Rect, Request, Size, Split,
+    Step, TrailingHost,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follower {
+    Owner,
+    Dock,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -17,13 +23,12 @@ pub enum Act {
     Remove(Removal),
     Raise(u64),
     Resume(Option<u64>),
-    Shift(u64, Rect),
     Host { reserved: Option<f64>, docks: bool },
     Slot { pane: u64, leading: f64, trailing: f64, keeps_size: bool },
     Overlay(u64, bool),
     Dock(u64),
     Draw,
-    Hold(Rect),
+    Hold,
     Mount(u64, Rect),
     Cursor,
     Resize(Point),
@@ -185,7 +190,7 @@ impl Split {
                     continue;
                 }
                 Step::Shift => {
-                    self.shift_acts();
+                    self.draw_acts();
                     continue;
                 }
                 Step::Run | Step::Rest => {
@@ -251,37 +256,47 @@ impl Split {
     fn dock_acts(&mut self, host: TrailingHost, moves: bool) {
         let trailing = self.trailing();
         let Some(pane) = trailing.pane else { return };
-        let was = self.dock_size();
         let frame = self.dock(host);
         self.host_of_dock = Some(((pane, trailing.reserved.is_some() && self.host.has_owner), host));
-        self.draw_acts();
-        if !host.is_split {
-            self.acts.push(Act::Hold(frame));
-        }
+        self.held = (!host.is_split).then_some(frame);
         let comes = !self.mounted.contains(&pane);
         if comes {
             self.mounted.push(pane);
         }
-        if comes || !moves {
+        self.replace();
+        let mounts = comes || !moves;
+        self.acts.extend((mounts && !host.is_split).then_some(Act::Hold));
+        self.draw_acts();
+        if mounts {
             self.acts.push(Act::Mount(pane, frame));
         }
-        if comes || !moves || was != frame.size {
-            self.shift_acts();
-        }
-        self.replace();
     }
 
     fn draw_acts(&mut self) {
+        let beside = [Follower::Owner, Follower::Dock].map(|page| self.beside(page));
+        let is_same = beside == self.beside;
+        self.beside = beside;
         if let Some(drawing) = self.draw() {
             self.undrawn = Some(drawing);
-            self.acts.push(Act::Draw);
+        } else if is_same {
+            return;
         }
+        self.acts.push(Act::Draw);
     }
 
-    fn shift_acts(&mut self) {
+    pub fn beside(&self, page: Follower) -> Drawing {
         let Size { width, height } = self.dock_size();
-        for &pane in &self.mounted {
-            self.acts.push(Act::Shift(pane, Rect::new(self.shift(pane, width), 0., width, height)));
+        let place = |&pane: &u64| DrawnPane {
+            pane,
+            order: usize::from(self.top() != Some(pane)),
+            frame: Rect::new(self.shift(pane, width), 0., width, height),
+        };
+        match page {
+            Follower::Owner => {
+                let dock = self.held.filter(|_| !self.mounted.is_empty());
+                Drawing { dock, dock_corner: dock.map_or(0., |_| self.tokens.corner), ..Drawing::default() }
+            }
+            Follower::Dock => Drawing { panes: self.mounted.iter().map(place).collect(), ..Drawing::default() },
         }
     }
 
@@ -289,12 +304,13 @@ impl Split {
         let Some(index) = self.mounted.iter().position(|&pane| pane == removal.pane) else { return };
         self.mounted.remove(index);
         let is_empty = self.mounted.is_empty();
-        let draws = is_empty && self.undock();
-        let is_current = self.current() == Some(removal.pane);
-        self.acts.push(Act::Remove(Removal { is_current, empties: is_empty && !draws, ..removal }));
-        if draws {
-            self.draw_acts();
+        if is_empty {
+            self.undock();
         }
+        let is_current = self.current() == Some(removal.pane);
+        let before_draw = self.acts.iter().position(|act| *act == Act::Draw).unwrap_or(self.acts.len());
+        self.acts.insert(before_draw, Act::Remove(Removal { is_current, empties: is_empty, ..removal }));
+        self.draw_acts();
     }
 
     fn drag_acts(&mut self, drag: Drag, is_allowed: bool) {

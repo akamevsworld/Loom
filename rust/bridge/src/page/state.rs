@@ -660,10 +660,10 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
                         split.tell(slot, |told| {
                             let events: Vec<_> = events.iter().cloned().chain(told).collect();
                             perform(live, surface, &events, &scrolls, Output::Advance)
-                        }).or_else(|| crate::split::with(live.split, |split| {
-                            split.draw_again();
+                        }).or_else(|| {
+                            crate::split::draw_again(live.split, id);
                             None
-                        }))?;
+                        })?;
                     } else {
                         perform(live, surface, &events, &scrolls, Output::Advance)?;
                     }

@@ -13,7 +13,7 @@ mod trailing;
 #[cfg(test)]
 mod tests;
 
-pub use acts::{Act, Ask, Removal};
+pub use acts::{Act, Ask, Follower, Removal};
 pub use columns::{Accessory, PanePlace, Proportion, Tokens};
 pub use drag::{Drag, Dragged};
 pub use trailing::{Docked, Request, Trailing, TrailingHost};
@@ -177,6 +177,8 @@ pub struct Split {
     drawing: Option<Drawing>,
     undrawn: Option<Drawing>,
     host_of_dock: Option<((u64, bool), TrailingHost)>,
+    held: Option<Rect>,
+    beside: [Drawing; 2],
     runs: bool,
     steps: VecDeque<Step>,
     acts: Vec<Act>,

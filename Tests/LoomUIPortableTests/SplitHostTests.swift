@@ -104,6 +104,7 @@ final class SplitHostTests: XCTestCase {
         XCTAssertTrue(columns.list.splitPaneView.superview === columns.split.view && columns.chat.splitPaneView.superview === columns.split.view)
         XCTAssertEqual(frame(columns.list), CGRect(x: 0, y: 0, width: 300, height: 300))
         XCTAssertEqual(columns.chat.slot.0, 300)
+        XCTAssertTrue(LoomSplit.owning(columns.list) === columns.split)
         columns.split.setFrameSize(CGSize(width: 500, height: 300))
         XCTAssertEqual(columns.split.state, .single)
         XCTAssertNil(columns.list.splitPaneView.superview)

@@ -40,7 +40,7 @@ fn settle(speller: &Speller, mut jobs: usize) -> usize {
 fn ranges(speller: &Speller, given: &str) -> Vec<Range<usize>> {
     let letters = units(given);
     loop {
-        let check = speller.check(&letters, Turn::whole(&letters));
+        let check = speller.check(&letters, &Turn::whole(&letters));
         if check.jobs == 0 {
             return check.misspellings;
         }
@@ -339,15 +339,15 @@ fn invisible_and_unbreakable_hyphens_and_loose_marks_are_no_mistakes() {
 fn nothing_is_marked_until_the_dictionary_is_there() {
     let speller = Speller::of(Script::Latin, english());
     let (line, word) = (units("wrold and wrold"), units("wrold"));
-    let first = speller.check(&line, Turn::whole(&line));
+    let first = speller.check(&line, &Turn::whole(&line));
     assert_eq!((first.jobs, first.misspellings), (1, vec![]));
-    let second = speller.check(&word, Turn::whole(&word));
+    let second = speller.check(&word, &Turn::whole(&word));
     assert_eq!((second.jobs, second.misspellings), (0, vec![]));
     assert_eq!(guesses(&speller, "wrold", 8), [""; 0]);
     assert_eq!(speller.work(true).revision, 1);
     assert_eq!(speller.work(true).revision, 1);
     assert_eq!(
-        speller.check(&word, Turn::whole(&word)).misspellings,
+        speller.check(&word, &Turn::whole(&word)).misspellings,
         [0..5]
     );
     assert_eq!(guesses(&speller, "wrold", 8)[0], "world");
@@ -405,7 +405,7 @@ fn a_part_of_a_text_is_read_as_in_the_whole() {
         speller
             .check(
                 letters,
-                Turn {
+                &Turn {
                     range,
                     ..Turn::whole(letters)
                 },
@@ -420,7 +420,7 @@ fn a_part_of_a_text_is_read_as_in_the_whole() {
         speller
             .check(
                 &letters,
-                Turn {
+                &Turn {
                     caret: 5,
                     ..Turn::whole(&letters)
                 }
@@ -448,7 +448,7 @@ fn a_long_text_checked_in_turns_has_the_marks_of_the_whole() {
             longest: Duration::ZERO,
             ..Turn::whole(&letters)
         };
-        let found = speller.check(&letters, turn);
+        let found = speller.check(&letters, &turn);
         turns.retain(|mark| mark.end <= found.checked.start || found.checked.end <= mark.start);
         turns.extend(found.misspellings);
         at = found.checked.end;
@@ -464,7 +464,7 @@ fn words_are_right_until_the_system_says_otherwise() {
     let (folder, system) = (Folder::new(&[]), Arc::new(fake()));
     let speller = folder.served(&system);
     let line = units("hello wrold wrold");
-    let check = || speller.check(&line, Turn::whole(&line));
+    let check = || speller.check(&line, &Turn::whole(&line));
     let first = check();
     assert_eq!((first.jobs, first.misspellings), (1, vec![]));
     assert_eq!(settle(&speller, 1), 1);
@@ -556,7 +556,7 @@ fn only_the_wrong_part_of_a_word_with_a_hyphen_is_marked_at_once() {
 fn answers_wait_for_a_quiet_moment() {
     let (folder, system) = (Folder::new(&[]), Arc::new(fake()));
     let speller = folder.served(&system);
-    let ask = |word: &str| speller.check(&units(word), Turn::whole(&units(word))).jobs;
+    let ask = |word: &str| speller.check(&units(word), &Turn::whole(&units(word))).jobs;
     let load = ask("wrold");
     settle(&speller, load);
     assert_eq!(ask("wrold"), 1);
@@ -620,10 +620,10 @@ fn a_failure_marks_nothing_and_is_not_repeated_at_once() {
     let speller = folder.served(&system);
     system.fails.store(true, SeqCst);
     let word = units("wrold");
-    let load = speller.check(&word, Turn::whole(&word)).jobs;
+    let load = speller.check(&word, &Turn::whole(&word)).jobs;
     settle(&speller, load);
     for _ in 0..3 {
-        let check = speller.check(&word, Turn::whole(&word));
+        let check = speller.check(&word, &Turn::whole(&word));
         assert_eq!((check.jobs, check.misspellings), (1, vec![]));
         assert_eq!(settle(&speller, 1), 1);
     }
@@ -658,7 +658,7 @@ fn a_checker_that_hangs_stops_nothing() {
     );
     let speller = Speller::new(folder.surroundings(""), Some(system.clone()));
     let line = units("wrold teh");
-    let ask = || speller.check(&line, Turn::whole(&line));
+    let ask = || speller.check(&line, &Turn::whole(&line));
     let load = ask().jobs;
     settle(&speller, load);
     std::thread::scope(|scope| {
@@ -673,7 +673,7 @@ fn a_checker_that_hangs_stops_nothing() {
             assert_eq!((check.jobs, check.misspellings), (0, vec![]));
         }
         let more = units("knwon hello");
-        assert_eq!(speller.check(&more, Turn::whole(&more)).jobs, 0);
+        assert_eq!(speller.check(&more, &Turn::whole(&more)).jobs, 0);
         drop(held);
         let work = work.join().unwrap();
         assert_eq!((work.revision, work.jobs), (1, 1));
@@ -850,7 +850,7 @@ fn a_broken_dictionary_is_an_error() {
     let speller = folder.speller();
     assert_eq!(
         speller
-            .check(&units("hello"), Turn::whole(&units("hello")))
+            .check(&units("hello"), &Turn::whole(&units("hello")))
             .jobs,
         1
     );
@@ -912,4 +912,78 @@ fn a_speller_is_used_from_several_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<Speller>();
     shared::<Dictionary>();
+}
+
+#[test]
+fn a_check_that_waits_ends_with_every_answer_and_also_when_the_system_fails() {
+    let (folder, system) = (Folder::new(&[]), Arc::new(fake()));
+    let speller = folder.served(&system);
+    let line = units("hello wrold привет превет");
+    let first = speller.check(&line, &Turn::whole(&line));
+    assert!(first.is_waiting && first.misspellings.is_empty());
+    let (check, faults) = speller.settled(&line, &Turn::whole(&line));
+    assert_eq!((check.misspellings, faults), (vec![6..11, 19..25], vec![]));
+    assert_eq!(
+        speller.check(&line, &Turn::whole(&line)).revision,
+        check.revision
+    );
+    assert!(!check.is_waiting);
+
+    system.fails.store(true, SeqCst);
+    let new = units("knwon");
+    let revisions = [(); 3].map(|()| speller.settled(&new, &Turn::whole(&new)).0.revision);
+    assert_eq!(revisions, [check.revision; 3]);
+    assert_eq!(
+        system
+            .asked()
+            .iter()
+            .filter(|words| words.contains("knwon"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_typed_word_is_asked_about_once_and_only_when_it_is_left() {
+    let (folder, system) = (Folder::new(&[]), Arc::new(fake()));
+    let speller = folder.served(&system);
+    marked(&speller, "hello");
+    system.asked();
+    for (line, asked, marks) in [
+        ("hello wrold", &[][..], 0),
+        ("hello wrold ", &["wrold"], 1),
+        ("hello wrold t", &[], 1),
+        ("hello wrold teh", &[], 1),
+        ("hello wrold teh ", &["teh"], 2),
+    ] {
+        let letters = units(line);
+        let turn = Turn {
+            caret: letters.len(),
+            ..Turn::whole(&letters)
+        };
+        let (check, _) = speller.settled(&letters, &turn);
+        assert_eq!(
+            (system.asked(), check.misspellings.len()),
+            (asked.iter().map(|word| word.to_string()).collect(), marks),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn waiting_work_is_told_once_until_somebody_begins_it() {
+    let speller = latin("SET UTF-8\n", "1\nhello\n");
+    let (first, second) = (units("hello wrold"), units("привет"));
+    let waits = |line: &[u16]| speller.check(line, &Turn::whole(line)).is_waiting;
+    assert_eq!(
+        [waits(&first), waits(&first), waits(&second)],
+        [true, false, false]
+    );
+    assert_eq!(
+        speller.settled(&first, &Turn::whole(&first)).0.misspellings,
+        [6..11]
+    );
+    assert_eq!([waits(&first), waits(&second)], [false, false]);
+    let third = units("γεια");
+    assert_eq!([waits(&third), waits(&third)], [true, false]);
 }

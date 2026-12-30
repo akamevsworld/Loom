@@ -63,7 +63,7 @@ A host that ships compiled documents separately from its app, such as a screen-u
 | `LoomLanguageServer` | Passes the command and host profile to the Rust [language server](tools/lsp.md) and fuzz runner. Only command line programs link this target. |
 | `Loom2D` | Hands `Physics { }` its input; the bodies live in the Rust page ([physics.md](physics.md), [loom2d.md](loom2d.md)). |
 | `Loom3D`, `LoomGLTF`, `LoomModelPayload` | Hands `Scene3D { }` its input and models; the scene lives in the Rust page ([loom3d.md](loom3d.md), [loom3d-physics.md](loom3d-physics.md)). glTF import and the model payload ([3d-models.md](3d-models.md)). |
-| `LoomSpelling` | Checks words and suggests corrections with Hunspell dictionaries or through a `LoomSpellingService`, such as the spell checker of Windows in LoomDesktop; the dictionaries are read by the Rust crate `loom-spelling` |
+| `LoomSpelling` | Checks words and suggests corrections with Hunspell dictionaries or through a spell checker of the system, such as the one of Windows in LoomDesktop; the Rust crate `loom-spelling` reads the dictionaries, keeps the learned words and asks the system |
 | `LoomAudio`, `LoomAudioPayload` | Sound effects, music, positional sound and the audio payload ([audio.md](audio.md)). On Linux and Windows `LoomAudio` is `Sources/LoomAudio/Portable` with its own mixer; the host supplies the output device. |
 | `LoomAssetCore`, `LoomAssetServer`, `LoomCMSVerifierServer`, `LoomServiceSandbox`, `LoomAssetClient`, `LoomAssetWire` | Parsing of plugin archives, metadata, stored values and signatures in a sandboxed helper process, the app-side client and the wire formats between them ([security.md](security.md)). |
 

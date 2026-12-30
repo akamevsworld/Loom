@@ -4,10 +4,9 @@
 #include "loom_bridge.h"
 
 LoomBridgeAnswer loom_spelling_open(const uint8_t *_Nonnull affixes, size_t affixes_length, const uint8_t *_Nonnull words, size_t words_length);
-LoomBridgeAnswer loom_spelling_check(uint64_t speller, const uint16_t *_Nonnull text, size_t length, size_t start, size_t end, size_t caret, size_t most, uint64_t longest_ns);
-LoomBridgeAnswer loom_spelling_finished(const uint16_t *_Nonnull text, size_t length);
-LoomBridgeAnswer loom_spelling_work(uint64_t speller, bool waits);
+LoomBridgeAnswer loom_spelling_check(uint64_t speller, const uint16_t *_Nonnull text, size_t length, size_t start, size_t end, size_t caret, size_t most, uint64_t longest_ns,
+                                     bool waits);
 LoomBridgeAnswer loom_spelling_accept(uint64_t speller, const uint16_t *_Nonnull word, size_t length, bool keeps);
-LoomBridgeAnswer loom_spelling_suggestions(uint64_t speller, const uint16_t *_Nonnull word, size_t length, size_t limit, bool starts_sentence);
+LoomBridgeAnswer loom_spelling_suggestions(uint64_t speller, const uint16_t *_Nonnull text, size_t length, size_t limit);
 
 #endif

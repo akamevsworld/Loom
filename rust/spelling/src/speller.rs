@@ -1,7 +1,7 @@
 use crate::{
     Checker, Dictionary, Listed, News, Queue, Script, Surroundings, SystemChecker, Word, WordList,
-    choice_utf16, choose, in_turn, keep_word, learned_words, may_change_utf16, read_dictionary,
-    typed_at, widened, words,
+    choice_utf16, choose, finished, in_turn, keep_word, learned_words, may_change_utf16,
+    read_dictionary, text::is_space, typed_at, widened, words,
 };
 use std::{
     array,
@@ -38,6 +38,7 @@ struct State {
     answers: Answers,
     queue: Queue,
     is_asking: bool,
+    is_promised: bool,
     jobs: VecDeque<Job>,
     revision: usize,
 }
@@ -80,6 +81,8 @@ pub struct Check {
     pub typed: Option<Range<usize>>,
     pub misspellings: Vec<Range<usize>>,
     pub jobs: usize,
+    pub is_waiting: bool,
+    pub revision: usize,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -128,7 +131,13 @@ impl Speller {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn check(&self, text: &[u16], turn: Turn) -> Check {
+    pub fn check(&self, text: &[u16], turn: &Turn) -> Check {
+        let check = self.look(text, turn);
+        self.state().is_promised |= check.is_waiting;
+        check
+    }
+
+    fn look(&self, text: &[u16], turn: &Turn) -> Check {
         let mut state = self.state();
         let state = &mut *state;
         let serves = self.system.is_some();
@@ -206,7 +215,27 @@ impl Speller {
             typed: typed.map(|at| words[at].range.clone()),
             misspellings,
             jobs: state.jobs.len() - before,
+            is_waiting: !state.jobs.is_empty() && !state.is_promised,
+            revision: state.revision,
         }
+    }
+
+    pub fn settled(&self, text: &[u16], turn: &Turn) -> (Check, Vec<String>) {
+        self.state().is_promised = false;
+        let mut faults = Vec::new();
+        for _ in 0..2 {
+            self.look(text, turn);
+            faults.extend(self.finish());
+        }
+        (self.look(text, turn), faults)
+    }
+
+    pub fn finish(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        while !self.state().jobs.is_empty() {
+            faults.extend(self.work(true).faults);
+        }
+        faults
     }
 
     pub fn work(&self, waits: bool) -> Work {
@@ -340,6 +369,14 @@ impl Speller {
         self.state().done(0, faults)
     }
 
+    pub fn corrections(&self, text: &[u16], limit: usize) -> (Vec<Vec<u16>>, Option<Vec<u16>>) {
+        match finished(text) {
+            Some(found) => self.suggestions(&text[found.word.range], limit, found.starts_sentence),
+            None if text.last().copied().is_some_and(is_space) => (Vec::new(), None),
+            None => self.suggestions(text, limit, false),
+        }
+    }
+
     pub fn suggestions(
         &self,
         word: &[u16],
@@ -425,7 +462,7 @@ pub fn report(
     let speller = Speller::new(surroundings, system);
     let (mut faults, mut wrong) = (Vec::new(), Vec::new());
     loop {
-        let check = speller.check(&text, Turn::whole(&text));
+        let check = speller.check(&text, &Turn::whole(&text));
         let mut jobs = check.jobs;
         if jobs == 0 {
             wrong.extend(check.misspellings);

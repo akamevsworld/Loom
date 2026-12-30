@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::{DONE, LoomBridgeAnswer, REFUSED_ANSWER, bytes, find, keep};
-use loom_spelling::{Dictionary, QuoteMarks, Script, Speller, Surroundings, SystemChecker, Turn, Work};
-use std::sync::Arc;
+use loom_spelling::{Dictionary, QuoteMarks, Script, Speller, Surroundings, SystemChecker, Turn};
+use std::{sync::Arc, thread};
 
 pub fn open_speller(system: Option<Arc<dyn SystemChecker>>) -> u64 {
     keep(|_| 0, || Some(Speller::new(Surroundings::current(), system))).id
@@ -15,51 +15,49 @@ pub(crate) fn open(affixes: Option<&[u8]>, words: Option<&[u8]>) -> LoomBridgeAn
     })
 }
 
-pub(crate) fn check(speller: u64, text: Option<&[u16]>, turn: Turn) -> LoomBridgeAnswer {
+pub(crate) fn check(speller: u64, text: Option<&[u16]>, turn: &Turn, waits: bool) -> LoomBridgeAnswer {
     numbers(|| {
         let text = text.filter(|text| u32::try_from(text.len()).is_ok())?;
-        let found = find::<Speller>(speller)?.check(text, turn);
+        let speller = find::<Speller>(speller)?;
+        let found = if waits {
+            let (found, faults) = speller.settled(text, turn);
+            tell(faults);
+            found
+        } else {
+            speller.check(text, turn)
+        };
         let typed = found.typed.map_or([u32::MAX; 2], |typed| [typed.start as u32, typed.end as u32]);
-        let mut out = vec![found.jobs as u32, found.checked.start as u32, found.checked.end as u32, typed[0], typed[1]];
+        let mut out = vec![found.revision as u32, found.is_waiting.into(), found.checked.start as u32, found.checked.end as u32, typed[0], typed[1]];
         out.extend(found.misspellings.iter().flat_map(|range| [range.start as u32, range.end as u32]));
         Some(out)
     })
 }
 
-pub(crate) fn finished(text: Option<&[u16]>) -> LoomBridgeAnswer {
-    numbers(|| {
-        let text = text.filter(|text| u32::try_from(text.len()).is_ok())?;
-        let found = loom_spelling::finished(text);
-        let numbers = found.map(|found| vec![found.word.range.start as u32, found.word.range.end as u32, found.starts_sentence.into()]);
-        Some(numbers.unwrap_or_default())
-    })
-}
-
-pub(crate) fn work(speller: u64, waits: bool) -> LoomBridgeAnswer {
-    numbers(|| Some(told(find::<Speller>(speller)?.work(waits))))
-}
-
 pub(crate) fn accept(speller: u64, word: Option<&[u16]>, keeps: bool) -> LoomBridgeAnswer {
     numbers(|| {
         let (speller, word) = (find::<Speller>(speller)?, word?);
-        Some(told(if keeps { speller.learn_word(word) } else { speller.ignore(word) }))
+        let work = if keeps { speller.learn_word(word) } else { speller.ignore(word) };
+        tell(work.faults);
+        if work.jobs > 0 {
+            thread::spawn(move || tell(speller.finish()));
+        }
+        Some(vec![work.revision as u32])
     })
 }
 
-pub(crate) fn suggestions(speller: u64, word: Option<&[u16]>, limit: usize, starts_sentence: bool) -> LoomBridgeAnswer {
+pub(crate) fn suggestions(speller: u64, text: Option<&[u16]>, limit: usize) -> LoomBridgeAnswer {
     numbers(|| {
-        let (speller, word) = (find::<Speller>(speller)?, word?);
-        let (found, meant) = speller.suggestions(word, limit, starts_sentence);
+        let (speller, text) = (find::<Speller>(speller)?, text?);
+        let (found, meant) = speller.corrections(text, limit);
         let lines = [meant.unwrap_or_default()].into_iter().chain(found);
         Some(lines.flat_map(|line| line.into_iter().chain([0x0A])).map(u32::from).collect())
     })
 }
 
-fn told(work: Work) -> Vec<u32> {
-    for fault in work.faults {
+fn tell(faults: Vec<String>) {
+    for fault in faults {
         eprintln!("LoomDesktop: {fault}");
     }
-    vec![work.revision as u32, work.jobs as u32]
 }
 
 fn numbers(work: impl FnOnce() -> Option<Vec<u32>>) -> LoomBridgeAnswer {
@@ -145,22 +143,21 @@ mod tests {
         let opened = open(Some(b"SET UTF-8\nTRY aehlorstw\nSFX S Y 1\nSFX S 0 s .\n"), Some(b"3\nhello\nworld/S\nthe\n"));
         let (speller, text) = (opened.id, units("hello worlds wrold world-wrold \u{43F}\u{440}\u{438}\u{432}\u{435}\u{442}"));
         let none = u32::MAX;
-        let whole = || take(check(speller, Some(&text), Turn::whole(&text)));
-        assert_eq!(whole(), [2, 0, 37, none, none]);
-        assert_eq!(take(work(speller, false)), [1, 0]);
-        assert_eq!(take(work(speller, true)), [1, 0]);
-        assert_eq!(whole(), [0, 0, 37, none, none, 13, 18, 25, 30]);
+        let whole = |waits| take(check(speller, Some(&text), &Turn::whole(&text), waits));
+        assert_eq!(whole(false), [0, 1, 0, 37, none, none]);
+        assert_eq!(whole(false), [0, 0, 0, 37, none, none]);
+        assert_eq!(whole(true), [1, 0, 0, 37, none, none, 13, 18, 25, 30]);
+        assert_eq!(whole(false), whole(true));
         let typing = Turn { caret: 14, ..Turn::whole(&text) };
-        assert_eq!(take(check(speller, Some(&text), typing)), [0, 0, 37, 13, 18, 25, 30]);
-        assert_eq!(lines(suggestions(speller, Some(&units("wrold")), 1, false)), "world\nworld\n");
-        assert_eq!(lines(suggestions(speller, Some(&units("Wrold")), 1, false)), "\nWorld\n");
-        assert_eq!(lines(suggestions(speller, Some(&units("Wrold")), 1, true)), "World\nWorld\n");
-        assert_eq!(lines(suggestions(speller, Some(&[]), 4, false)), "\n");
-        assert_eq!(take(accept(speller, Some(&units("wrold")), false)), [2, 0]);
-        assert_eq!(take(accept(speller, Some(&units("wrold")), true)), [3, 0]);
-        assert_eq!(whole()[5..], [19, 30]);
+        assert_eq!(take(check(speller, Some(&text), &typing, false)), [1, 0, 0, 37, 13, 18, 25, 30]);
+        for (word, found) in [("wrold", "world\nworld\n"), ("Wrold", "\nWorld\n"), ("One, Wrold ", "\nWorld\n"), ("One. Wrold ", "World\nWorld\n"), ("a wrold, ", "world\nworld\n"), ("the :wrold: ", "\n"), ("the @wrold ", "\n"), ("", "\n")] {
+            assert_eq!(lines(suggestions(speller, Some(&units(word)), 1)), found, "{word}");
+        }
+        assert_eq!(take(accept(speller, Some(&units("wrold")), false)), [2]);
+        assert_eq!(take(accept(speller, Some(&units("wrold")), true)), [3]);
+        assert_eq!(whole(false)[6..], [19, 30]);
         assert!(free(speller));
-        for answer in [work(speller, false), accept(speller, Some(&text), true), suggestions(speller, Some(&text), 1, true), check(speller, Some(&text), Turn::whole(&text))] {
+        for answer in [accept(speller, Some(&text), true), suggestions(speller, Some(&text), 1), check(speller, Some(&text), &Turn::whole(&text), true)] {
             assert_eq!(answer.state, REFUSED);
         }
         assert_ne!(opened.state, FAILED);
@@ -177,13 +174,5 @@ mod tests {
         assert!(opened.state == DONE && free(opened.id));
         largest.push(b' ');
         assert_eq!(open(Some(b"SET UTF-8\n"), Some(&largest)).state, REFUSED);
-        assert_eq!(finished(None).state, REFUSED);
-    }
-
-    #[test]
-    fn a_finished_word_is_told_with_its_place() {
-        assert_eq!(take(finished(Some(&units("One. Wrold ")))), [5, 10, 1]);
-        assert_eq!(take(finished(Some(&units("a wrold, ")))), [2, 7, 0]);
-        assert_eq!(take(finished(Some(&units("a wrold")))), [0; 0]);
     }
 }

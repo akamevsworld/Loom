@@ -6,7 +6,7 @@ use crate::{
         LoomSplitRequest,
     },
 };
-use loom_runtime::model::Frame;
+use loom_runtime::{model::Frame, session::Input};
 
 const SPLIT: &str = include_str!("../../../compiler/plans/SplitLayout.loom");
 const LIVE: LoomSplitInsets = LoomSplitInsets { top: 0., leading: 0., bottom: 0., trailing: 0., is_live: true };
@@ -200,7 +200,7 @@ fn a_clock_of_the_host_moves_nothing_on_its_own() {
 #[test]
 fn a_command_to_the_page_sees_the_panes_that_were_told_before_it() {
     let window = Window::open(f64::NAN);
-    window.stage.set("wallpaper", loom_runtime::session::Input::Null);
+    window.stage.set("wallpaper", Input::Null);
     assert!(window.stage.value("view").contains("pane:1"));
 }
 
@@ -227,6 +227,13 @@ fn the_pages_of_the_dock_place_it_and_its_panes_without_the_host() {
         assert_eq!(shown.last(), Some(&[Some(dock(800.)), None, Some(dock(0.))]));
 
         window.show(0);
-        assert_eq!(window.slide_all(false).0.last(), Some(&[None; 3]), "{has_owner}");
+        window.dock.set("wallpaper", Input::Null);
+        window.owner.set("wallpaper", Input::Null);
+        assert!(window.dock.value("view").contains("true"), "a page that rested hears that the slide begins");
+        assert_eq!(window.owner.value("view").contains("true"), has_owner);
+        let (shown, _) = window.slide_all(false);
+        let steps: Vec<_> = shown.iter().filter_map(|shown| shown[0]).map(|frame| frame.x).collect();
+        assert!(steps.is_sorted() && steps.iter().any(|&x| x > 800. && x < 1000.), "{has_owner} {steps:?}");
+        assert_eq!(shown.last(), Some(&[None; 3]), "{has_owner}");
     }
 }

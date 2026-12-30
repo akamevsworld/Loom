@@ -349,7 +349,7 @@ pub(crate) fn moves(id: u64, page: u64) -> bool {
         let runs = held.split.runs() && !held.is_timed;
         held.beside(page).map_or(runs, |(beside, split)| {
             let drawing = split.beside(beside.follower);
-            beside.shown.as_ref() != Some(&drawing) || runs && drawing != Drawing::default()
+            beside.shown.as_ref() != Some(&drawing) || runs && drawing.moves
         })
     })
 }

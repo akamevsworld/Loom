@@ -291,12 +291,17 @@ impl Split {
             order: usize::from(self.top() != Some(pane)),
             frame: Rect::new(self.shift(pane, width), 0., width, height),
         };
+        let has_dock = !self.mounted.is_empty();
         match page {
             Follower::Owner => {
-                let dock = self.held.filter(|_| !self.mounted.is_empty());
-                Drawing { dock, dock_corner: dock.map_or(0., |_| self.tokens.corner), ..Drawing::default() }
+                let dock = self.held.filter(|_| has_dock);
+                let dock_corner = dock.map_or(0., |_| self.tokens.corner);
+                Drawing { dock, dock_corner, moves: dock.is_some() && self.runs, ..Drawing::default() }
             }
-            Follower::Dock => Drawing { panes: self.mounted.iter().map(place).collect(), ..Drawing::default() },
+            Follower::Dock => {
+                let panes = self.mounted.iter().map(place).collect();
+                Drawing { panes, moves: has_dock && self.runs, ..Drawing::default() }
+            }
         }
     }
 

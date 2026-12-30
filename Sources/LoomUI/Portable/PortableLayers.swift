@@ -51,8 +51,10 @@ open class SimpleLayer: LoomHostLayer {
     public var didExitHierarchy: (() -> Void)?
     public private(set) var isInHierarchy = false
 
-    open var position = CGPoint.zero { didSet { if position != oldValue { changed() } } }
-    open var anchorPoint = CGPoint(x: 0.5, y: 0.5) { didSet { if anchorPoint != oldValue { changed() } } }
+    open var position = CGPoint.zero { didSet { if position != oldValue, !isInlinePlane { placed(109) } } }
+    var isInlinePlane = false, inlineVisible = true
+    package var inlineTexture: (picture: AnyObject, update: (SimpleLayer) -> Bool)?
+    open var anchorPoint = CGPoint(x: 0.5, y: 0.5) { didSet { if anchorPoint != oldValue { changed(282) } } }
     open var bounds = CGRect.zero {
         didSet {
             guard bounds != oldValue else { return }
@@ -60,82 +62,68 @@ open class SimpleLayer: LoomHostLayer {
                 resizeSublayers(from: oldValue.size)
                 layoutSublayers()
             }
-            changed()
+            placed(110)
         }
     }
-    open var isHidden = false { didSet { if isHidden != oldValue { changed() } } }
-    open var opacity: Float = 1 { didSet { if opacity != oldValue { changed() } } }
-    open var cornerRadius: CGFloat = 0 { didSet { if cornerRadius != oldValue { changed() } } }
-    open var maskedCorners = CACornerMask.all { didSet { if maskedCorners != oldValue { changed() } } }
-    open var masksToBounds = false { didSet { if masksToBounds != oldValue { changed() } } }
-    open var backgroundColor: LoomColor? { didSet { changed() } }
+    open var isHidden = false { didSet { if isHidden != oldValue { changed(283) } } }
+    open var opacity: Float = 1 { didSet { if opacity != oldValue { changed(284) } } }
+    open var cornerRadius: CGFloat = 0 { didSet { if cornerRadius != oldValue { changed(285) } } }
+    open var maskedCorners = CACornerMask.all { didSet { if maskedCorners != oldValue { changed(286) } } }
+    open var masksToBounds = false { didSet { if masksToBounds != oldValue { changed(287) } } }
+    open var backgroundColor: LoomColor? { didSet { if backgroundColor != oldValue { changed(288) } } }
     open var contents: Any? {
         didSet {
+            if runs == nil, let picture, picture === oldValue as AnyObject? { return }
+            defer { didChangeContents?() }
             if contents == nil { enlarged = nil }
             bump()
-            let time = LoomHostMotion.now(), isSlow = time - pictured >= Self.shortestShared
-            (pace, pictured) = (time - pictured, time)
-            if let stepped, time - stepped.time < Self.patience, picture?.pointSize(scale: 1) == stepped.size { didChangeContents?(); return }
-            if !isSlow || !isInHierarchy || LoomWindowFrames.driving(movesIn)?.brings({ [weak self] in self?.redraw() }) != true { redraw() }
-            didChangeContents?()
+            guard !holders.contains(where: { $0.isHidden || ($0.superlayer?.isInlinePlane == true && $0.shownOpacity == 0) }) else { return }
+            if isInHierarchy, let slot = holders.first(where: { $0.superlayer?.isInlinePlane == true }), slot.inlineTexture?.update(slot) == true || slot.superlayer?.inlineVisible == false { return }
+            let time = LoomHostMotion.now(), isSlow = time - pictured >= 0.015
+            pictured = time
+            if replaced { return }
+            if !isSlow || !isInHierarchy || LoomWindowFrames.driving(movesIn)?.brings({ [weak self] in self?.redraw(108) }) != true { redraw(108) }
         }
     }
-    private static let shortestShared = 0.015
-    private static let patience = 0.25
-    private var pace = Double.infinity
-    private var stepped: (time: Double, size: CGSize)?
-    private var tries = (count: 0, last: 0.0)
-
-    package var changesPicture: Bool { runs == nil && max(pace, LoomHostMotion.now() - pictured) < Self.patience }
-
-    public func step(after elapsed: Double) -> Double? {
-        let time = LoomHostMotion.now()
-        if elapsed > 0 || time - tries.last > 1 { tries.count = 0 }
-        guard elapsed >= 0, let picture, changesPicture, tries.count < 3 else {
-            stepped = nil
-            return nil
-        }
-        if elapsed == 0 { tries = (tries.count + 1, time) }
-        stepped = (time, picture.pointSize(scale: 1))
-        return 1.0 / 60
-    }
-
+    package var updatePicture: ((SimpleLayer) -> Bool)?
+    private func placed(_ reason: UInt32) { bump(); if !replaced { redraw(reason) } }
+    private var replaced: Bool { isInHierarchy && runs == nil && updatePicture?(self) == true }
     private var pictured = -Double.infinity
     public var didChangeContents: (() -> Void)?
     public var contentsFade: LoomContentsFade? { runs?.pose.arrival }
-    open var contentsGravity = LoomLayerGravity.resize { didSet { if contentsGravity != oldValue { changed() } } }
-    open var contentsScale: CGFloat = SimpleLayer.screenScale { didSet { if contentsScale != oldValue { changed() } } }
-    public var contentsTint: LoomColor? { didSet { changed() } }
+    open var contentsGravity = LoomLayerGravity.resize { didSet { if contentsGravity != oldValue { changed(289) } } }
+    open var contentsScale: CGFloat = SimpleLayer.screenScale { didSet { if contentsScale != oldValue { changed(290) } } }
+    public var contentsTint: LoomColor? { didSet { if contentsTint != oldValue { changed(291) } } }
     open var mask: SimpleLayer? {
         didSet {
             guard mask !== oldValue else { return }
             oldValue?.masked = nil
             mask?.masked = self
             if isAttached { mask?.playRuns() }
-            changed()
+            changed(292)
         }
     }
     private weak var masked: SimpleLayer?
-    public var borderWidth: CGFloat = 0 { didSet { if borderWidth != oldValue { changed() } } }
-    public var borderColor: LoomColor? = .black { didSet { changed() } }
+    public var borderWidth: CGFloat = 0 { didSet { if borderWidth != oldValue { changed(293) } } }
+    public var borderColor: LoomColor? = .black { didSet { if borderColor != oldValue { changed(294) } } }
     public var magnificationFilter = LoomLayerFilter.linear { didSet { if magnificationFilter != oldValue { filterChanged() } } }
     public var minificationFilter = LoomLayerFilter.linear { didSet { if minificationFilter != oldValue { filterChanged() } } }
-    public var isGeometryFlipped = false { didSet { if isGeometryFlipped != oldValue { changed() } } }
+    public var isGeometryFlipped = false { didSet { if isGeometryFlipped != oldValue { changed(295) } } }
     public var autoresizingMask: LoomLayerAutoresizingMask = []
     public var name: String?
-    var runs: LoomLayerRuns?
+    var runs: LoomLayerRuns? { didSet { bump() } }
     var flat: LoomFlatLayer?
     var ring: (look: LoomBorderLook, image: LoomPixelImage)?
     private var enlarged: (source: LoomPixelImage, size: CGSize, scale: CGFloat, image: LoomPixelImage)?
     public var isOpaque = false
     var isHeldFromCapture = false
-    public var cornerCurve = CornerCurve.circular
+    public var cornerCurve = CornerCurve.circular { didSet { if cornerCurve != oldValue { bump() } } }
     public var loomContinuousCorners: Bool { get { cornerCurve == .continuous } set { cornerCurve = newValue ? .continuous : .circular } }
-    public var compositingFilter: String?
-    open var zPosition: CGFloat = 0 { didSet { if zPosition != oldValue { changed() } } }
+    public var compositingFilter: String? { didSet { if compositingFilter != oldValue { bump() } } }
+    open var zPosition: CGFloat = 0 { didSet { if zPosition != oldValue { changed(296) } } }
     public private(set) var affineTransform = LoomTransform.identity
-    var cullsBackface = false { didSet { if cullsBackface != oldValue { changed() } } }
-    public var edgeAntialiasingMask = EdgeMask.all { didSet { if edgeAntialiasingMask != oldValue { changed() } } }
+    var cullsBackface = false { didSet { if cullsBackface != oldValue { changed(297) } } }
+    public var edgeAntialiasingMask = EdgeMask.all { didSet { if edgeAntialiasingMask != oldValue { changed(298) } } }
 
     public init() {}
 
@@ -156,7 +144,7 @@ open class SimpleLayer: LoomHostLayer {
     open func setAffineTransform(_ transform: LoomTransform) {
         guard transform != affineTransform else { return }
         affineTransform = transform
-        changed()
+        changed(299)
     }
     #if canImport(CoreGraphics)
     @_disfavoredOverload public final func setAffineTransform(_ transform: CGAffineTransform) {
@@ -170,12 +158,9 @@ open class SimpleLayer: LoomHostLayer {
 
     public func presentation() -> SimpleLayer? {
         let shown = SimpleLayer(layer: self)
-        shown.affineTransform = .identity
-        shown.opacity = Float(shownOpacity)
-        shown.frame = shownFrame
-        shown.bounds.origin = playedBounds?.origin ?? bounds.origin
-        shown.cornerRadius = shownCornerRadius
-        shown.backgroundColor = shownBackground
+        (shown.affineTransform, shown.opacity) = (.identity, Float(shownOpacity))
+        (shown.frame, shown.bounds.origin) = (shownFrame, playedBounds?.origin ?? bounds.origin)
+        (shown.cornerRadius, shown.backgroundColor) = (shownCornerRadius, shownBackground)
         return shown
     }
 
@@ -204,9 +189,7 @@ open class SimpleLayer: LoomHostLayer {
         #endif
     }
 
-    public var pictureFrame: CGRect? {
-        picture.map { contentsGravity.frame(of: $0.pointSize(scale: contentsScale), in: runFrame.size) }
-    }
+    public var pictureFrame: CGRect? { picture.map { contentsGravity.frame(of: $0.pointSize(scale: contentsScale), in: runFrame.size) } }
 
     var drawsItself: Bool { false }
 
@@ -231,10 +214,7 @@ open class SimpleLayer: LoomHostLayer {
 
     public var paintedFill: LoomColor? { stencil == nil ? shownBackground : nil }
 
-    private func filterChanged() {
-        enlarged = nil
-        changed()
-    }
+    private func filterChanged() { enlarged = nil; changed(300) }
 
     func filter(for picture: LoomPixelImage, across pixels: CGFloat) -> LoomLayerFilter {
         CGFloat(picture.width) > pixels ? minificationFilter : magnificationFilter
@@ -247,8 +227,8 @@ open class SimpleLayer: LoomHostLayer {
         return enlarged?.image
     }
 
-    var keyframes: LoomLayerKeyframes?
-    var concealed: [String: TimeInterval] = [:] { didSet { redraw() } }
+    var keyframes: LoomLayerKeyframes? { didSet { bump() } }
+    var concealed: [String: TimeInterval] = [:] { didSet { if concealed != oldValue { changed(301) } } }
     var isConcealed: Bool { !concealed.isEmpty && concealed.values.contains { $0 > LoomHostMotion.now() } }
 
     var slid: CGPoint? { nil }
@@ -330,6 +310,7 @@ open class SimpleLayer: LoomHostLayer {
 
     public func apply(_ curve: LoomCurve, keyPath: String, from: Any? = nil, to: Any, key: String? = nil, removeOnCompletion: Bool = true, additive: Bool = false, completion: ((Bool) -> Void)? = nil) {
         let name = key ?? keyPath
+        if from == nil, let runs, runs.isTracked { _ = runs.advance(to: LoomHostMotion.now()) }
         guard let end = LoomRunValue(to), let start = from.map(LoomRunValue.init) ?? shownValue(at: keyPath) ?? end else {
             completion?(false)
             return
@@ -337,7 +318,7 @@ open class SimpleLayer: LoomHostLayer {
         stopOwnMotion(forKey: name)
         var run = LoomLayerRun(curve, keyPath, from: start, to: end, at: LoomHostMotion.now())
         (run.additive, run.removes, run.fillsAfter, run.completion) = (additive, removeOnCompletion, !removeOnCompletion, completion)
-        LoomLayerRuns.of(self).add(run, forKey: name)
+        LoomLayerRuns.of(self).add(run, forKey: name, curve: curve)
     }
 
     private func shownValue(at text: String) -> LoomRunValue? {
@@ -381,7 +362,7 @@ open class SimpleLayer: LoomHostLayer {
         runs?.remove(key)
     }
 
-    public func setNeedsDisplay() { changed() }
+    public func setNeedsDisplay() { changed(302) }
 
     open func layoutSublayers() {}
     open func hierarchyDidChange() {}
@@ -402,7 +383,7 @@ open class SimpleLayer: LoomHostLayer {
         layer.superlayer = self
         stand(layer, at: spot)
         layer.hierarchyChanged()
-        changed()
+        changed(303)
     }
 
     public func insertSublayer(_ layer: SimpleLayer, above sibling: SimpleLayer?) {
@@ -418,10 +399,7 @@ open class SimpleLayer: LoomHostLayer {
         insert(layer, at: others.firstIndex { $0 === sibling } ?? others.count, sibling.map(Spot.below) ?? .top)
     }
 
-    public func animationKeys() -> [String]? {
-        guard let keys = runs?.keys, !keys.isEmpty else { return nil }
-        return keys
-    }
+    public func animationKeys() -> [String]? { (runs?.keys).flatMap { $0.isEmpty ? nil : $0 } }
 
     public func replaceSublayer(_ old: SimpleLayer, with new: SimpleLayer) {
         guard old !== new, old.superlayer === self, !sequence(first: self, next: \.superlayer).contains(where: { $0 === new }) else { return }
@@ -435,8 +413,9 @@ open class SimpleLayer: LoomHostLayer {
         guard let superlayer else { return }
         superlayer.sublayers?.removeAll { $0 === self }
         self.superlayer = nil
+        inlineTexture = nil
         hierarchyChanged()
-        superlayer.changed()
+        superlayer.changed(304)
     }
 
     public func convert(_ point: CGPoint, to layer: SimpleLayer?) -> CGPoint {
@@ -481,17 +460,15 @@ open class SimpleLayer: LoomHostLayer {
     var movesIn: LoomHostWindow? { holders.first { $0.ownWindow != nil }?.ownWindow }
     var isAttached: Bool { holders.contains(where: \.isInHierarchy) }
 
-    func bump() {
-        for layer in holders { layer.flat = nil }
+    fileprivate func still(_ depth: Int = 0) -> Bool {
+        depth < Self.longestChain && type(of: self) == SimpleLayer.self && mask == nil && runs == nil && keyframes == nil
+            && concealed.isEmpty && !isInlinePlane && sublayers?.allSatisfy { $0.still(depth + 1) } != false
     }
+    func bump() { for layer in holders { layer.flat = nil; (layer.keeper as? LoomLayerView)?.collected = nil } }
+    func changed(_ reason: UInt32 = 73) { bump(); redraw(reason) }
 
-    func changed() {
-        bump()
-        redraw()
-    }
-
-    func redraw() {
-        if isInHierarchy { LoomHostMotion.requestFrame(in: movesIn) } else { masked?.redraw() }
+    func redraw(_ reason: UInt32 = 73) {
+        if isInHierarchy { LoomHostMotion.requestFrame(in: movesIn, reason: reason) } else if masked?.keyframes?.isTracked != true { masked?.redraw(reason) }
     }
 
     private func playRuns(depth: Int = 0) {
@@ -505,10 +482,7 @@ open class SimpleLayer: LoomHostLayer {
         let inside = superlayer?.isInHierarchy ?? (shownIn != nil)
         guard inside != isInHierarchy else { return }
         isInHierarchy = inside
-        if inside {
-            runs.map(LoomHostMotion.play)
-            mask?.playRuns()
-        }
+        if inside { runs.map(LoomHostMotion.play); mask?.playRuns() }
         hierarchyDidChange()
         (inside ? didEnterHierarchy : didExitHierarchy)?()
         for layer in sublayers ?? [] { layer.hierarchyChanged() }
@@ -517,24 +491,27 @@ open class SimpleLayer: LoomHostLayer {
 
 public final class LoomLayerView: LoomHostView {
     public let hosted: SimpleLayer
+    fileprivate var collected: (clip: CGRect, scale: CGFloat, parts: Any)?
+    package func parts<T>(in clip: CGRect, _ collect: (inout [T]) -> Void) -> [T] {
+        if let collected, hosted.keeper === self, collected.clip == clip, collected.scale == SimpleLayer.screenScale, let parts = collected.parts as? [T] { return parts }
+        var parts: [T] = []
+        collect(&parts)
+        collected = hosted.keeper === self && hosted.still() ? (clip, SimpleLayer.screenScale, parts) : nil
+        return parts
+    }
     public internal(set) var contentScale = CGSize(width: 1, height: 1)
 
     public init(_ layer: SimpleLayer) {
         hosted = layer
         super.init(frame: CGRect(origin: .zero, size: layer.bounds.size))
-        layer.keeper = self
-        isEventLess = true
-        masksToBounds = false
+        (layer.keeper, isEventLess, masksToBounds) = (self, true, false)
     }
 
     required public convenience init(frame: CGRect) { self.init(SimpleLayer(frame: CGRect(origin: .zero, size: frame.size))) }
 
     deinit { hosted.shownIn = nil }
 
-    public override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        syncHost()
-    }
+    public override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); syncHost() }
 
     func syncHost() { hosted.shownIn = window != nil || (superview as? LoomView)?.isShown == true ? self : nil }
 }

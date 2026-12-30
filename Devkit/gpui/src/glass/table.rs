@@ -41,7 +41,7 @@ fn pyramid(format: &str) -> EffectShader {
 
 static SHADERS: LazyLock<[EffectShader; 8]> = LazyLock::new(|| {
     [
-        both("glass body", &[LAYOUT, GLASS]),
+        both("glass body", &[LAYOUT, GLASS, include_str!("joined.wgsl")]),
         full("glass overlay", &[LAYOUT, GLASS]),
         both("glass controls", &[LAYOUT, GLASS, CONTROLS]),
         pyramid("rgba8unorm"),
@@ -179,4 +179,12 @@ pub fn entry(shader: u32, number: u32) -> Option<&'static Entry> {
     ENTRIES
         .iter()
         .find(|entry| entry.shader == shader && entry.number == number)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn scrolling() -> EffectShader {
+    static SHADER: LazyLock<EffectShader> = LazyLock::new(|| {
+        both("scrolling glass", &[LAYOUT, GLASS, include_str!("joined.wgsl"), include_str!("scrolling.wgsl")])
+    });
+    *SHADER
 }

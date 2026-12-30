@@ -19,7 +19,10 @@ fn tell(start: u32, phase: TouchPhase, position: Point<Pixels>, window: &mut Win
     idle::received();
     let Some(hook) = HOOK.get() else { return };
     panes::enter(window);
-    if phase == TouchPhase::Started { window::contact::finish(); }
+    if phase == TouchPhase::Started {
+        window::contact::finish();
+        window::stop_fling(true);
+    }
     let kind = match phase {
         TouchPhase::Started if frame::covers(position, window, cx) => return,
         TouchPhase::Started => start,
@@ -37,6 +40,7 @@ pub fn listen(window: &mut Window) {
     window.on_mouse_event(|e: &TouchDragEvent, phase: DispatchPhase, window, cx| {
         if phase.bubble() {
             panes::enter(window);
+            if window::contact::drag_sheet(e, window, cx) { return; }
             if !window::contact::flight::catch(e, window, cx) { tell(DOWN, e.phase, e.position, window, cx); }
         }
     });

@@ -1,4 +1,3 @@
-#if !LOOM_ANDROID_DEMO
 import CLoomHost
 import Foundation
 
@@ -31,4 +30,3 @@ public final class PictureSheet {
         return loom_panel_copy(id, &texels, texels.count * 4) ? .drawn(width: width, height: height, texels: texels) : .failed
     }
 }
-#endif

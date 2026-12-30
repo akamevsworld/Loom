@@ -1607,6 +1607,7 @@ ZStack { PieChart(items, text: "1.2 GB").borderColor(.background).lineWidth(1).c
         assert_eq!(scene.arts.len(), 1);
         assert_eq!(scene.arts[0].as_ref(), "star");
         assert_eq!(labels.particles.len(), 1);
+        let [x, y] = labels.bubbles[0].origin;
         let fills = StepFills::pie(
             labels,
             Frame { x: 0., y: 0., width: 300., height: 200. },
@@ -1620,6 +1621,9 @@ ZStack { PieChart(items, text: "1.2 GB").borderColor(.background).lineWidth(1).c
         )
         .unwrap();
         assert_eq!(fills.list().quads.len(), 1);
+        let plate = fills.list().quads[0].shape.frame;
+        assert_eq!((plate.width, plate.height), (6. * 7. + 16., 15. + 10.));
+        assert_eq!((plate.x, plate.y), (x - plate.width / 2., y - plate.height / 2.));
     }
     page.step_inputs(
         &[],
@@ -2926,6 +2930,17 @@ fn a_text_on_a_path_reads_its_path_and_travels_with_the_clock() {
         path(r#"rect: [1, 2, 30, 40], radius: 5, offset: 6, speed: 7, inset: 8, anchor: "center", repeat: 90, tracking: 2000"#),
         Some((TextPath { rect: Some([1., 2., 30., 40.]), radius: 5., offset: 6., speed: 7., inset: 8., is_centered: true, copies: 8, tracking: 1000. }, 3.5))
     );
+}
+
+#[test]
+fn a_path_keeps_its_numbers_inside_their_limits() {
+    use loom_runtime::{display::TextPath, page::{Page, Surface}};
+    let bytes = drawing_document(r#"Text("Path").alongPath(speed: 99999.0, repeat: 20, radius: -4.0, anchor: "center")"#);
+    let page = Page::open_bytes(&bytes, Trust::App, &[], &[], Surface::default(), &mut Lines).unwrap();
+    let snapshot = page.snapshot().unwrap();
+    let found = (0..snapshot.layout.layout.tree.nodes.len() as u32).find_map(|at| snapshot.layout.text_path(at)).map(|(path, _)| path.clone());
+    let expected = TextPath { rect: None, radius: 0., offset: 0., speed: 10_000., inset: 0., is_centered: true, copies: 8, tracking: 0. };
+    assert_eq!(found, Some(expected));
 }
 
 #[test]
@@ -5930,6 +5945,96 @@ ZStack {
 }
 
 #[test]
+fn a_glass_wave_out_of_sight_asks_for_no_frames_and_a_new_one_starts_over() {
+    use loom_runtime::{
+        model::SlotId,
+        page::{Page, Surface},
+        session::{Event, Input},
+    };
+    let look = |body: &str| {
+        let bytes = compiled(&format!("state on = true\n{body}"));
+        let start = Surface { viewport: Size { width: 100., height: 100. }, ..Surface::default() };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], start, &mut Room).unwrap();
+        [(0., true), (0.05, true), (0.1, true), (0.15, false), (0.2, false), (0.25, true)].map(|(now, on)| {
+            let events = [Event::Set(SlotId(0), Input::Bool(on))];
+            let snap = page.step(&events, &[], Surface { now, ..start }, &mut Room).unwrap();
+            let Some(scene) = snap.display.drawing() else { return (None, false) };
+            let shape = scene.commands.iter().find_map(|c| scene.wave(c.instance))
+                .map(|wave| wave.crests.iter().map(|crest| format!("{:?}", crest.arcs)).collect::<Vec<_>>());
+            (shape, scene.wake.is_some())
+        })
+    };
+    let wave = "GlassWave(level: 0.5, seed: 5).frame(width: 80, height: 70)";
+    let gone = look(&format!("ZStack {{ if on {{ {wave} }} }}.frame(width: 100, height: 100)"));
+    assert_eq!(gone.each_ref().map(|(shape, wakes)| (shape.is_some(), *wakes)), [(true, true), (true, true), (true, true), (false, false), (false, false), (true, true)]);
+    assert_ne!(gone[0].0, gone[2].0);
+    assert_eq!(gone[5].0, gone[0].0);
+
+    let clear = format!("ZStack {{ {wave}.opacity(on ? 1 : 0) }}.frame(width: 100, height: 100)");
+    let below = format!("ScrollView {{ VStack(spacing: 0) {{ Rect().frame(width: 10, height: on ? 1 : 900) {wave} }} }}.frame(width: 100, height: 100)");
+    for source in [clear, below] {
+        let seen = look(&source);
+        assert_eq!(seen.each_ref().map(|(_, wakes)| *wakes), [true, true, true, false, false, true], "{source}");
+        assert_ne!(seen[5].0, seen[0].0, "a wave that was only out of sight goes on from its shape");
+    }
+    let empty = look("ZStack { GlassWave(level: 0.5, seed: 5).frame(width: 0, height: 70) }.frame(width: 100, height: 100)");
+    assert!(empty.iter().all(|(_, wakes)| !wakes));
+}
+
+#[test]
+fn a_glass_wave_asks_for_frames_only_while_it_moves_or_changes_color() {
+    use loom_runtime::{
+        model::SlotId,
+        page::{Page, Surface},
+        session::{Event, Input},
+    };
+    const RED: [f64; 4] = [1., 0., 0., 1.];
+    const BLUE: [f64; 4] = [0., 0., 1., 1.];
+    let calm = Surface { reduces_motion: true, ..Surface::default() };
+    let run = |arguments: &str, surface: Surface, times: &[f64]| {
+        let source = format!(r##"
+state on = true
+ZStack {{ GlassWave(level: 0.5, seed: 5, {arguments}).color("#00f").frame(width: 80, height: 70) }}.frame(width: 100, height: 100)
+"##);
+        let bytes = compiled(&source);
+        let start = Surface { viewport: Size { width: 100., height: 100. }, ..surface };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], start, &mut Room).unwrap();
+        let mut seen = Vec::new();
+        for (i, &now) in times.iter().enumerate() {
+            let events = [Event::Set(SlotId(0), Input::Bool(false))];
+            let events = if i == 1 { &events[..] } else { &[] };
+            let snap = page.step(events, &[], Surface { now, ..start }, &mut Room).unwrap();
+            let scene = snap.display.drawing().unwrap();
+            let wave = scene.commands.iter().find_map(|c| scene.wave(c.instance));
+            seen.push((wave.map(|wave| wave.colors), scene.wake.is_some()));
+        }
+        seen
+    };
+    let moves = |arguments: &str, surface: Surface| run(arguments, surface, &[0.])[0].1;
+    assert!(moves("", Surface::default()));
+    assert!(!moves("", calm));
+    assert!(!moves("flat: true", Surface::default()));
+    assert!(!moves("animated: false", Surface::default()));
+
+    let colors = |list: &str| run(&format!("animated: false, {list}"), Surface::default(), &[0.])[0].0;
+    assert_eq!(colors("colors: [\"#f00\", \"#00f\"]"), Some([RED, BLUE]));
+    assert_eq!(colors("colors: [\"#f00\"]"), Some([RED; 2]));
+    assert_eq!(colors("rest: 30"), Some([BLUE; 2]));
+
+    let steps: Vec<_> = (0..10).map(|i| f64::from(i) * 0.05).collect();
+    let disc = run("disc: 40, animated: on", Surface::default(), &steps);
+    assert_eq!([disc[0].1, disc[1].1, disc[9].1], [true, true, false], "a resting disc needs no frames");
+
+    let recolored = r##"animated: false, colors: [on ? "#f00" : "#00f"]"##;
+    let fade = run(recolored, Surface::default(), &steps);
+    assert_eq!(fade[1], (Some([RED; 2]), true));
+    let half = fade[4].0.unwrap()[0];
+    assert!((half[0] - 0.5).abs() < 1e-9 && fade[4].1, "{half:?}");
+    assert_eq!(fade[8], (Some([BLUE; 2]), false));
+    assert_eq!(run(recolored, calm, &steps)[1], (Some([BLUE; 2]), false), "a colour changes at once under Reduce Motion");
+}
+
+#[test]
 fn a_wave_goes_on_only_with_its_own_exit_and_outside_of_layers() {
     use loom_runtime::{
         model::SlotId,
@@ -6659,6 +6764,30 @@ fn only_a_symbol_with_its_own_style_names_a_fallback() {
         let session = page.snapshot().unwrap().session;
         let symbol = session.properties().iter().find(|p| p.key == 270).map_or(Value::Null, |p| p.value);
         assert_eq!(loom_render::page_font::symbol_fallback(session.values(), symbol), fallback);
+    }
+}
+
+#[test]
+fn a_symbol_keeps_its_size_inside_its_limits_and_drops_empty_names() {
+    use loom_render::page_font::{symbol, symbol_fallback};
+    use loom_runtime::{model::Value, page::{Page, Surface}};
+    let source = |size: &str, weight: &str, fallback: &str| {
+        format!("state look = [\"size\": {size}, \"weight\": \"{weight}\", \"fallback\": \"{fallback}\"]\nText(look.fallback)")
+    };
+    for (source, style, fallback) in [
+        ("state look = \"invalid\"\nText(look)".to_owned(), None, None),
+        (source("5000.0", "", "arrow.right"), Some((1024., None)), Some("arrow.right")),
+        (source("-12.0", "semibold", ""), Some((0., Some(600.))), Some("")),
+        (source("16.0", "", "fallback.icon"), Some((16., None)), Some("fallback.icon")),
+        ("state look = [\"size\": 16.0]\nText(str(look.size))".to_owned(), Some((16., None)), Some("")),
+        ("state look = [\"weight\": \"bold\"]\nText(look.weight)".to_owned(), Some((0., Some(700.))), Some("")),
+    ] {
+        let bytes = compiled(&source);
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], Surface::default(), &mut Room).unwrap();
+        let session = page.snapshot().unwrap().session;
+        let look: Value = session.state()[0];
+        assert_eq!(symbol(session.values(), look), style, "{source}");
+        assert_eq!(symbol_fallback(session.values(), look), fallback, "{source}");
     }
 }
 
@@ -10092,9 +10221,10 @@ fn keyframes_of_a_corner_a_line_and_a_shadow_go_on_while_their_view_leaves() {
     for (part, radius, trim, shade) in [
         (format!("{card}.keyframes(cornerRadius: [0, 8], "), Some([5., 6.]), None, None),
         (format!("{card}.keyframes(shadowOpacity: [0, 1], "), None, None, Some(1.2)),
-        (format!("{line}.keyframes(strokeEnd: [0, 1], "), None, Some(([0.1, 0.75], 0.)), None),
-        (format!("{line}.keyframes(strokeStart: [0, 0.5], strokeEnd: [0.5, 1], "), None, Some(([0.375, 0.875], 0.)), None),
-        (format!("{line}.keyframes(lineDashPhase: [0, 8], "), None, Some(([0.1, 0.5], 6.)), None),
+        (format!("{line}.keyframes(strokeEnd: [0, 1], "), None, Some(([0.1, 0.75], 0., None)), None),
+        (format!("{line}.keyframes(strokeStart: [0, 0.5], strokeEnd: [0.5, 1], "), None, Some(([0.375, 0.875], 0., None)), None),
+        (format!("{line}.keyframes(lineDashPhase: [0, 8], "), None, Some(([0.1, 0.5], 6., None)), None),
+        (format!("{line}.keyframes(lineWidth: [1, 9], strokeEnd: [0, 1], lineDashPhase: [0, 8], "), None, Some(([0.1, 0.75], 6., Some(7.))), None),
     ] {
         leaving(&format!("ZStack {{ {part}duration: 2, repeat: true, curve: \"linear\") }}.frame(width: 100, height: 60)"), Default::default(), |scene| {
             let (slides, since) = (&scene.exits.slides, scene.exits.time);
@@ -10103,6 +10233,80 @@ fn keyframes_of_a_corner_a_line_and_a_shadow_go_on_while_their_view_leaves() {
             assert_eq!(slid.radii.map(|radii| radii.map(|corners| corners[0])), Some(radius.unwrap_or([0.; 2])), "{part}");
             assert_eq!((slides.line(at, 1.5), slides.shade(at, since, 1.5), slides.has_lines()), (trim, shade, trim.is_some()), "{part}");
         });
+    }
+}
+
+#[test]
+fn the_width_of_a_leaving_line_returns_to_its_border_when_the_keyframes_end() {
+    let line = "Path(\"M0 5H20\").contentMode(\"original\").border(\"#0000ff\", 2).frame(width: 20, height: 10)";
+    let keys = "lineWidth: [6, 0, 6], times: [0, 0.75, 1], duration: 2, curve: \"linear\"";
+    leaving(&format!("ZStack {{ {line}.keyframes({keys}) }}.frame(width: 100, height: 60)"), Default::default(), |scene| {
+        let slides = &scene.exits.slides;
+        assert!(slides.has_lines());
+        let (part, _) = slides.places(scene.exits.sources[0].slides.clone()).next().unwrap();
+        for (now, width) in [(1.25, 1.), (1.5, 0.), (1.75, 3.), (2.1, 2.)] {
+            assert_eq!(slides.line(part, now), Some(([0., 1.], 0., Some(width))), "{now}");
+        }
+    });
+}
+
+#[test]
+fn a_line_can_grow_from_zero_after_its_parent_leaves() {
+    use loom_runtime::display::Step;
+    let path = r##"Path("M0 5H20").border("#0000ff", 2).frame(width: 20, height: 10)"##;
+    let keys = r#"lineWidth: [0, 0, 4], times: [0, 0.75, 1], duration: 2, curve: "linear""#;
+    leaving(&format!("ZStack {{ {path}.keyframes({keys}) }}"), Default::default(), |scene| {
+        let slides = &scene.exits.slides;
+        let (part, at) = slides.places(scene.exits.sources[0].slides.clone()).next().unwrap();
+        let Step::Path { stroke: Some(stroke), .. } = scene.commands[at].step else { panic!("missing stroke") };
+        assert_eq!(stroke.width, 0.);
+        assert_eq!(slides.line(part, 1.75), Some(([0., 1.], 0., Some(2.))));
+    });
+}
+
+#[test]
+fn a_stroke_keeps_changing_its_path_while_its_parent_leaves() {
+    let path = r##"Path("M0 3H20").contentMode("original").border("#ffffff", 2).frame(width: 40, height: 20)"##;
+    let keys = r#"path: ["M2 5H18", "M2 13H34"], duration: 2, curve: "linear""#;
+    leaving(&format!("ZStack {{ {path}.keyframes({keys}) }}"), Default::default(), |scene| {
+        let slides = &scene.exits.slides;
+        assert!(slides.has_lines());
+        let (part, _) = slides.places(scene.exits.sources[0].slides.clone()).next().unwrap();
+        assert!(slides.line(part, 1.5).is_some());
+        let points = |now| slides.line_path(part, now).unwrap().into_owned().points;
+        assert_eq!(points(1.25), [[2., 10.], [28., 10.]]);
+        assert_eq!(points(1.5), [[2., 11.], [30., 11.]]);
+        assert_eq!(points(2.1), [[0., 3.], [20., 3.]]);
+    });
+}
+
+#[test]
+fn a_delayed_discrete_path_keeps_time_with_the_rest_of_its_stroke() {
+    let path = r##"Path("M0 3H20").border("#ffffff", 2).dash([4, 3]).frame(width: 40, height: 20)"##;
+    let keys = r#"path: ["M2 5H18", "M2 15Q20 3 38 15"], strokeEnd: [0.5, 1], lineDashPhase: [0, 8], delay: 1.5, duration: 1, curve: "linear""#;
+    leaving(&format!("ZStack {{ {path}.keyframes({keys}) }}"), Default::default(), |scene| {
+        let slides = &scene.exits.slides;
+        let (part, _) = slides.places(scene.exits.sources[0].slides.clone()).next().unwrap();
+        let points = |now| slides.line_path(part, now).unwrap().into_owned().points;
+        assert_eq!(points(1.25), [[2., 5.], [18., 5.]]);
+        assert_eq!(points(2.25), [[2., 15.], [20., 3.], [38., 15.]]);
+        let (trim, phase, ..) = slides.line(part, 2.25).unwrap();
+        assert_eq!((trim, phase), ([0., 0.875], 6.));
+        assert_eq!(points(2.75), [[0., 3.], [20., 3.]]);
+    });
+}
+
+#[test]
+fn only_a_running_path_with_a_stroke_needs_line_geometry_on_exit() {
+    let path = r#"Path("M0 3H20").frame(width: 40, height: 20)"#;
+    let stroke = r##".border("#ffffff", 2)"##;
+    for (look, keys) in [
+        (stroke, "duration: 1)"),
+        (stroke, "duration: 2).scrub(by: 0.5)"),
+        (r##".fill("#ffffff")"##, "x: [0, 10], duration: 2)"),
+    ] {
+        let view = format!(r#"ZStack {{ {path}{look}.keyframes(path: ["M2 5H18", "M2 13H34"], {keys} }}"#);
+        leaving(&view, Default::default(), |scene| assert!(!scene.exits.slides.has_lines(), "{view}"));
     }
 }
 
@@ -10391,6 +10595,29 @@ FireTimer(deadline: deadline, timeout: 10.0, sparksWhilePaused: sparks)
     assert_eq!(paths, 1);
     assert!(!page.motion_schedule().0);
     assert!(page.motion_schedule().1.is_infinite());
+}
+
+#[test]
+fn a_text_finds_the_view_around_it_that_hears_its_actions() {
+    use loom_runtime::page::{Page, Surface};
+    let bytes = compiled(
+        r#"
+state heard = 0
+VStack {
+    VStack { VStack { Text("leaf").id("leaf") } }.onTextAction { heard = heard + 1 }.id("root")
+    Text("other").id("other")
+}
+"#,
+    );
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], Surface::default(), &mut Room).unwrap();
+    let [root, leaf, other] = ["root", "leaf", "other"].map(|id| {
+        let instance = page.named_instance(id).unwrap();
+        page.session().instances()[instance as usize].identity
+    });
+    let found = page.text_action_handler(leaf).unwrap().unwrap();
+    assert_eq!(found.owner, root);
+    assert_eq!(page.text_action_handler(root).unwrap(), Some(found));
+    assert_eq!(page.text_action_handler(other).unwrap(), None);
 }
 
 #[test]
@@ -13367,6 +13594,33 @@ ZStack(align: .topLeading) {
 }
 
 #[test]
+fn the_corners_of_a_keyframe_mask_follow_the_mask_before_the_view() {
+    use loom_runtime::{
+        display::{Effect, Step},
+        page::{Page, Surface},
+    };
+    let smooth = |mask: &str, view: &str, now: f64| {
+        let bytes = compiled(&format!(
+            "Rect().fill(\"#ff0000\").frame(width: 100, height: 60).cornerRadius(8, curve: \"{view}\").keyframes(maskWidth: [1, 2], maskRadius: [0.5, 1]{mask}, duration: 1, curve: \"linear\")"
+        ));
+        let surface = Surface { viewport: Size { width: 100., height: 60. }, ..Surface::default() };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+        let shot = page.step(&[], &[], Surface { now, ..surface }, &mut Room).unwrap();
+        let scene = shot.display.drawing().unwrap();
+        let found = scene.commands.iter().find_map(|command| match &command.step {
+            Step::Group { effect: Effect::Clip(shell), .. } if shell.frame.width <= 2. => Some(shell.smooth),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    for (mask, expected) in [("", [false, true]), (", maskCurve: \"circular\"", [false; 2]), (", maskCurve: \"continuous\"", [true; 2])] {
+        for now in [0.5, 2.] {
+            assert_eq!(["circular", "continuous"].map(|view| smooth(mask, view, now)), expected, "{mask} {now}");
+        }
+    }
+}
+
+#[test]
 fn keyframe_inverted_continuous_round_mask_draws_smooth_cutout_without_missing_operands() {
     use loom_render::{list::Surface as PaintSurface, scene_drawing::SceneDrawing};
     use loom_runtime::{
@@ -13450,6 +13704,38 @@ Rect()
         .filter(|(a, b)| a != b)
         .count();
     assert!(diff > 0);
+}
+
+#[test]
+fn a_keyframe_mask_far_larger_than_its_view_keeps_its_size_and_place() {
+    use loom_render::{list::Surface as PaintSurface, scene_drawing::SceneDrawing};
+    use loom_runtime::page::{Page, Surface};
+    let viewport = Size { width: 100., height: 60. };
+    let shown = |width: &str, x: &str, inverted: bool, now: f64| {
+        let bytes = compiled(&format!(
+            "Rect().fill(\"#ff0000\").frame(width: 100, height: 60).keyframes(maskWidth: {width}, maskX: {x}, maskInvert: {inverted}, duration: 1, curve: \"linear\")"
+        ));
+        let surface = Surface { viewport, ..Surface::default() };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+        let shot = page.step(&[], &[], Surface { now, ..surface }, &mut Room).unwrap();
+        let scene = shot.display.drawing().unwrap();
+        assert!(scene.missing.is_empty());
+        let drawing = SceneDrawing::new(scene, Frame { x: 0., y: 0., width: 100., height: 60. }, &(), shot.display).unwrap();
+        let paint = PaintSurface { width: 100., height: 60., scale: 1., effects: true };
+        let layer = loom_render::software::paint(paint, drawing.list(), &drawing.content).unwrap();
+        layer.bgra().chunks_exact(4).filter(|pixel| pixel[3] == 255).count()
+    };
+    let huge = "[pow(10, 300), pow(10, 300)]";
+    for now in [0.5, 2.] {
+        for (width, x) in [("[2000000, 2000000]", "[750000, 750000]"), (huge, "[0, 0]")] {
+            assert_eq!(shown(width, x, false, now), 6000, "{width} {now}");
+            assert_eq!(shown(width, x, true, now), 0, "{width} {now}");
+        }
+    }
+    for (width, x) in [("[20, 20]", huge), ("[20, pow(10, 308) * 10]", "[0, pow(10, 300)]")] {
+        assert_eq!(shown(width, x, false, 2.), 0, "{width}");
+        assert_eq!(shown(width, x, true, 2.), 6000, "{width}");
+    }
 }
 
 #[test]

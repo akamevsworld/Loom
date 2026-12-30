@@ -916,8 +916,7 @@ final class CardTests: DocumentsCase {
                 }
                 XCTAssertEqual(documents.map(\.holdsKeyboard), [owner == 0, owner == 1], meta)
             }
-            let session = try XCTUnwrap(documents[owner].painter.field?.session)
-            Desktop.screen?.edit(0, session: session, range: nil, text: "abc", selected: nil)
+            typeText(0, session: try XCTUnwrap(documents[owner].editorSession), text: "abc")
             draw()
             XCTAssertEqual(documents.map { $0.runtime.value(of: "text") }, owner == 0 ? [.string("abc"), .string("")] : [.string(""), .string("abc")], meta)
             XCTAssertTrue(Desktop.close())
@@ -948,7 +947,7 @@ final class CardTests: DocumentsCase {
             var entered = false
             for x in stride(from: time.minX + 2, to: time.maxX, by: 6) {
                 click(CGPoint(x: x, y: time.midY))
-                entered = entered || documents[1].painter.timeEntry != nil
+                entered = entered || documents[1].rustFieldElement?.kind == .timePicker
                 XCTAssertEqual(documents[0].holdsKeyboard, owner == 0)
             }
             XCTAssertEqual(entered, owner == 1)
@@ -961,12 +960,12 @@ final class CardTests: DocumentsCase {
             let document = try XCTUnwrap(accepts ? top : page)
             XCTAssertTrue(document.focus(on: accepts ? "own" : "text"))
             draw()
-            Desktop.screen?.edit(1, session: try XCTUnwrap(document.painter.field?.session), range: nil, text: "abc", selected: nil)
+            typeText(1, session: try XCTUnwrap(document.editorSession), text: "abc")
             draw()
-            XCTAssertNotNil(document.painter.field?.edit.marked)
+            XCTAssertTrue(document.isComposingText)
             try press("escape")
             XCTAssertNotNil(Desktop.card)
-            XCTAssertNil(document.painter.field?.edit.marked)
+            XCTAssertFalse(document.isComposingText)
             XCTAssertEqual(document.runtime.value(of: "text"), .string(""))
             try press("escape")
             XCTAssertNil(Desktop.card)

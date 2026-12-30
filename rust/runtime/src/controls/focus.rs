@@ -151,7 +151,11 @@ fn intersection(a: Frame, b: Frame) -> Option<Frame> {
 
 impl Scene<'_> {
     pub(crate) fn control_under(&self, point: Point) -> Option<u32> {
-        pressed(&mut HitWalk::default(), self, point).map(|hit| hit.instance)
+        self.control_hit(point).map(|hit| hit.instance)
+    }
+
+    pub(crate) fn control_hit(&self, point: Point) -> Option<super::hit::Hit> {
+        pressed(&mut HitWalk::default(), self, point)
     }
 
     pub(crate) fn opens_field(&self, instances: &[Instance], id: u32) -> bool {
@@ -227,7 +231,7 @@ impl Scene<'_> {
         let mut top = id;
         loop {
             let node = self.tree.nodes.get(top as usize)?;
-            if node.hidden {
+            if node.hidden || node.invisible {
                 return None;
             }
             if top == self.root {

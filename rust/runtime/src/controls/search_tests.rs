@@ -173,6 +173,22 @@ fn release_follows_the_press_and_focus() {
 }
 
 #[test]
+fn a_press_on_the_clear_button_is_a_release_that_would_cancel() {
+    for bits in 0..64u8 {
+        let on = |bit: u8| bits >> bit & 1 == 1;
+        let search = Search { focused: on(0), text: on(1), tokens: on(2), loading: on(3), clear_hidden: on(4), bare: on(5) };
+        let layout = Layout { bare_insets: on(5).then_some((20., 50.)), ..layout() };
+        for x in -4..=304 {
+            for y in -4..=34 {
+                let point = Point { x: f64::from(x), y: f64::from(y) };
+                let cancels = search.clear() && search.release(point, true, true, layout, 2.) == Release::Cancel;
+                assert_eq!(cancels, search.presses_clear(point, layout, 2.), "{search:?} at {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn only_a_leading_blank_or_newline_is_rejected() {
     for text in ["\n", " ", "\u{a0}\t"] {
         assert!(!accepts(Some(text), 0..0, true));
@@ -359,4 +375,11 @@ fn editor_respects_responder_tokens_and_detachment() {
     }
     assert_eq!(text.editor_action("cancel", true), Clear);
     assert_eq!(tokens.editor_action("cancel", true), Dismiss);
+}
+
+#[test]
+fn only_the_arrow_commands_move_the_caret_visually() {
+    assert_eq!(CaretMove::step("moveLeftAndModifySelection:"), Some((false, true)));
+    assert_eq!(CaretMove::step("moveRight:"), Some((true, false)));
+    assert_eq!(CaretMove::step("moveWordRight:"), None);
 }

@@ -237,6 +237,85 @@ fn hover_describes_the_name_under_the_pointer() {
 }
 
 #[test]
+fn source_and_await_targets_use_the_import_even_with_a_value_of_the_same_name() {
+    let mut client = Client::new(Host::default());
+    for (source, expected) in [
+        (
+            "state time = 0 from time.‸",
+            "tick(intervalMs: ) now() frame()",
+        ),
+        ("state time = 0 from time.no‸w()\nText(str(time))", "now"),
+        (
+            "state time: double = max(0, 0)\r\nfrom /* 🙂 */ time.no‸",
+            "now()",
+        ),
+        ("state time = 0\non load() { await time.‸ }", "sleep(ms: )"),
+        (
+            "on load(time) { await(timeout: max(1, 2)) time.sl‸eep(20) }",
+            "sleep",
+        ),
+        (
+            "on load() { let time = 0 await /* note */ time.sl‸ }",
+            "sleep(ms: )",
+        ),
+    ] {
+        assert_eq!(
+            client.inserted(&format!("import time\n{source}")),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn expressions_inside_source_and_await_calls_still_complete_the_value() {
+    let mut client = Client::new(Host::default());
+    for source in [
+        "state now = 0 from time.tick(str(time.up‸))",
+        "on load() { await time.sleep(str(time.up‸)) }",
+        "on load() { await(timeout: time.up‸) time.sleep(20) }",
+        "on load() { let x = box.await\n time.up‸ }",
+        "state value = box.from\n time.up‸",
+        "state text = \" from \" + time.up‸",
+        r#"state value = 0 from "\(time.up‸)""#,
+        r#"on load() { await "\(time.up‸)" }"#,
+        "Text(time.up‸)",
+    ] {
+        let text = format!("import time\nstate time = 0\n{source}");
+        assert!(client.inserted(&text).starts_with("upper"), "{source}");
+    }
+    let typed = "import time\ntype Clock { hours: int }\nstate time: Clock = [\"hours\": 1]";
+    assert_eq!(client.inserted(&format!("{typed}\nText(time.‸)")), "hours");
+}
+
+#[test]
+fn a_matching_value_never_grants_library_access() {
+    let manifest = r#"{"name":"store","functions":[
+        {"name":"store.read","kind":"source","access":"app"},
+        {"name":"store.write","kind":"async","access":"app"}]}"#;
+    let mut client = Client::new(Host {
+        manifests: vec![value(manifest)],
+        ..Host::default()
+    });
+    client
+        .0
+        .environment
+        .libraries
+        .declare(loom_compiler::libraries::Library::from_json(manifest).unwrap());
+    for (source, expected) in [
+        ("state store = nil from store.rea‸", "read()"),
+        ("on load(store) { await store.wri‸ }", "write()"),
+    ] {
+        client.0.environment.trust = loom_compiler::Trust::App;
+        assert!(!client.inserted(source).contains(expected));
+        let text = format!("import store\n{source}");
+        assert_eq!(client.inserted(&text), expected);
+        client.0.environment.trust = loom_compiler::Trust::User;
+        assert_eq!(client.inserted(&text), "");
+    }
+}
+
+#[test]
 fn argument_help_keeps_the_spelling_of_equivalent_local_names() {
     let mut client = Client::new(Host::default());
     for (name, usage) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
@@ -568,6 +647,48 @@ fn a_local_does_not_hide_its_initializer() {
 }
 
 #[test]
+fn completions_offer_locals_after_the_initializer_and_before_the_next_token() {
+    let mut client = Client::new(Host::default());
+    let mut offers_local = |source| {
+        let list = client.at_mark("completion", source);
+        let items = list.field("items").as_list().unwrap();
+        let Some(item) = items
+            .iter()
+            .find(|item| item.string("label") == Some("clock"))
+        else {
+            return false;
+        };
+        let resolved = client.ask("completionItem/resolve", &encode(item));
+        let text = resolved.field("documentation").string("value").unwrap();
+        text.lines().nth(1) == Some("let clock")
+    };
+    for source in [
+        "Text(\"a\").onTap { let clock = after(1) { }‸\n clock.can",
+        "Text(\"a\").onTap { let clock = after(1) { }\n‸ clock.can",
+        "on load() { let clock = after(1) { ‸ } }",
+        "on load() { let clock = after(1) { ‸",
+        "on load() { var clock = 1\n    ‸\n    clock += 1 }",
+        "import ui\non load() { let clock = await ui.request(1)\n    ‸\n    emit(\"tick\", clock) }",
+        "VStack { let clock = n => n + 1\n    ‸\n    Text(str(clock(1))) }",
+        "VStack { let clock = str(\n    \"🙂\"\n)\r\n    ‸\r\n    Text(clock) }",
+        "component Card(clock: string) { VStack { let clock = clock\n    ‸\n    Text(clock) } }",
+    ] {
+        assert!(offers_local(source), "{source}");
+    }
+    for source in [
+        "on load() { let clock = after(‸1) { } }",
+        "on load() { let clock = 1 +\n    ‸2\n    emit(\"tick\", clock) }",
+        "on load() { let clock = 1 + ‸  }",
+        "on load() { if true { let clock = 1 }\n    ‸\n}",
+        "VStack { let clock = ‸  }",
+        "VStack { let clock = n => n + ‸1\n    Text(str(clock(1))) }",
+        "VStack { let clock = str(\n    ‸1\n)\n Text(clock) }",
+    ] {
+        assert!(!offers_local(source), "{source}");
+    }
+}
+
+#[test]
 fn local_completion_and_hover_use_the_same_binding() {
     let mut client = Client::new(Host::default());
     for (source, signature) in [
@@ -603,6 +724,10 @@ fn local_completion_and_hover_use_the_same_binding() {
         (
             "state grid = 1\non load() { var grid = gr‸id + 1 }",
             "state grid",
+        ),
+        (
+            "component Card(grid: string) { VStack { let grid = gr‸id; Text(grid) } }",
+            "let grid: string",
         ),
         (
             "component Card(grid: string) { VStack { let grid = 1; Text(gr‸id) } }",
@@ -682,4 +807,557 @@ fn the_arguments_of_a_soft_body_are_explained() {
     let answer = client.at_mark("hover", "Physics { Rect().body(.soft, com‸pressibility: 2) }");
     let text = answer.field("contents").string("value").unwrap();
     assert!(text.contains("Gas compliance"), "{text}");
+}
+
+#[test]
+fn prelude_types_and_enums_complete_and_hover_without_local_type_or_enum() {
+    let prelude = concat!(
+        "type Account { handle: string, verified: bool }\n",
+        "enum Filter { all, unread }\n",
+    );
+    let mut client = Client::new(Host {
+        prelude: Some(prelude.into()),
+        ..Host::default()
+    });
+    for (source, expected) in [
+        (
+            "state account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.‸)",
+            "handle verified",
+        ),
+        (
+            "state account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.ha‸)",
+            "handle",
+        ),
+        (
+            "state filter: Filter = .‸\nText(\"a\")",
+            "all unread",
+        ),
+        (
+            "state filter: Filter = .all\nText(filter == .‸ ? \"a\" : \"b\")",
+            "all unread",
+        ),
+        (
+            "state filter: Filter = .all\nText(Filter.‸)",
+            "all unread allCases",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        assert_eq!(client.inserted(source), expected, "{source}");
+    }
+    for (source, expected) in [
+        (
+            "state account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.ha‸ndle)",
+            "handle: string *field · Record Field*",
+        ),
+        (
+            "state filter: Filter = .un‸read\nText(\"a\")",
+            ".unread *enum · Enum*",
+        ),
+        (
+            "state filter: Filter = .all\nText(filter == .un‸read ? \"a\" : \"b\")",
+            ".unread *enum · Enum*",
+        ),
+        (
+            "state filter: Filter = .all\nText(Filter.un‸read)",
+            ".unread *enum · Enum*",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        assert_eq!(client.hover(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn module_imported_types_and_enums_complete_and_hover_without_local_type_or_enum() {
+    let models = concat!(
+        "type Account { handle: string, verified: bool }\n",
+        "enum Filter { all, unread }\n",
+    );
+    let environment = Environment {
+        modules: [("app:models".to_owned(), models.to_owned())].into(),
+        ..Environment::default()
+    };
+    let mut host_client = Client(Server::new(environment, Host::default()));
+    host_client.ask("initialize", "{}");
+    for (source, expected) in [
+        (
+            "import \"app:models\"\nstate account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.‸)",
+            "handle verified",
+        ),
+        (
+            "import \"app:models\"\nstate filter: Filter = .‸\nText(\"a\")",
+            "all unread",
+        ),
+        (
+            "import \"app:models\"\nstate filter: Filter = .all\nText(filter == .‸ ? \"a\" : \"b\")",
+            "all unread",
+        ),
+        (
+            "import \"app:models\"\nText(Filter.‸)",
+            "all unread allCases",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        assert_eq!(host_client.inserted(source), expected, "{source}");
+    }
+    for (source, expected) in [
+        (
+            "import \"app:models\"\nstate account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.ha‸ndle)",
+            "handle: string *field · Record Field*",
+        ),
+        (
+            "import \"app:models\"\nstate filter: Filter = .un‸read\nText(\"a\")",
+            ".unread *enum · Enum*",
+        ),
+        (
+            "import \"app:models\"\nText(Filter.un‸read)",
+            ".unread *enum · Enum*",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        assert_eq!(host_client.hover(source), expected, "{source}");
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "loom-completion-mod-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("models.loom"), models).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let screen = dir.join("screen.loom");
+    let uri = format!("file://{}", screen.to_str().unwrap());
+    let mut file_client = Client::new(Host::default());
+    let at_file = |client: &mut Client, method: &str, source: &str| {
+        let (before, after) = source.split_once('‸').unwrap();
+        let line = before.rsplit('\n').next().unwrap();
+        let text = quote(&format!("{before}{after}"));
+        let document = format!(
+            r#"{{"textDocument":{{"uri":{},"text":{text}}}}}"#,
+            quote(&uri)
+        );
+        client.message("", "textDocument/didOpen", &document);
+        let (row, column) = (before.matches('\n').count(), line.encode_utf16().count());
+        let place = format!(r#"{{"line":{row},"character":{column}}}"#);
+        let params = format!(
+            r#"{{"textDocument":{{"uri":{}}},"position":{place}}}"#,
+            quote(&uri)
+        );
+        client.ask(&format!("textDocument/{method}"), &params)
+    };
+    for (source, expected) in [
+        (
+            "import \"./models.loom\"\nstate account: Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.‸)",
+            "handle verified",
+        ),
+        (
+            "import \"./models.loom\"\nstate filter: Filter = .‸\nText(\"a\")",
+            "all unread",
+        ),
+        (
+            "import models from \"./models.loom\"\nstate account: models.Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.‸)",
+            "handle verified",
+        ),
+        (
+            "import models from \"./models.loom\"\nstate filter: models.Filter = .all\nText(filter == .‸ ? \"a\" : \"b\")",
+            "all unread",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        let answer = at_file(&mut file_client, "completion", source);
+        let items = answer.field("items").as_list().unwrap().iter().take(5);
+        let texts: Vec<_> = items
+            .map(|i| i.field("textEdit").string("newText").unwrap())
+            .collect();
+        assert_eq!(texts.join(" "), expected, "{source}");
+    }
+    for (source, expected) in [
+        (
+            "import models from \"./models.loom\"\nstate account: models.Account = [\"handle\": \"ada\", \"verified\": true]\nText(account.ha‸ndle)",
+            "handle: string *field · Record Field*",
+        ),
+        (
+            "import models from \"./models.loom\"\nstate filter: models.Filter = .all\nText(filter == .un‸read ? \"a\" : \"b\")",
+            ".unread *enum · Enum*",
+        ),
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        let answer = at_file(&mut file_client, "hover", source);
+        let text = answer.field("contents").string("value").unwrap_or_default();
+        let text = text.replace("```loom\n", "").replace("\n```\n\n", " ");
+        assert_eq!(text.lines().next().unwrap_or_default(), expected, "{source}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn annotation_only_builtin_date_completes_and_hovers_without_type_or_enum_text() {
+    let mut client = Client::new(Host::default());
+    for source in [
+        "state d: date? = dateParse(\"2026-01-01\")\nText(d.se‸)",
+        "state d: date? = dateParse(\"2026-01-01\")\nText(d?.se‸)",
+        "state d: date? = dateParse(\"2026-01-01\")\nText(d.‸)",
+    ] {
+        assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+        assert_eq!(client.inserted(source), "seconds", "{source}");
+    }
+    let state_hover = "state d: date? = dateParse(\"2026-01-01\")\nText(d.se‸conds)";
+    assert_eq!(client.hover(state_hover), "seconds: number *field · Record Field*");
+    for declaration in [
+        "state seed: int = 0",
+        "let seed: int = 0",
+        "var seed: int = 0",
+        "func read(d: date) = d",
+        "func one() -> int = 1",
+        "func identity<T>(a) = a",
+    ] {
+        let prefix = format!("{declaration}\nText(dateParse(\"2026-01-01\").se‸");
+        for suffix in [")", "", ")\nText(\""] {
+            let source = format!("{prefix}{suffix}");
+            assert!(!source.contains("type") && !source.contains("enum"), "{source}");
+            assert_eq!(client.inserted(&source), "seconds", "{source}");
+        }
+        let hover = format!("{declaration}\nText(dateParse(\"2026-01-01\").se‸conds)");
+        assert_eq!(client.hover(&hover), "seconds: number *field · Record Field*", "{hover}");
+    }
+}
+
+#[test]
+fn module_typed_constants_and_enums_complete_and_hover_without_mangled_names() {
+    let models = concat!(
+        "enum Filter { all, active }\n",
+        "type Config { title: string, current: Filter, filters: [Filter], opt: Filter? }\n",
+        "let cfg: Config = [\"title\": \"Hi\", \"current\": .active, \"filters\": [.all], \"opt\": nil]\n",
+        "let mode: Filter = .active\n",
+    );
+    let environment = Environment {
+        modules: [("app:models".to_owned(), models.to_owned())].into(),
+        ..Environment::default()
+    };
+    let mut client = Client(Server::new(environment, Host::default()));
+    client.ask("initialize", "{}");
+
+    for source in [
+        "import \"app:models\"\nText(cfg.‸)",
+        "import M from \"app:models\"\nText(M.cfg.‸)",
+    ] {
+        let list = client.at_mark("completion", source);
+        let mut pairs: Vec<_> = list
+            .field("items")
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item.string("label").unwrap().to_owned(),
+                    item.string("detail").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                ("current".to_owned(), "Filter".to_owned()),
+                ("filters".to_owned(), "[Filter]".to_owned()),
+                ("opt".to_owned(), "Filter?".to_owned()),
+                ("title".to_owned(), "string".to_owned()),
+            ],
+            "{source}"
+        );
+    }
+
+    for (source, expected) in [
+        (
+            "import \"app:models\"\nText(cfg.ti‸tle)",
+            "title: string *field · Record Field*",
+        ),
+        (
+            "import M from \"app:models\"\nText(M.cfg.ti‸tle)",
+            "title: string *field · Record Field*",
+        ),
+        (
+            "import \"app:models\"\nText(cfg.cur‸rent)",
+            "current: Filter *field · Record Field*",
+        ),
+        (
+            "import M from \"app:models\"\nText(M.cfg.cur‸rent)",
+            "current: Filter *field · Record Field*",
+        ),
+    ] {
+        assert_eq!(client.hover(source), expected, "{source}");
+        let full = client
+            .at_mark("hover", source)
+            .field("contents")
+            .string("value")
+            .unwrap()
+            .to_owned();
+        assert!(!full.contains('@'), "{source}: {full}");
+    }
+
+    for source in [
+        "import \"app:models\"\nText(mode == .‸ ? \"a\" : \"b\")",
+        "import M from \"app:models\"\nText(M.mode == .‸ ? \"a\" : \"b\")",
+        "import \"app:models\"\nText(cfg.current == .‸ ? \"a\" : \"b\")",
+        "import M from \"app:models\"\nText(M.cfg.current == .‸ ? \"a\" : \"b\")",
+    ] {
+        let list = client.at_mark("completion", source);
+        let items = list.field("items").as_list().unwrap();
+        let mut pairs: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.string("label").unwrap().to_owned(),
+                    item.string("detail").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                ("active".to_owned(), "Filter".to_owned()),
+                ("all".to_owned(), "Filter".to_owned()),
+            ],
+            "{source}"
+        );
+        for item in items {
+            let resolved = client.ask("completionItem/resolve", &encode(item));
+            let text = resolved.field("documentation").string("value").unwrap();
+            assert!(!text.contains('@'), "{source}: {text}");
+            assert!(text.contains("of Filter."), "{source}: {text}");
+        }
+    }
+
+    for source in [
+        "import \"app:models\"\nText(Filter.‸)",
+        "import M from \"app:models\"\nText(M.Filter.‸)",
+    ] {
+        let list = client.at_mark("completion", source);
+        let items = list.field("items").as_list().unwrap();
+        let mut pairs: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.string("label").unwrap().to_owned(),
+                    item.string("detail").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                ("active".to_owned(), "Filter".to_owned()),
+                ("all".to_owned(), "Filter".to_owned()),
+                ("allCases".to_owned(), "[Filter]".to_owned()),
+            ],
+            "{source}"
+        );
+        for item in items {
+            let resolved = client.ask("completionItem/resolve", &encode(item));
+            let text = resolved.field("documentation").string("value").unwrap();
+            assert!(!text.contains('@'), "{source}: {text}");
+            if item.string("label") == Some("allCases") {
+                assert!(text.contains("Case allCases of [Filter]."), "{source}: {text}");
+            } else {
+                assert!(text.contains("of Filter."), "{source}: {text}");
+            }
+        }
+    }
+
+    for (source, snippet) in [
+        ("import \"app:models\"\nText(Filter.ac‸tive)", "Case active of Filter."),
+        ("import M from \"app:models\"\nText(M.Filter.ac‸tive)", "Case active of Filter."),
+        ("import \"app:models\"\nText(Filter.all‸Cases)", "Case allCases of [Filter]."),
+        ("import M from \"app:models\"\nText(M.Filter.all‸Cases)", "Case allCases of [Filter]."),
+        ("import \"app:models\"\nText(mode == .ac‸tive ? \"a\" : \"b\")", "Case active of Filter."),
+        ("import M from \"app:models\"\nText(M.mode == .ac‸tive ? \"a\" : \"b\")", "Case active of Filter."),
+    ] {
+        let full = client
+            .at_mark("hover", source)
+            .field("contents")
+            .string("value")
+            .unwrap()
+            .to_owned();
+        assert!(!full.contains('@'), "{source}: {full}");
+        assert!(full.contains(snippet), "{source}: {full}");
+    }
+}
+
+#[test]
+fn module_types_enums_and_action_functions_complete_hover_and_show_signature_help() {
+    let module = concat!(
+        "type Account { handle: string, active: bool }\n",
+        "enum Filter { all, unread, named(string) }\n",
+        "component Badge(label: string) { Text(label) }\n",
+        "func formatTag(prefix: string, name: string) -> string = prefix + name\n",
+        "func notify(message: string, urgent: bool) { emit(\"notify\", message, urgent) }\n",
+        "async func refresh(id: int, force: bool) -> Account { return [\"handle\": str(id), \"active\": force] }\n",
+        "let defaultLimit: int = 20\n",
+    );
+    let environment = Environment {
+        modules: [("app:kit".to_owned(), module.to_owned())].into(),
+        ..Environment::default()
+    };
+    let mut client = Client(Server::new(environment, Host::default()));
+    client.ask("initialize", "{}");
+
+    for (source, expected) in [
+        ("import \"app:kit\"\nstate account: Acc‸", "Account"),
+        ("import \"app:kit\"\nstate filter: Fil‸", "Filter"),
+        ("import M from \"app:kit\"\nstate account: M.‸", "Account Filter"),
+        ("import M from \"app:kit\"\nstate account: M.Acc‸", "Account"),
+        ("import M from \"app:kit\"\nstate filter: M.Fil‸", "Filter"),
+        ("import M from \"app:kit\"\nfunc pick(f: M.Fi‸) -> M.Account = f", "Filter"),
+        ("import M from \"app:kit\"\nstate account: M‸", "M. number"),
+        ("import \"app:kit\"\non load() { await ref‸ }", "refresh(id: , force: )"),
+        ("import M from \"app:kit\"\non load() { await M.‸ }", "refresh(id: , force: )"),
+        ("import M from \"app:kit\"\non load() { await M.ref‸ }", "refresh(id: , force: )"),
+        ("import M from \"app:kit\"\non load() { await M‸ }", "M.refresh(id: , force: )"),
+        ("import \"app:kit\"\non load() { not‸ }", "notify(message: , urgent: )"),
+        ("import \"app:kit\"\non load() { defau‸ }", "defaultLimit"),
+        ("import \"app:kit\"\nText(Acc‸)", "Account"),
+        ("import \"app:kit\"\nText(Fil‸)", "Filter filter() filterEq() formatFileSize()"),
+        ("import M from \"app:kit\"\nText(M.Acc‸)", "Account"),
+        ("import M from \"app:kit\"\nText(M.Fil‸)", "Filter"),
+        ("import M from \"app:kit\"\non load() { M.not‸ }", "notify(message: , urgent: )"),
+        ("import M from \"app:kit\"\non load() { M.ref‸ }", "refresh(id: , force: )"),
+    ] {
+        assert_eq!(client.inserted(source), expected, "{source}");
+    }
+
+    assert!(!client.inserted("import \"app:kit\"\nText(not‸)").contains("notify"));
+    assert!(!client.inserted("import \"app:kit\"\nText(ref‸)").contains("refresh"));
+    assert!(!client.inserted("import \"app:kit\"\non load() { ref‸ }").contains("refresh"));
+    assert!(!client.inserted("import M from \"app:kit\"\nText(M.not‸)").contains("notify"));
+    assert!(!client.inserted("import M from \"app:kit\"\nText(M.ref‸)").contains("refresh"));
+    assert!(!client.inserted("import M from \"app:kit\"\non load() { M.Bad‸ }").contains("Badge"));
+    assert!(!client.inserted("import M from \"app:kit\"\non load() { await M.not‸ }").contains("notify"));
+
+    for (source, expected) in [
+        (
+            "import \"app:kit\"\nstate account: Acc‸ount = [:]",
+            "type Account { active: bool, handle: string } *type · Module · app:kit*",
+        ),
+        (
+            "import \"app:kit\"\nstate filter: Fil‸ter = .all",
+            "enum Filter { all, unread, named(string) } *type · Module · app:kit*",
+        ),
+        (
+            "import \"app:kit\"\non load() { not‸ify(\"hi\", true) }",
+            "notify(message: string, urgent: bool) *action · Module · app:kit*",
+        ),
+        (
+            "import \"app:kit\"\non load() { await ref‸resh(1, false) }",
+            "refresh(id: int, force: bool) -> Account *async · Module · app:kit*",
+        ),
+        (
+            "import M from \"app:kit\"\nstate account: M.Acc‸ount = [:]",
+            "type M.Account { active: bool, handle: string } *type · Module · app:kit*",
+        ),
+        (
+            "import M from \"app:kit\"\nstate filter: M.Fil‸ter = .all",
+            "enum M.Filter { all, unread, named(string) } *type · Module · app:kit*",
+        ),
+        (
+            "import M from \"app:kit\"\non load() { M.not‸ify(\"hi\", true) }",
+            "M.notify(message: string, urgent: bool) *action · Module · app:kit*",
+        ),
+        (
+            "import M from \"app:kit\"\non load() { await M.ref‸resh(1, false) }",
+            "M.refresh(id: int, force: bool) -> Account *async · Module · app:kit*",
+        ),
+    ] {
+        assert_eq!(client.hover(source), expected, "{source}");
+    }
+
+    for (source, expected) in [
+        (
+            "import \"app:kit\"\non load() { notify(\"hi\", ‸true) }",
+            "notify(message: string, urgent: bool) #1",
+        ),
+        (
+            "import \"app:kit\"\non load() { await refresh(1, ‸false) }",
+            "refresh(id: int, force: bool) -> Account #1",
+        ),
+        (
+            "import M from \"app:kit\"\non load() { M.notify(\"hi\", ‸true) }",
+            "M.notify(message: string, urgent: bool) #1",
+        ),
+        (
+            "import M from \"app:kit\"\non load() { await M.refresh(1, ‸false) }",
+            "M.refresh(id: int, force: bool) -> Account #1",
+        ),
+    ] {
+        assert_eq!(client.help(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn prelude_types_enums_functions_and_constants_complete_hover_and_show_signature_help() {
+    let prelude = concat!(
+        "type Account { handle: string, verified: bool }\n",
+        "enum Filter { all, unread, named(string) }\n",
+        "func formatBadge(count: int, compact: bool) -> string {\n",
+        "    let hiddenInsideFunc = \"secret\"\n",
+        "    return compact ? str(count) : hiddenInsideFunc\n",
+        "}\n",
+        "let defaultSpacing: int = 12\n",
+        "component Banner(title: string) {\n",
+        "    let hiddenInsideComponent = 1\n",
+        "    Text(title)\n",
+        "}\n",
+    );
+    let mut client = Client::new(Host {
+        name: "Notebook".into(),
+        prelude: Some(prelude.into()),
+        prelude_docs: "| Name | Use |\n|---|---|\n| `Account` | User account record. |\n| `formatBadge` | Formats a badge count. |".into(),
+        ..Host::default()
+    });
+
+    for (source, expected) in [
+        ("state account: Acc‸", "Account"),
+        ("state filter: Fil‸", "Filter"),
+        ("func pick(a: Acc‸) -> Filter = .all", "Account"),
+        ("func pick(a: Account) -> Fil‸", "Filter"),
+        ("Text(Acc‸)", "Account"),
+        ("Text(Fil‸)", "Filter filter() filterEq() formatFileSize()"),
+        ("Text(formatB‸)", "formatBadge()"),
+        ("Text(str(defaultSp‸))", "defaultSpacing"),
+        ("on load() { let x = formatB‸ }", "formatBadge()"),
+        ("on load() { let x = defaultSp‸ }", "defaultSpacing"),
+        ("on load() { let x = Fil‸ }", "Filter filter() filterEq() formatFileSize()"),
+    ] {
+        assert_eq!(client.inserted(source), expected, "{source}");
+    }
+
+    assert!(!client.inserted("Text(hiddenIn‸)").contains("hiddenInside"));
+
+    for (source, expected) in [
+        (
+            "state account: Acc‸ount = [:]",
+            "type Account { handle: string, verified: bool } *type · Prelude*",
+        ),
+        (
+            "state filter: Fil‸ter = .all",
+            "enum Filter { all, unread, named(string) } *type · Prelude*",
+        ),
+        (
+            "Text(formatB‸adge(3, true))",
+            "func formatBadge(count: int, compact: bool) -> string *pure · Prelude*",
+        ),
+        (
+            "Text(str(defaultSp‸acing))",
+            "let defaultSpacing: int *value · Prelude*",
+        ),
+    ] {
+        assert_eq!(client.hover(source), expected, "{source}");
+    }
+
+    assert_eq!(
+        client.help("Text(formatBadge(3, ‸true))"),
+        "func formatBadge(count: int, compact: bool) -> string #1"
+    );
 }

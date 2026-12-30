@@ -3,10 +3,6 @@ import Foundation
 import LoomCore
 
 extension Screen {
-    #if !LOOM_PORTABLE
-    var shownSize: CGSize { size }
-    #endif
-
     func sendMediaEvents() {
         for (e, event) in painter.mediaPlayers.takeEvents() { if let action = e.style.onChange { runtime.perform(action: action, on: e, arguments: [event]) } }
     }
@@ -55,7 +51,7 @@ extension Screen {
         window.perform {
             bell = nil
             if keepsTimers { return advanceTimers(to: timers.now) }
-            if isDrawn(with: root) { window.isOccluded ? redraw() : advanceTimers(to: timers.now) }
+            if isDrawn(with: root) { window.isOccluded ? redraw(261) : advanceTimers(to: timers.now) }
         }
     }
 }

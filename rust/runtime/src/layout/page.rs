@@ -106,6 +106,10 @@ impl PreviousHints {
         }
     }
 
+    fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Changes(changes) if changes.is_empty())
+    }
+
     fn take(&mut self) -> Vec<f64> {
         match std::mem::replace(self, Self::new()) {
             Self::Full(old) => old,
@@ -121,6 +125,16 @@ pub(crate) struct Learned {
     in_place: bool,
     revision: u64,
     version: u64,
+}
+
+impl Learned {
+    fn take_previous_heights(&mut self, before: usize, count: usize) -> Vec<f64> {
+        let wide = self.edit.is_some_and(|edit| !self.in_place && !edit.is_local(before, count));
+        if wide && !self.previous_heights.is_unchanged() {
+            self.previous_heights.refresh(&mut self.facts.heights.clone());
+        }
+        self.previous_heights.take()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -490,6 +504,7 @@ pub struct PageLayout {
     marked_stamp: u32,
     pub(crate) found_marks: crate::display::FoundMarks,
     pub(crate) raised_in_scrolls: Vec<(InstanceId, usize)>,
+    pub lifts_over_media: bool,
     pub(crate) watched: Map<u32, crate::display::Watched>,
     pub(crate) entrances: crate::display::Entrances,
     pub(crate) partings: crate::display::Partings,
@@ -699,6 +714,7 @@ impl Default for PageLayout {
             marked_stamp: 0,
             found_marks: Default::default(),
             raised_in_scrolls: Default::default(),
+            lifts_over_media: false,
             watched: Default::default(),
             entrances: Default::default(),
             partings: Default::default(),
@@ -1322,7 +1338,11 @@ impl PageLayout {
     }
 
     pub(crate) fn dusts_words(&self, e: u32) -> bool {
-        !self.native_loops && self.bound[e as usize].side & side::HIDDEN_WORDS != 0 && self.uncovered(e) < 1.
+        !self.native_loops && self.covers_words(e)
+    }
+
+    pub(crate) fn covers_words(&self, e: u32) -> bool {
+        self.bound[e as usize].side & side::HIDDEN_WORDS != 0 && self.uncovered(e) < 1.
     }
 
     pub(crate) fn words_past_last_line(&self, e: u32) -> bool {
@@ -1947,7 +1967,7 @@ impl PageLayout {
                     self.versions += 1;
                     self.relearned = true;
                     (known.in_place, known.version) = (in_place, self.versions);
-                    known.edit = if in_place { covering } else { edit };
+                    known.edit = if in_place || !known.facts.heights.is_empty() { covering } else { edit };
                 }
             }
             let learned = match known {
@@ -2234,6 +2254,12 @@ impl PageLayout {
         }
     }
 
+    pub(crate) fn forget_code(&mut self, id: InstanceId) {
+        self.codes.retain(|code| code.identity != id);
+        self.drafts.retain(|draft| !matches!(draft.field, DraftField::Private(field, _) if field == id));
+        self.redraw();
+    }
+
     fn release(&mut self) {
         if self.removed.is_empty() {
             return;
@@ -2242,11 +2268,11 @@ impl PageLayout {
             if let DraftField::Private(id, _) = draft.field
                 && self.removed.iter().any(|&e| self.bound[e as usize].identity == id)
             {
-                self.codes.retain(|code| code.identity != id);
                 return false;
             }
             true
         });
+        self.codes.retain(|code| !self.removed.iter().any(|&e| self.bound[e as usize].identity == code.identity));
         let has_effects = !self.effects.is_empty();
         let has_row_flights = !self.row_flights.is_empty();
         let has_segment_widths = !self.segment_widths.is_empty();
@@ -2817,7 +2843,8 @@ impl PageLayout {
         let e = self.elements[index];
         let tree = &mut self.layout.tree;
         let mut learned = self.facts.get_mut(&session.instances()[index].identity);
-        let previous = learned.as_mut().map(|l| l.previous_heights.take()).unwrap_or_default();
+        let before = if tree.is_lazy(e) { tree.rows(e).count() } else { 0 };
+        let previous = learned.as_mut().map(|l| l.take_previous_heights(before, count)).unwrap_or_default();
         let learned = learned.as_deref();
         let facts = learned.map(|learned| &learned.facts);
         let version = learned.map_or(0, |learned| learned.version);
@@ -3256,7 +3283,7 @@ impl PageLayout {
                 self.layout.tree.invalidate(element);
                 self.layout.tree.m(element).text_width = f32::NAN;
             }
-            let mut pass = super::engine::Pass { l: &mut self.layout, host: &mut measure };
+            let mut pass = super::engine::Pass::new(&mut self.layout, &mut measure);
             pass.place(element, Frame { x: p.x, y: p.y, width: proposal.width, height: proposal.height });
             proposal
         } else {
@@ -3515,6 +3542,35 @@ mod tests {
         page.paints[root as usize].opacity = 0.5;
         page.refresh(&session, 0).unwrap();
         assert!(page.movers.motions.contains_key(&root));
+    }
+
+    #[test]
+    fn a_code_leaves_with_its_field_and_can_be_forgotten_before() {
+        use crate::controls::code_entry::{CodeEntry, TypedCode};
+        let hex = include_str!("../../tests/fixtures/scene-naps-lent.txt").trim();
+        let bytes: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let session = Session::open(decode(&bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+        for removes in [true, false] {
+            let mut page = PageLayout::default();
+            page.sync(&session).unwrap();
+            let (gone, kept) = (page.identity(page.elements[1]), page.identity(page.elements[2]));
+            for identity in [gone, kept] {
+                page.codes.push(TypedCode { identity, entry: CodeEntry::default(), is_draft: true, is_focused: false });
+                page.drafts.push(Draft { field: DraftField::Private(identity, "pin".to_owned()), text: "12".to_owned() });
+            }
+            if removes {
+                page.removed.push(page.elements[1]);
+                page.release();
+            } else {
+                page.forget_code(gone);
+            }
+            assert!(page.codes.iter().map(|code| code.identity).eq([kept]));
+            assert!(page.drafts.iter().all(|draft| draft.field == DraftField::Private(kept, "pin".to_owned())));
+            assert_eq!(page.drafts.len(), 1);
+        }
     }
 
     #[test]

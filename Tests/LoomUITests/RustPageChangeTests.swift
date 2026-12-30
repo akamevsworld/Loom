@@ -166,7 +166,8 @@ final class RustPageChangeTests: XCTestCase {
             let (view, window) = try makeHostedView(Self.fixture("rust-hosted-key-fields"), state: [:], size: CGSize(width: 300, height: 100))
             let code = try XCTUnwrap(view.rustPage?.inputField(id: "code")?.renderObject as? CodeFieldLayer)
             code.focus(2); view.theme = .dark; window.setContentSize(CGSize(width: 380, height: 100)); view.updateNow(); flush(view)
-            XCTAssertTrue(code.isFocused); XCTAssertEqual(code.focusedCell, 2); XCTAssertNotNil(code.inkPlace)
+            XCTAssertTrue(code.isFocused); XCTAssertEqual(code.focusedCell, 2)
+            XCTAssertEqual(pieces(try XCTUnwrap(view.rustPage?.shownContent)).filter { $0.cornerRadius == 10 }.map(\.borderWidth), [0, 0, 1, 0, 0])
             XCTAssertNotNil((view.rustPage?.inputField(id: "time")?.renderObject as? TimePickerLayer)?.inkPlace)
             XCTAssertTrue(view.rustDeferredLayout); XCTAssertEqual(view.renderPasses, 0)
         }
@@ -1484,12 +1485,12 @@ final class RustPageChangeTests: XCTestCase {
         XCTAssertEqual(emitters.count, 1)
         let emitter = try XCTUnwrap(emitters.first), scroll = try XCTUnwrap(view.firstScroll())
         XCTAssertEqual(emitter.speed, 1); XCTAssertEqual(emitter.emitterCells?.count, 1)
-        scrollAndFlush(view, scroll, to: 10); XCTAssertEqual(emitter.speed, 1)
-        scrollAndFlush(view, scroll, to: 50); XCTAssertEqual(emitter.speed, 0)
-        scrollAndFlush(view, scroll, to: 0); XCTAssertEqual(emitter.speed, 1)
+        for (offset, speed) in [(10, 1), (50, 0), (0, 1)] { scrollAndFlush(view, scroll, to: CGFloat(offset)); XCTAssertEqual(emitter.speed, Float(speed)) }
+        let cover = CALayer(); cover.backgroundColor = NSColor.black.cgColor; emitter.superlayer?.addSublayer(cover)
+        for (pad, speed) in [(0, 1), (200, 0)] { cover.frame = emitter.frame.insetBy(dx: -CGFloat(pad), dy: -CGFloat(pad)); view.refreshParticlePlayback(); XCTAssertEqual(emitter.speed, Float(speed)) }
+        cover.removeFromSuperlayer(); view.refreshParticlePlayback(); XCTAssertEqual(emitter.speed, 1)
         view.isHidden = true; XCTAssertEqual(emitter.speed, 0); view.isHidden = false
-        view.effectBudget = .plugin
-        view.updateNow(); flush(view)
+        view.effectBudget = .plugin; view.updateNow(); flush(view)
         XCTAssertFalse(view.rustDeferredLayout)
     }
 
@@ -2079,6 +2080,17 @@ final class RustPageChangeTests: XCTestCase {
         XCTAssertTrue(shapes.contains { $0.superlayer != nil }); XCTAssertNotEqual(shapes.compactMap(\.path), paths)
     }
 
+    func testTheHostTurnsTheGlassOfAWaveOff() throws {
+        hold(LoomGlassWaves.enabled, { true }) { LoomGlassWaves.enabled = $0 }
+        for isOn in [true, false] {
+            LoomGlassWaves.enabled = { isOn }
+            let (view, _) = try makeHostedView("GlassWave(level: 1, rest: 32, seed: 5).frame(width: 200, height: 80)", state: [:], size: CGSize(width: 200, height: 80))
+            let layers = pieces(try XCTUnwrap(view.rustPage?.shownContent))
+            XCTAssertGreaterThan(layers.count, 1)
+            XCTAssertEqual(layers.contains { $0.compositingFilter as? String == "multiplyBlendMode" }, isOn && LoomGlassWaves.available, "\(isOn)")
+        }
+    }
+
     func testAPictureThatArrivesLaterIsShownWithoutTheSwiftRenderer() throws {
         try withTrialLog { url in
             let images = FakeImageSource(); images.synchronous = false
@@ -2518,6 +2530,20 @@ final class RustPageChangeTests: XCTestCase {
         let choose = try XCTUnwrap(fresh.accessibilityCustomActions()?.first)
         XCTAssertEqual(choose.handler?(), true); XCTAssertEqual(view.runtime.value(of: "count"), .int(1))
         XCTAssertEqual(choose.handler?(), false); XCTAssertEqual(view.runtime.value(of: "count"), .int(1))
+    }
+
+    func testSpokenRightsExpireWhenThePageMovesOn() throws {
+        let (view, _) = try makeHostedView("state count = 0\nVStack(spacing: 0) { Text(\"\\(count)\"); Rect().frame(width: 100, height: 40).accessibilityLabel(\"Add\").onTap { count += 1 } }", state: [:], size: CGSize(width: 100, height: 120))
+        func add() throws -> LoomAccessibilityElement {
+            view.updateNow(); flush(view); XCTAssertEqual(view.rustPage?.isLive, true)
+            return try XCTUnwrap((view.accessibilityChildren() as? [LoomAccessibilityElement])?.first { $0.accessibilityLabel() == "Add" })
+        }
+        let press = #selector(NSAccessibilityElement.accessibilityPerformPress), held = try add()
+        XCTAssertTrue(held.isAccessibilitySelectorAllowed(press))
+        view.runtime.set("count", .int(5)); view.updateNow(); flush(view)
+        XCTAssertFalse(held.isAccessibilitySelectorAllowed(press))
+        XCTAssertFalse(held.accessibilityPerformPress()); XCTAssertEqual(view.runtime.value(of: "count"), .int(5))
+        XCTAssertTrue(try add().isAccessibilitySelectorAllowed(press))
     }
 
     func testDeferredSwiftLayoutSupportsClickAccessibilityAndText() throws {

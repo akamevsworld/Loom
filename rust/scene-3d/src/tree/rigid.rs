@@ -9,7 +9,7 @@ use loom_physics::{
     fields::{Field, acceleration},
     heightfield::HeightSamples,
     limits::Limits as BodyLimits,
-    math::{M3, Quat, Transform, V3, inv_rotate, rotate},
+    math::{M3, Quat, Transform, V3, inv_rotate, quat_axis_angle, rotate},
     shapes::Geometry,
     world::World,
     world_types::{BodyDef, BodyType, QueryShape, ShapeDef, WorldDef},
@@ -53,7 +53,14 @@ struct Live {
     driven: bool,
     awake: bool,
     base: Transform,
-    ground: Option<(Arc<RwLock<HeightSamples>>, Matrix, Vec<i32>)>,
+    place: Matrix,
+    ground: Option<(Arc<RwLock<HeightSamples>>, Vec<i32>)>,
+}
+
+impl Live {
+    fn follows(&self) -> bool {
+        self.spec.body.body_type == BodyType::Kinematic && !self.driven
+    }
 }
 
 pub(crate) const HANDLERS: [&str; 7] = [
@@ -166,6 +173,7 @@ pub(crate) struct Bodies {
     pub fields: Vec<Field>,
     world: Option<Box<World>>,
     live: Vec<Live>,
+    followers: usize,
     handles: HashMap<u64, i32>,
     clock: Option<FixedClock>,
     tick_every: i64,
@@ -587,6 +595,7 @@ impl Scene {
 
     pub(crate) fn reset_bodies(&mut self) {
         let d = &mut self.data;
+        d.bodies.followers = 0;
         for item in std::mem::take(&mut d.bodies.live) {
             if d.driven.remove(&item.id).is_some()
                 && let Some(i) = d.resolve(item.id)
@@ -626,6 +635,11 @@ impl Tables {
             placed.world = self.stood(i, self.nodes[i].pose.matrix());
         }
         placed
+    }
+
+    fn footing(&self, i: usize) -> Matrix {
+        let is_land = self.keys[i].is_some_and(|key| self.lands.contains_key(&key));
+        if is_land { self.standing(i).world } else { self.resting(i) }
     }
 }
 
@@ -920,6 +934,19 @@ impl Bodies {
         }
     }
 
+    fn follow(world: &mut World, live: &[Live], t: &Tables, dt: f32) {
+        for item in live.iter().filter(|item| item.follows()) {
+            let Some(i) = t.resolve(item.id) else { continue };
+            let place = t.standing(i).world;
+            let now = world.transform(item.handle);
+            let way = V3::from_array(xyz(place[3])) - now.p;
+            let turn = quat_axis_angle(rotation(place) * now.q.conjugate());
+            let turn = if turn.len() > 1e-6 { turn } else { V3::ZERO };
+            world.set_linear_velocity(item.handle, way * (1. / dt));
+            world.set_angular_velocity(item.handle, turn * (1. / dt));
+        }
+    }
+
     fn step(world: &mut World, constraints: &mut constraints::Constraints, live: &mut [Live], reports: &mut Reports, grab: Option<&Grab>, vehicles: &mut std::collections::BTreeMap<i32, Vehicle>, dt: f32) {
         if let Some(grab) = grab { grab.apply(world); }
         for vehicle in vehicles.values_mut() {
@@ -937,6 +964,9 @@ impl Bodies {
     fn run(&mut self, t: &mut Tables) {
         let (Some(world), Some(clock)) = (self.world.as_deref_mut(), &self.clock) else { return };
         Self::push_fields(world, &self.live, &self.fields);
+        if self.followers != 0 {
+            Self::follow(world, &self.live, t, clock.dt() as f32);
+        }
         Self::step(world, &mut self.constraints, &mut self.live, &mut self.reports, self.grab.as_ref(), &mut self.vehicles, clock.dt() as f32);
         self.reports.collect(world, &self.live);
         let fragile: HashMap<_, _> = self.live.iter().filter(|b| b.spec.breaks > 0.).map(|b| (b.handle, b.spec.breaks)).collect();
@@ -954,6 +984,7 @@ impl Bodies {
         self.live.retain(|item| {
             let Some(&impulse) = broken.get(&item.handle) else { return true };
             self.reports.note_break(item.id, "body", impulse);
+            self.followers -= usize::from(item.follows());
             self.handles.remove(&item.key);
             self.old_wheels.extend(self.vehicles.remove(&item.handle).iter().flat_map(Vehicle::ids));
             if self.grab.as_ref().is_some_and(|g| g.handle == item.handle) { self.grab = None; }
@@ -1001,19 +1032,21 @@ impl Bodies {
         self.old_wheels
             .extend(self.vehicles.values().flat_map(Vehicle::ids));
         self.live.retain_mut(|item| {
-            let land = t.lands.get(&item.key).and_then(|land| Some((land, t.standing(t.resolve(item.id)?).world)));
+            let at = t.resolve(item.id).filter(|_| item.spec.body.body_type == BodyType::Static);
+            let place = at.map_or(item.place, |i| t.footing(i));
             let sizes = |m: Matrix| [0, 1, 2].map(|i| length(xyz(m[i])));
-            let kept = match (&mut item.ground, land) {
+            let kept = match (&item.ground, t.lands.get(&item.key)) {
                 (None, None) => true,
-                (Some((samples, old, _)), Some((land, new))) if Arc::ptr_eq(samples, &land.samples) && sizes(*old) == sizes(new) => {
-                    if *old != new {
-                        world.set_transform(item.handle, V3::from_array(xyz(new[3])), rotation(new));
-                        *old = new;
-                    }
-                    true
+                (Some((samples, _)), Some(land)) => {
+                    Arc::ptr_eq(samples, &land.samples) && sizes(item.place) == sizes(place)
                 }
                 _ => false,
             };
+            if let Some(i) = at && kept && item.place != place {
+                let now = t.standing(i).world;
+                world.set_transform(item.handle, V3::from_array(xyz(now[3])), rotation(now));
+                item.place = place;
+            }
             if kept
                 && self.specs.get(&item.key) == Some(&item.spec)
                 && t.resolve(item.id).is_some_and(|i| t.placed[i].shown || item.spec.shape.is_sensor)
@@ -1021,6 +1054,7 @@ impl Bodies {
                 return true;
             }
             self.vehicles.remove(&item.handle);
+            self.followers -= usize::from(item.follows());
             self.handles.remove(&item.key);
             if self.grab.as_ref().is_some_and(|g| g.handle == item.handle) { self.grab = None; }
             world.destroy_body(item.handle);
@@ -1065,8 +1099,9 @@ impl Bodies {
                     self.vehicles
                         .insert(handle, Vehicle::new(key, handle, spec));
                 }
-                self.live.push(Live {
-                    ground: t.lands.get(&key).map(|land| (land.samples.clone(), placed.world, shapes)),
+                let item = Live {
+                    ground: t.lands.get(&key).map(|land| (land.samples.clone(), shapes)),
+                    place: t.footing(i),
                     base: world.transform(handle),
                     id: t.id(i),
                     key,
@@ -1075,7 +1110,9 @@ impl Bodies {
                     character,
                     driven,
                     awake: spec.body.body_type != BodyType::Static,
-                });
+                };
+                self.followers += usize::from(item.follows());
+                self.live.push(item);
             }
         }
         self.constraints.connect(world, &self.handles, &self.live);
@@ -1131,3 +1168,114 @@ impl Bodies {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocumentScene;
+    use loom_compiler::{Options, libraries::Libraries};
+    use loom_runtime::{
+        binary::DecodeProfile,
+        document::decode,
+        model::SlotId,
+        session::{Event, Input, Session},
+    };
+
+    #[test]
+    fn missing_joint_target_keeps_built_joint_handles_and_rebuilds_on_return() {
+        let source = r#"
+import g3d
+state hasHook = true
+state hasExtra = false
+Scene3D(camera: .ortho(size: 12), gravity: [0, 0, 0]) {
+    if hasHook { Mesh(.box).size(0.4).position([-3, 2, 0]).body3d(.static).id("hook") }
+    Mesh(.box).size(0.4).position([3, 2, 0]).body3d(.static).id("post")
+    if hasExtra { Mesh(.box).size(0.4).position([0, 4, 0]).body3d(.static).id("extra") }
+    Mesh(.sphere).size(0.4).position([0, 2, 0]).body3d(.dynamic)
+        .joint3d(to: "nobody", kind: .distance)
+        .joint3d(to: "hook", kind: .distance)
+        .joint3d(to: "post", kind: .distance)
+        .id("bob")
+}.frame(width: 400, height: 300)
+"#;
+        let libs = Libraries::standard();
+        let opts = Options {
+            trust: loom_compiler::Trust::App,
+            prelude: None,
+            libraries: &libs,
+            resolver: None,
+            source_id: None,
+            lints: false,
+            pixels: false,
+        };
+        let bytes = loom_compiler::compile(source, &opts)
+            .unwrap()
+            .document
+            .encoded()
+            .unwrap();
+        let mut session = Session::open(
+            decode(&bytes, DecodeProfile::Bundled).unwrap(),
+            loom_runtime::model::Trust::App,
+        )
+        .unwrap();
+        let root = session.instances().iter().position(|e| e.kind == 24).unwrap();
+        let mut scene = DocumentScene::new(Trust::App);
+        let sync = |scene: &mut DocumentScene, session: &Session<'_>| {
+            scene
+                .frame_session(session, 1, root, 0., [400., 300.], &mut NoPhysics, &mut Rest)
+                .unwrap();
+        };
+        sync(&mut scene, &session);
+
+        let key_of = |session: &Session<'_>, target: &str| -> u64 {
+            session
+                .instances()
+                .iter()
+                .skip(root + 1)
+                .find_map(|inst| {
+                    let props = inst.properties.slice(session.properties()).unwrap();
+                    let prop = props.iter().rev().find(|p| p.key == 48 && p.action.is_none())?;
+                    let loom_runtime::model::Value::String(id) = prop.value else { return None };
+                    (session.values().string(id).ok()? == target).then_some(inst.identity.0)
+                })
+                .unwrap()
+        };
+        let inspect = |scene: &DocumentScene, session: &Session<'_>| -> (usize, Vec<(usize, i32, i32)>, i32) {
+            let bodies = &scene.driver.scene.data.bodies;
+            let world = bodies.world.as_deref().unwrap();
+            let post_key = key_of(session, "post");
+            let bob_key = key_of(session, "bob");
+            let post_handle = bodies.handles[&post_key];
+            let mut active: Vec<_> = bodies
+                .constraints
+                .active_entries(bob_key)
+                .collect();
+            active.sort_unstable_by_key(|&(slot, _, _)| slot);
+            (world.joint_count, active, post_handle)
+        };
+
+        let (count, built, post_handle) = inspect(&scene, &session);
+        assert_eq!(count, 2);
+        assert_eq!(built.len(), 2);
+
+        session.step(&[Event::Set(SlotId(1), Input::Bool(true))]).unwrap();
+        sync(&mut scene, &session);
+        assert_eq!(inspect(&scene, &session).1, built);
+
+        session.step(&[Event::Set(SlotId(1), Input::Bool(false))]).unwrap();
+        sync(&mut scene, &session);
+        assert_eq!(inspect(&scene, &session).1, built);
+
+        session.step(&[Event::Set(SlotId(0), Input::Bool(false))]).unwrap();
+        sync(&mut scene, &session);
+        let (count_after, remaining, _) = inspect(&scene, &session);
+        assert_eq!(count_after, 1);
+        assert_eq!(remaining, vec![built[1]]);
+        assert_eq!(remaining[0].2, post_handle);
+
+        session.step(&[Event::Set(SlotId(0), Input::Bool(true))]).unwrap();
+        sync(&mut scene, &session);
+        assert_eq!(inspect(&scene, &session).0, 2);
+    }
+}
+

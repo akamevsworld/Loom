@@ -65,9 +65,7 @@ final class InlineEmojiTests: OpenStageTestCase {
         return view
     }
 
-    private func draw() {
-        stageFrames(size, step: 0.5)
-    }
+    private func draw() { stageFrames(size, step: 0.5) }
 
     private func screenshot(after steps: [() -> Void] = []) throws -> TestPNG.Picture {
         try XCTUnwrap(TestPNG.decode(captureData(size, frame: { _ in self.draw() }, step: { index in
@@ -253,6 +251,9 @@ final class InlineEmojiTests: OpenStageTestCase {
         let row = view.rect(of: try XCTUnwrap(texts.first))
         let change = {
             XCTAssertGreaterThan(screen.replayedRows, 0)
+            let requests = (LoomHostMotion.onNeedsFrame, LoomHostMotion.onNeedsWindowFrame)
+            defer { (LoomHostMotion.onNeedsFrame, LoomHostMotion.onNeedsWindowFrame) = requests }
+            (LoomHostMotion.onNeedsFrame, LoomHostMotion.onNeedsWindowFrame) = ({ XCTFail("page frame") }, { _, _ in XCTFail("window frame") })
             media.layer.contents = Self.solid([0, 255, 0, 255])
         }
         let picture = try screenshot(after: [() -> Void](repeating: {}, count: 6) + [change])
@@ -262,11 +263,11 @@ final class InlineEmojiTests: OpenStageTestCase {
     }
 
     func testAnEmojiStopsWhenItsRowIsScrolledAway() throws {
-        let view = try show(rows)
-        draw()
-        XCTAssertEqual(source.media.map(\.playback), [[true], [true], [true]])
-        view.scroll(try XCTUnwrap(view.element(id: "feed")), toOffset: 40, animated: false)
-        draw()
-        XCTAssertEqual(source.media.map(\.playback), [[true, false], [true], [true]])
+        let view = try show(rows), feed = try XCTUnwrap(view.element(id: "feed"))
+        for (offset, first) in [(0, [true]), (40, [true, false]), (0, [true, false, true])] {
+            if first.count > 1 { view.scroll(feed, toOffset: CGFloat(offset), animated: false) }
+            draw()
+            XCTAssertEqual(source.media.map(\.playback), [first, [true], [true]])
+        }
     }
 }

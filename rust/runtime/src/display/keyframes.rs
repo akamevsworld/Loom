@@ -100,8 +100,6 @@ impl Channel {
 
 pub(crate) const LINE_MASK: u32 =
     Channel::StrokeStart.bit() | Channel::StrokeEnd.bit() | Channel::DashPhase.bit() | Channel::LineWidth.bit();
-pub(crate) const MOVES_LINE_MASK: u32 =
-    Channel::StrokeStart.bit() | Channel::StrokeEnd.bit() | Channel::DashPhase.bit();
 pub(crate) const MOVES_MASK: u32 = Channel::Scale.bit()
     | Channel::ScaleX.bit()
     | Channel::ScaleY.bit()
@@ -296,9 +294,27 @@ impl Keyframes {
         !self.is_sampled && repeats_forever(self.options.repeat_count, 0.0)
     }
 
-    pub(super) fn matrix_frames(&self) -> Option<(&[Matrix], &Segments)> {
-        let track = self.matrices.as_deref()?;
-        Some((&track.frames, &track.segments))
+    pub(super) fn matrix_keys(&self) -> Option<&[f64]> {
+        Some(self.matrices.as_deref()?.segments.keys())
+    }
+
+    pub(super) fn plane_between(&self, from: usize, to: usize, fraction: f64, is_mirrored: bool) -> Option<Matrix> {
+        let Matrices { frames, offsets, .. } = self.matrices.as_deref()?;
+        let mut m = frames.get(from)?.interpolated(*frames.get(to)?, fraction).0;
+        for at in [2, 6, 8, 9, 11, 14] { m[at] = 0.; }
+        m[10] = 1.;
+        for (axis, values) in offsets.iter().enumerate() {
+            let Some(values) = values else { continue };
+            let by = values[from] + (values[to] - values[from]) * fraction;
+            let by = if axis == 0 && is_mirrored { -by } else { by };
+            for row in [0, 4, 12] { m[row + axis] += by * m[row + 3]; }
+        }
+        Some(Matrix(m))
+    }
+
+    pub(super) fn plane(&self, progress: f64, is_mirrored: bool) -> Option<Matrix> {
+        let part = self.matrices.as_deref()?.segments.sample(progress)?;
+        self.plane_between(part.from, part.to, part.fraction, is_mirrored)
     }
 
     pub(super) fn turns(&self) -> bool {
@@ -607,15 +623,14 @@ impl Keyframes {
             letters.copy(values, copies, fall.as_ref(), y.values.len(), &y.segments, theme);
         }
         let plain = matrices.as_ref().is_none_or(|track| {
-            track.offsets == [None, None] && track.segments.covers_all()
+            track.segments.covers_all()
                 && track.segments.keys().windows(2).enumerate().all(|(i, pair)| {
                     pair[0] < pair[1] && track.segments.curve(i).is_none_or(|[a,b,c,d]| a == b && c == d)
                 })
                 && numbers.iter().all(|n| n.channel == Channel::Opacity)
                 && track.frames.iter().all(|m| {
-                    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, z, w] = m.0;
-                    [c, g, i, j, l, z] == [0.; 6] && k == 1. && w == 1.
-                        && a * f - b * e > 0. && d.abs() < 1. && h.abs() < 1.
+                    let [a, b, _, d, e, f, _, h, _, _, _, _, _, _, _, w] = m.0;
+                    w == 1. && a * f - b * e > 0. && d.abs() < 1. && h.abs() < 1.
                 })
         }) && colors.is_empty() && !is_partial && !drives_control
             && rect_mask.as_ref().is_none_or(|mask| mask.can_play() && reveal.is_none())
@@ -942,10 +957,10 @@ impl Playing {
     }
 
     #[inline(always)]
-    pub fn moves(&self) -> bool {
+    pub fn moves(&self, stroked_path: bool) -> bool {
         let source = &self.source;
         !source.is_sampled && !source.turns() && !self.is_still()
-            && (source.channel_mask & MOVES_MASK != 0 || self.moves_line())
+            && (source.channel_mask & MOVES_MASK != 0 || self.moves_line() || stroked_path && source.path.is_some())
     }
 
     #[inline(always)]
@@ -953,11 +968,7 @@ impl Playing {
         if !self.has_line {
             return false;
         }
-        let mask = if self.has_dash {
-            MOVES_LINE_MASK
-        } else {
-            Channel::StrokeStart.bit() | Channel::StrokeEnd.bit()
-        };
+        let mask = if self.has_dash { LINE_MASK } else { LINE_MASK & !Channel::DashPhase.bit() };
         self.source.channel_mask & mask != 0
     }
 
@@ -1382,4 +1393,77 @@ fn settling_takes_the_limited_time_and_returns_linearly() {
     assert_eq!(settling.share(0.0), Some(0.0));
     assert_eq!(settling.share(0.5), Some(0.25));
     assert_eq!(settling.share(2.0), None);
+}
+
+#[test]
+fn sizes_corners_and_the_end_of_a_stroke_are_read_as_given() {
+    use crate::session::Input::{Double, Int, List};
+
+    let frames = read_tracks(&[
+        ("width", List(&[Int(10), Int(20)])),
+        ("height", List(&[Int(5), Int(6)])),
+        ("cornerRadius", List(&[Int(1), Int(2)])),
+        ("opacity", List(&[Int(0), Double(1.5)])),
+        ("strokeEnd", List(&[Double(-0.5), Double(0.25), Double(1.5)])),
+        ("duration", Int(1)),
+    ], &MotionLimits::TRUSTED);
+    let values = |channel| frames.tracks().find(|track| track.0 == channel).map(|track| track.1);
+    assert_eq!(values(Channel::Width).unwrap(), [10., 20.]);
+    assert_eq!(values(Channel::Height).unwrap(), [5., 6.]);
+    assert_eq!(values(Channel::CornerRadius).unwrap(), [1., 2.]);
+    assert_eq!(values(Channel::Opacity).unwrap(), [0., 1.5]);
+    assert_eq!(values(Channel::StrokeEnd).unwrap(), [0., 0.25, 1.]);
+}
+
+#[test]
+fn the_host_limits_length_repeats_delay_and_blur() {
+    use crate::session::Input::{Bool, Int, List};
+
+    let limits = MotionLimits { duration: 3., repeats: 5., blur: 20., ..MotionLimits::TRUSTED };
+    let read = |delay, repeat| {
+        read_tracks(&[
+            ("opacity", List(&[Int(0), Int(1)])),
+            ("blur", List(&[Int(0), Int(90)])),
+            ("duration", Int(4)),
+            ("repeat", repeat),
+            ("autoreverse", Bool(true)),
+            ("delay", Int(delay)),
+        ], &limits)
+    };
+    let frames = read(60, Bool(true));
+    let options = &frames.options;
+    assert_eq!((options.duration, options.repeat_count, options.delay), (3., 5., 3.));
+    assert!(options.autoreverse && options.since.is_none());
+    assert_eq!(frames.tracks().find(|track| track.0 == Channel::Blur).unwrap().1, [0., 20.]);
+    let short = read(1, Int(1));
+    assert_eq!((short.options.repeat_count, short.options.delay), (1., 1.));
+}
+
+#[test]
+fn key_times_apply_only_to_tracks_with_as_many_values() {
+    use crate::session::Input::{Double, Int, List};
+
+    let frames = read_tracks(&[
+        ("opacity", List(&[Int(0), Int(1), Int(0)])),
+        ("cornerRadius", List(&[Int(0), Int(8)])),
+        ("x", List(&[Int(0), Int(4), Int(8)])),
+        ("times", List(&[Int(0), Double(0.2), Int(1)])),
+    ], &MotionLimits::TRUSTED);
+    let keys = |channel| frames.tracks().find(|track| track.0 == channel).unwrap().2.keys();
+    assert_eq!(keys(Channel::Opacity), [0., 0.2, 1.]);
+    assert_eq!(keys(Channel::X), [0., 0.2, 1.]);
+    assert_eq!(keys(Channel::CornerRadius), [0., 1.]);
+}
+
+#[test]
+fn only_tracks_of_a_mask_cut_the_view() {
+    use crate::session::Input::{Int, List};
+
+    let read = |name| read_tracks(&[(name, List(&[Int(0), Int(40)]))], &MotionLimits::TRUSTED);
+    let masked = read("maskWidth");
+    assert_eq!(masked.last_window([100., 60.]).unwrap().frame.width, 40.);
+    assert_eq!(masked.tracks().count(), 0);
+    for name in ["x", "opacity"] {
+        assert!(read(name).last_window([100., 60.]).is_none());
+    }
 }

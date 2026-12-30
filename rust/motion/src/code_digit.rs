@@ -56,9 +56,42 @@ impl CodeDigitMotion {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodeDigitPlay {
+    pub digit: u8,
+    pub turn: u8,
+    pub start: f64,
+    entered: Option<f64>,
+}
+
+impl CodeDigitPlay {
+    pub const DURATION: f64 = DURATION;
+
+    pub fn is_playing(&self, time: f64) -> bool {
+        time < self.start + DURATION
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.entered.is_some()
+    }
+
+    pub fn pose(&self, elapsed: f64) -> CodeDigitPose {
+        let Some(entered) = self.entered else { return CodeDigitMotion::entering(elapsed) };
+        let before = self.start - entered;
+        let from = CodeDigitMotion::entering(before);
+        CodeDigitPose {
+            rise: CodeDigitMotion::entering(before + elapsed).rise,
+            scale: LEAST + (from.scale - LEAST) * (1.0 - CodeDigitMotion::EASE.progress(elapsed)),
+            opacity: CodeDigitMotion::leaving(elapsed, from.opacity).opacity,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Leaving {
     digit: u8,
+    turn: u8,
+    entered: f64,
     opacity: f64,
     start: f64,
 }
@@ -72,13 +105,14 @@ impl Leaving {
 #[derive(Clone, Debug)]
 struct Cell {
     digit: Option<u8>,
+    turn: u8,
     start: f64,
     leaving: Vec<Leaving>,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Self { digit: None, start: f64::NEG_INFINITY, leaving: Vec::new() }
+        Self { digit: None, turn: 0, start: f64::NEG_INFINITY, leaving: Vec::new() }
     }
 }
 
@@ -95,11 +129,14 @@ impl Cell {
         if let Some(digit) = self.digit {
             self.leaving.push(Leaving {
                 digit,
+                turn: self.turn,
+                entered: self.start,
                 opacity: self.pose(time).opacity,
                 start: time,
             });
         }
         self.digit = next;
+        self.turn = self.turn.wrapping_add(1);
         self.start = time;
     }
 }
@@ -149,6 +186,13 @@ impl CodeDigitCells {
         out
     }
 
+    pub fn plays(&self, cell: usize) -> impl Iterator<Item = CodeDigitPlay> + '_ {
+        self.cells.get(cell).into_iter().flat_map(|cell| {
+            let leaving = cell.leaving.iter().map(|item| CodeDigitPlay { digit: item.digit, turn: item.turn, start: item.start, entered: Some(item.entered) });
+            leaving.chain(cell.digit.map(|digit| CodeDigitPlay { digit, turn: cell.turn, start: cell.start, entered: None }))
+        })
+    }
+
     pub fn is_moving(&self, time: f64) -> bool {
         self.cells.iter().any(|cell| {
             !cell.leaving.is_empty()
@@ -187,6 +231,19 @@ mod tests {
     }
 
     #[test]
+    fn poses_follow_the_values_core_animation_showed() {
+        let at = |opacity: f64| (0..20_000).map(|i| f64::from(i) * 1e-5).find(|&t| CodeDigitMotion::EASE.progress(t) >= opacity).unwrap();
+        for (opacity, scale, rise) in [(0.0515, 0.1486, 4.742), (0.2469, 0.7103, 3.765), (0.5373, 1.0583, 2.314), (0.7731, 1.0047, 1.134), (0.9104, 0.9964, 0.448)] {
+            let pose = CodeDigitMotion::entering(at(opacity));
+            assert!((pose.scale - scale).abs() < 2e-3 && (pose.rise - rise).abs() < 2e-3, "{opacity} {pose:?}");
+        }
+        for (opacity, scale) in [(0.8772, 0.8784), (0.4892, 0.4943), (0.0954, 0.1044)] {
+            let pose = CodeDigitMotion::leaving(at(1.0 - opacity), 1.0);
+            assert!((pose.scale - scale).abs() < 1e-3 && (pose.opacity - opacity).abs() < 1e-3, "{opacity} {pose:?}");
+        }
+    }
+
+    #[test]
     fn initial_digits_are_settled_and_changes_produce_leaving_and_entering() {
         let mut cells = CodeDigitCells::default();
         cells.show(&[Some(4), None], 0.0);
@@ -211,5 +268,21 @@ mod tests {
         cells.show(&[Some(7), None], 1.25);
         assert!(!cells.is_moving(1.25));
         assert_eq!(cells.digits(0, 1.25).len(), 1);
+    }
+
+    #[test]
+    fn a_replaced_digit_leaves_while_the_next_one_comes() {
+        let mut cells = CodeDigitCells::default();
+        let resting = CodeDigitPose { rise: 0.0, scale: 1.0, opacity: 1.0 };
+        cells.show(&[Some(5), None], 1.0);
+        assert!(!cells.is_moving(1.0));
+        assert_eq!(cells.digits(0, 1.0), [CodeDigit { digit: 5, pose: resting }]);
+        cells.show(&[Some(9), None], 2.0);
+        assert!(cells.is_moving(2.05));
+        let digits = |cells: &CodeDigitCells, time| cells.digits(0, time).iter().map(|shown| shown.digit).collect::<Vec<_>>();
+        assert_eq!(digits(&cells, 2.05), [5, 9]);
+        cells.show(&[Some(9), None], 2.5);
+        assert!(!cells.is_moving(2.5));
+        assert_eq!(digits(&cells, 2.5), [9]);
     }
 }

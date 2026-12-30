@@ -85,7 +85,7 @@ final class Documents {
         for layer in layers { layer.document.acceptsFocus = layer.hasKeys }
         followKeys()
         window.title = (layers.last { $0 is DocumentPage } ?? layers.first)?.screen.title ?? ""
-        loom_host_redraw()
+        loom_host_redraw(30)
     }
 
     private func open(_ next: Screen, as kind: Kind, at origin: (frame: CGRect?, anchor: DocumentPopover.Anchor?) = (nil, nil), animated: Bool, goesBack: Bool = true) throws {
@@ -162,6 +162,7 @@ final class Documents {
             if navigation.controller === page.host, !navigation.isLocked { navigation.back(animated: animated && page.goesBack && !PressFades.areInstant && !page.screen.reducesMotion, checkHandler: false) } else { navigation.removeImmediately(page.host) }
         }
         for layer in closed { layer.leave(animated: animated && !PressFades.areInstant) }
+        returnFocus()
         if let pointer { popover?.track(pointer) }
         return true
     }
@@ -171,6 +172,7 @@ final class Documents {
         let popovers = layers[(first + 1)...].prefix(while: \.isPopover)
         forget([page] + popovers)
         for popover in popovers { popover.leave(animated: true) }
+        returnFocus()
     }
 
     private func makeWay() {
@@ -189,7 +191,6 @@ final class Documents {
             for screen in layer.screens { stage.screen.flights?.end(in: screen) }
         }
         settle()
-        returnFocus()
     }
 
     func replace(_ old: Screen, with next: Screen) {

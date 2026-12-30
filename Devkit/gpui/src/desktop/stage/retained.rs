@@ -8,7 +8,7 @@ const MAX_ITEMS: usize = 4 * 1024 * 1024 / (size_of::<Item>() * 2);
 pub(super) struct Row {
     items: Box<[Item]>,
     outer: Bounds<Pixels>,
-    ink: Bounds<Pixels>,
+    pub(super) ink: Bounds<Pixels>,
     inner: Option<Bounds<Pixels>>,
     pub(super) pictures: Box<[ImageId]>,
     pub(super) texts: usize,
@@ -19,6 +19,15 @@ impl PartialEq for Row {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
     }
+}
+
+pub(super) fn same_layer(left: &[Item], right: &[Item]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
+        if a == b { return true; }
+        let (Shape::Row(first, x), Shape::Row(second, y)) = (&a.shape, &b.shape) else { return false };
+        a.clip == b.clip && a.curve == b.curve && x == y && first.outer == second.outer
+            && first.ink == second.ink && first.items == second.items
+    })
 }
 
 impl Stage {
@@ -112,4 +121,27 @@ impl Row {
             }
         }
     }
+}
+
+#[test]
+fn a_repacked_row_keeps_its_layer_only_with_the_same_paint_and_position() {
+    let packed = |color| {
+        let clip = super::rect(0., 0., 120., 44.);
+        let mut stage = Stage { clips: vec![clip], ..Stage::default() };
+        stage.frame.items = (0..MIN_ITEMS).map(|_| Item {
+            shape: Shape::Quad(clip, Default::default(), Fill::Solid(gpui::rgba(color).into()), Default::default(), gpui::rgba(0).into()),
+            clip, curve: CornerCurve::Circular,
+        }).collect();
+        stage.retain_row(&mut LoomStretch::default());
+        assert_eq!(stage.frame.items.len(), 1);
+        stage.frame.items
+    };
+    let original = packed(0x4477aaff);
+    let mut repeat = packed(0x4477aaff);
+    assert!(original != repeat);
+    assert!(same_layer(&original, &repeat));
+    assert!(!same_layer(&original, &packed(0x884411ff)));
+    let Shape::Row(_, offset) = &mut repeat[0].shape else { unreachable!() };
+    offset.y = gpui::px(1.);
+    assert!(!same_layer(&original, &repeat));
 }

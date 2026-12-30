@@ -1,4 +1,4 @@
-use super::{NEXT, SHOWN, STAGING, follows, stage, step};
+use super::{NEXT, SHOWN, follows, stage, step};
 use super::super::{GLIDE_GENERATION, LIFT, STEP, now};
 use gpui::{Pixels, Point, TouchEvent, TouchPhase, Window, App};
 use loom_render::{motion::Edges, presentation::{FlingCurve, Motion}};
@@ -15,7 +15,7 @@ thread_local! {
 #[derive(Default)]
 pub(in super::super) struct Input {
     samples: samples::Samples,
-    release: Option<(Flight, stage::Scene)>,
+    release: Option<(Flight, stage::Scene, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -23,8 +23,9 @@ pub(in super::super) struct Flight {
     at: Point<Pixels>,
     pub(in super::super) generation: u64,
     position: f64,
-    limit: f64,
     motion: Motion,
+    curve: FlingCurve,
+    pub(super) pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -33,30 +34,30 @@ pub(in super::super) struct Catch {
     vertical: Option<bool>,
 }
 
-fn launch(at: Point<Pixels>, speed: f64, time: f64) -> Option<(Flight, stage::Scene)> {
-    if STAGING.get() || STEP.get().is_none() || LIFT.get().is_none() { return None; }
+fn launch(at: Point<Pixels>, speed: f64, dy: f32, time: f64, curve: FlingCurve) -> Option<(Flight, stage::Scene, f32)> {
+    if STEP.get().is_none() || LIFT.get().is_none() { return None; }
     let generation = GLIDE_GENERATION.get().wrapping_add(1).max(1);
     let mut shown = NEXT.with_borrow(Option::clone).or_else(|| SHOWN.with_borrow(Option::clone))
         .filter(|s| !s.waits && !s.private_scene && s.private_page.is_none())?;
     let limit = shown.scene.scroll_limit()?;
     let mut position = 0.;
     let band = shown.scene.strip(at, generation, |start| {
-        position = start;
+        position = start - f64::from(dy);
         let edges = Edges { furthest: limit, length: f64::from(f32::from(shown.viewport.height)), bounces_at_start: false, bounces_at_end: false };
-        Motion::fling(time, start, speed, edges, f64::from(shown.scale), FlingCurve::Android)
+        Motion::fling(time, position, speed, edges, f64::from(shown.scale), curve)
     })?;
-    if !follows(at, &band) || position <= 0. || position >= limit || band.motion.target() <= 0. || band.motion.target() >= limit { return None; }
+    if (curve == FlingCurve::Android && !follows(at, &band)) || position <= 0. || position >= limit || band.motion.target() <= 0. || band.motion.target() >= limit { return None; }
     let motion = band.motion;
     shown.scene.carry(band, time)?;
-    Some((Flight { at, generation, position, limit, motion }, shown.scene))
+    Some((Flight { at, generation, position, motion, curve, pending: false }, shown.scene, dy))
 }
 
 pub(in super::super) fn observe(event: &mut TouchEvent) {
     INPUT.with_borrow_mut(|input| input.release = None);
     if event.phase == TouchPhase::Started { super::ROUTE.take(); }
     let speed = INPUT.with_borrow_mut(|input| input.samples.push(event, Instant::now()).zip(input.samples.at));
-    let Some((speed, at)) = speed else { return };
-    if let Some(release) = launch(at, speed, now()) {
+    let Some(((speed, dy), at)) = speed else { return };
+    if let Some(release) = launch(at, speed, dy, now(), FlingCurve::Android) {
         INPUT.with_borrow_mut(|input| input.release = Some(release));
         if CATCH.get().is_none() {
             event.phase = TouchPhase::Cancelled;
@@ -74,18 +75,43 @@ pub(in super::super) fn pan(event: &gpui::ScrollEvent, cx: &App) -> bool {
     } else if FLIGHT.get().is_some() {
         return true;
     }
-    if let Some(speed) = INPUT.with_borrow_mut(|input| input.samples.pan(event, cx.background_executor().now())) {
-        let release = launch(event.position, speed, super::frame_time(cx));
+    if let Some((speed, dy)) = INPUT.with_borrow_mut(|input| input.samples.pan(event, cx.background_executor().now())) {
+        let release = launch(event.position, speed, dy, super::frame_time(cx), FlingCurve::Android);
         INPUT.with_borrow_mut(|input| input.release = release);
     }
     false
 }
 
+pub(in super::super) fn releasing() -> bool {
+    INPUT.with_borrow(|input| input.release.is_some())
+}
+
 pub(in super::super) fn released(at: Point<Pixels>) -> bool {
-    let Some((flight, scene)) = INPUT.with_borrow_mut(|input| input.release.take()).filter(|(flight, _)| flight.at == at) else { return false };
-    if LIFT.get().is_some_and(|lift| lift()) { return true; }
+    let Some((flight, scene, dy)) = INPUT.with_borrow_mut(|input| input.release.take()).filter(|(flight, ..)| flight.at == at) else { return false };
+    if dy != 0. {
+        super::input(|h| (h.scroll)(at.x.into(), at.y.into(), 0., dy, true));
+    }
+    super::super::TRACKPAD_FLING.with_borrow_mut(|fling| fling.stop(false));
+    if LIFT.get().is_some_and(|lift| lift(0., flight.motion.sample(now()).velocity)) { return true; }
+    present(flight, scene);
+    true
+}
+
+pub(in super::super) fn trackpad(at: Point<Pixels>, speed: f64, time: f64) -> bool {
+    let Some((flight, scene, _)) = launch(at, speed, 0., time, FlingCurve::Loom) else { return false };
+    present(flight, scene);
+    true
+}
+
+pub(in super::super) fn stop_trackpad() -> bool {
+    FLIGHT.get().is_some_and(|flight| flight.curve == FlingCurve::Loom) && interrupt()
+}
+
+fn present(flight: Flight, scene: stage::Scene) {
+    super::frame_log::moving(super::frame_log::Work::Retained);
     GLIDE_GENERATION.set(flight.generation);
     FLIGHT.set(Some(flight));
+    super::super::gather_queued();
     let queued = NEXT.with_borrow(Option::is_some);
     let target = if queued { &NEXT } else { &SHOWN };
     target.with_borrow_mut(|slot| {
@@ -94,12 +120,11 @@ pub(in super::super) fn released(at: Point<Pixels>) -> bool {
             shown.scene = scene;
         }
     });
-    true
 }
 
 pub(in super::super) fn attach(scene: &mut stage::Scene, time: f64) {
     let Some(flight) = FLIGHT.get() else { return };
-    if scene.scroll_limit().is_some_and(|limit| limit != flight.limit)
+    if scene.scroll_limit().is_some_and(|limit| limit <= flight.motion.target().max(flight.position))
         || scene.indicator_offset().is_some_and(|position| (position - flight.position).abs() > 0.5)
     {
         end(flight);
@@ -112,15 +137,28 @@ pub(in super::super) fn attach(scene: &mut stage::Scene, time: f64) {
     }
 }
 
+pub(super) fn gather() -> bool {
+    let Some(mut flight) = FLIGHT.get() else { return false };
+    flight.pending = true;
+    FLIGHT.set(Some(flight));
+    true
+}
+
+fn report(flight: Flight) {
+    if flight.pending { super::super::redraw_alone(); }
+    super::frame_log::rested();
+}
+
 fn end(flight: Flight) {
     FLIGHT.take();
+    report(flight);
     step(flight.at.x.into(), flight.at.y.into(), 0., 0.);
 }
 
 fn update(mut flight: Flight, position: f64, finished: bool) {
     FLIGHT.take();
     let dy = (flight.position - position) as f32;
-    if dy != 0. && !step(flight.at.x.into(), flight.at.y.into(), 0., dy) { return; }
+    if dy != 0. && !step(flight.at.x.into(), flight.at.y.into(), 0., dy) { return report(flight); }
     if finished { return end(flight); }
     flight.position = position;
     FLIGHT.set(Some(flight));
@@ -129,9 +167,10 @@ fn update(mut flight: Flight, position: f64, finished: bool) {
 pub(in super::super) fn restage(time: f64) {
     if let Some(flight) = FLIGHT.get() {
         let sample = flight.motion.sample(time);
-        let pending = super::super::PENDING.with_borrow(|p| p.redraw);
-        update(flight, sample.position, sample.finished);
-        super::super::PENDING.with_borrow_mut(|p| p.redraw = pending);
+        let pending = super::super::PENDING.with_borrow(|p| (p.redraw, p.redraw_alone));
+        if pending.0 || pending.1 { super::frame_log::source(116); }
+        update(Flight { pending: false, ..flight }, sample.position, sample.finished);
+        super::super::PENDING.with_borrow_mut(|p| (p.redraw, p.redraw_alone) = pending);
     }
 }
 

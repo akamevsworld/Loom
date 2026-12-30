@@ -206,6 +206,55 @@ fn clipped_page_fades_once_after_the_border_and_overlapping_fills() {
     }
 }
 
+fn alpha_at(image: &loom_render::picture_layer::PictureLayer, width: usize, scale: usize, x: usize, y: usize) -> u8 {
+    image.bgra().as_chunks::<4>().0[y * width * scale + x][3]
+}
+
+#[test]
+fn a_shape_and_its_border_fade_as_one_drawing_beside_a_solid_one() {
+    for (opacity, expected) in [(0., 0), (0.25, 64), (0.5, 128), (1., 255)] {
+        let source = format!(
+            r##"HStack(spacing: 0) {{
+                Rect().frame(width: 24, height: 24).fill("#ff0000").border("#0000ff", 4).opacity({opacity})
+                Rect().frame(width: 24, height: 24).fill("#ff0000")
+            }}"##
+        );
+        let image = snapshot(&mut page(&source, 48, 24), 48, 24, 2);
+        let alpha = |x: usize| alpha_at(&image, 48, 2, x * 2, 24);
+        assert_eq!([2, 12].map(alpha), [expected; 2], "{opacity}");
+        assert_eq!(alpha(36), 255);
+    }
+}
+
+#[test]
+fn a_row_fades_with_everything_drawn_over_its_background() {
+    for (opacity, expected) in [(0., 0), (0.25, 64), (0.5, 128), (1., 255)] {
+        let source = format!(
+            r##"ZStack(alignment: .topLeading) {{
+                Rect().fill("#0000ff").frame(width: 12, height: 12).opacity(0.75)
+            }}.frame(width: 24, height: 24).background("#ff0000").opacity({opacity})"##
+        );
+        let image = snapshot(&mut page(&source, 24, 24), 24, 24, 1);
+        assert_eq!([6, 18].map(|x| alpha_at(&image, 24, 1, x, 6)), [expected; 2], "{opacity}");
+        let [blue, _, red, _] = image.bgra().as_chunks::<4>().0[6 * 24 + 6];
+        assert!(blue.abs_diff((191. * opacity) as u8) <= 1 && red.abs_diff((64. * opacity) as u8) <= 1);
+    }
+}
+
+#[test]
+fn a_radius_larger_than_the_shape_and_a_wide_circle_draw_capsules() {
+    let long = r##"Rect().frame(width: 100, height: 30).fill("#ff0000").cornerRadius(999)"##;
+    let line = r##"Rect().frame(width: 100, height: 30).border("#0000ff", 4).cornerRadius(999)"##;
+    let fill = snapshot(&mut page(long, 100, 30), 100, 30, 2);
+    assert_eq!([(16, 8), (0, 0), (199, 59)].map(|(x, y)| alpha_at(&fill, 100, 2, x, y)), [255, 0, 0]);
+    let border = snapshot(&mut page(line, 100, 30), 100, 30, 2);
+    assert_eq!([(36, 4), (0, 0), (100, 30)].map(|(x, y)| alpha_at(&border, 100, 2, x, y)), [255, 0, 0]);
+    let wide = snapshot(&mut page(r##"Circle().fill("#ff0000").frame(width: 40, height: 10)"##, 40, 10), 40, 10, 2);
+    assert_eq!([(11, 0), (40, 0), (68, 0), (0, 0), (0, 10)].map(|(x, y)| alpha_at(&wide, 40, 2, x, y) > 200), [true, true, true, false, true]);
+    let round = snapshot(&mut page(r##"Circle().fill("#ff0000").frame(width: 12, height: 12)"##, 12, 12), 12, 12, 2);
+    assert_eq!([(12, 0), (3, 3), (4, 4), (0, 0)].map(|(x, y)| alpha_at(&round, 12, 2, x, y) > 128), [true, false, true, false]);
+}
+
 #[test]
 fn invalid_lists_and_missing_text_are_not_blank_pictures() {
     let mut list = DisplayList {
@@ -2715,6 +2764,30 @@ fn alpha_filter_dilates_erodes_blurs_thresholds_tints_and_inverts() {
 }
 
 #[test]
+fn an_alpha_filter_grows_inside_the_frame_of_its_view() {
+    use loom_runtime::display::{Command as Item, Effect, Morphology, Shell, Step};
+    let viewport = Frame { x: 0., y: 0., width: 100., height: 100. };
+    let view = Frame { x: 20., y: 20., width: 60., height: 60. };
+    let small = Frame { x: 40., y: 40., width: 20., height: 20. };
+    let surface = Surface { width: 100., height: 100., scale: 2., effects: true };
+    let shot = |steps: Vec<Step>, radius: f64| {
+        let mut scene = Scene::default();
+        scene.filters.push(Morphology { radius, blur: 0., threshold: None, invert: false, tint: [0., 0., 1., 1.], frame: view });
+        let commands: Vec<Item> = steps.into_iter().map(|step| Item { element: 0, instance: 0, step }).collect();
+        scene.commands = commands.into();
+        let drawing = SceneDrawing::new(&scene, viewport, &(), &Display::default()).unwrap();
+        paint(surface, drawing.list(), &drawing.content).unwrap().bgra().to_vec()
+    };
+    let red = |frame: Frame| Step::Fill { shell: Shell { frame, radii: [0.; 4], smooth: false }, color: [1., 0., 0., 1.] };
+    let blue = |frame: Frame| Step::Fill { shell: Shell { frame, radii: [0.; 4], smooth: false }, color: [0., 0., 1., 1.] };
+    let filtered = |frame: Frame, radius: f64| shot(vec![Step::Group { effect: Effect::AlphaFilter(0), end: 2 }, red(frame)], radius);
+    let grown = filtered(small, 6.);
+    assert!(grown != shot(vec![blue(small)], 0.));
+    assert!(grown != filtered(small, 7.));
+    assert!(filtered(view, 6.) == shot(vec![blue(view)], 0.));
+}
+
+#[test]
 fn project_effect_renders_flat_perspective_and_singular_matrices() {
     use loom_motion::transforms::Matrix;
     use loom_runtime::display::{Command as Item, Effect, Shell, Step};
@@ -4003,5 +4076,39 @@ fn a_pulled_circle_and_the_multiline_field_draw_as_one_glass_lens() {
             ).unwrap();
             assert!(list.programs == expected);
         }
+    }
+}
+
+#[test]
+fn a_field_draws_its_border_on_the_corners_of_its_surface_and_a_bare_search_draws_neither() {
+    let draw = |field: &str| {
+        let source = format!("state name = \"\"\n{field}.frame(width: 40, height: 16)");
+        snapshot(&mut page(&source, 40, 16), 40, 16, 2).bgra().as_chunks::<4>().0.to_vec()
+    };
+    let bare = draw(r##"SearchField("Name", text: $name, chrome: false).border("#ff0000", 1)"##);
+    assert!(bare.iter().all(|pixel| pixel[3] == 0));
+    let plain = draw(r#"TextField("Name", text: $name)"#);
+    let bordered = draw(r##"TextField("Name", text: $name).border("#ff0000", 1)"##);
+    let covers = |pixels: &[[u8; 4]]| pixels.iter().map(|pixel| pixel[3] > 0).collect::<Vec<_>>();
+    assert_eq!(covers(&bordered), covers(&plain));
+    assert!(!covers(&plain)[0] && covers(&plain)[40]);
+    assert_eq!([40, 80 + 40].map(|at| bordered[at]), [[0, 0, 255, 255]; 2]);
+    assert_eq!(bordered[2 * 80 + 40], plain[2 * 80 + 40]);
+}
+
+#[test]
+fn a_shape_without_a_colour_draws_nothing_and_a_background_takes_the_corners_of_its_view() {
+    for source in [
+        "Circle().frame(width: 12, height: 12)",
+        "HStack { }.frame(width: 20, height: 10).cornerRadius(4)",
+    ] {
+        let image = snapshot(&mut page(source, 20, 12), 20, 12, 2);
+        assert!(image.bgra().as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0), "{source}");
+    }
+    for curve in ["", r#", curve: "drawn""#] {
+        let source = format!(r##"HStack {{ }}.frame(width: 20, height: 10).background("#ff0000").cornerRadius(4{curve})"##);
+        let image = snapshot(&mut page(&source, 20, 10), 20, 10, 2);
+        let alpha = [(0, 0), (39, 19), (3, 3), (8, 0), (0, 8), (20, 10)].map(|(x, y)| alpha_at(&image, 20, 2, x, y) > 128);
+        assert_eq!(alpha, [false, false, true, true, true, true], "{source}");
     }
 }

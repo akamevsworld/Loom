@@ -1,0 +1,66 @@
+# Loom phone lab
+
+## Full TelegramHost on the Studio
+
+Start in a clean Telegram farm slot with Loom on `rust` including the app lab. If the checkout lacks `packages/TelegramHost/Android/lab.py`, load the Telegram bundle once. This leaves the Loom checkout in place.
+
+```sh
+git fetch --no-tags --no-recurse-submodules https://github.com/TelegramMessenger/Telegram-macOS.git loom
+git fetch --no-recurse-submodules ~/farm/handover/phone-lab/telegram.bundle refs/tmp/phone-lab-app
+git switch --detach --no-recurse-submodules FETCH_HEAD
+cd packages/Loom/Devkit/android/lab
+time ./build.sh app
+name="$FW_LANE-app-$(date -u +%H%M%S)"
+bash send.sh "$name" app-rest app-list
+python3 -B read.py "$HOME/farm/night/results/$name.json"
+```
+
+Edit in your slot and repeat from the build line. The builder includes uncommitted edits and holds `~/farm/shared/phone-lab/build.lock` until it has copied the signed APK into your lane. Leave this cache in place. A warm Rust edit took 32 s. Swift implementation edits took 107 s in TelegramHelpers and 146 s in ChatListUI. The builder replays SwiftPM's compile and link commands for a single target. A changed module interface, new files or a different source base can require a full build.
+
+The app starts a fresh offline sample with no permissions. Use only the relay. Each scene runs three times. Send `app-rest` (15 s) and `app-list` together. Use a new name for `app-chat`, `app-menu`, `app-modal`, `app-settings` or `app-tabs`. The driver resolves elements and sends touches and Back through the Android host. The three list flings run last so they can leave the top chat offscreen. Compare `initial_rows` and `rows` if there is no scrollbar offset. Check `variant` is `app` and each run has a null `error`.
+
+Read `fps`, `per_100_frames` or `per_second` at rest. `missed` estimates unfilled refresh slots through the last presentation, limited to frame overruns at rest. `cpu_ms` gives thread time per frame. `cpu_totals_ms` splits the whole run. `waiting` counts CPU during surface acquisition, `submit_work` the rest of submission. `swift_frame` excludes nested stages, `swift_inclusive` includes them and `when_swift_ran` omits frames without a Swift call. `ms` is wall time. `ms.off_cpu` counts time off the processor. Codes 1–9 count presentations, Swift frames, stagings, placements, refills, queued stages, advances, misses and glides. Codes 10–19 match `RWPLTSCIXN` in `reasons` (redraw, wake, pace, link, turn, scroll, cursor, picture, text, window). Higher codes identify request sites.
+
+## Standalone lab
+
+In the same farm slot, use Loom's `rust` checkout after `~/farm/night/sdk.ready` appears. From Telegram run
+
+```sh
+cd packages/Loom/Devkit/android/lab
+time bash build.sh
+name="$FW_LANE-$(date -u +%H%M%S)-a1-old"
+bash send.sh "$name" list chat push back modal menu tabs glass idle
+```
+
+Select any subset. Extra scenes include `swipe` and `folders`. The first build fills `$LANE_DIR/phone-lab`. Rebuild after editing. Use `LAB_VARIANT=label bash build.sh` to label a build. For pairs, keep one prefix with `a1-old`, `a2-new`, `a3-old`, `a4-new`. The script copies the APK to `$FW_HANDOVER/phone` and renames the request last. Use only the relay. The queue can take longer than the run.
+
+For an optional Swift comparison after `~/farm/night/swift.ready` appears, continue in the same shell. The first Swift build fills another cache.
+
+```sh
+time LAB_SWIFT=1 bash build.sh
+bash send.sh "${name%-a1-old}-a2-new" list chat push back modal menu tabs glass idle
+```
+
+Read all results for that prefix together once the relay finishes.
+
+```sh
+dir="$HOME/farm/night/results"
+python3 -B read.py "$dir/${name%-a1-old}"*.json
+cat "$dir/${name%-a1-old}"*.txt
+```
+
+Verify `variant`, `done` and the three runs per scene. Discard runs with errors. Main times are p50/p90/p99 in ms. Other columns show medians. A dash means unavailable. JSON has all percentiles, thermal headroom and age, CPU kHz and GPU sample count. Presented means handed to Android. Misses estimate unused display intervals during motion. Idle observes five seconds. Main includes surface waits and can overlap GPU time, which spans the timed passes. Pages and synthetic pictures are warm.
+
+Compare wall time (`ms`) with frame-thread `cpu_ms` for blocking. `vsync_age` estimates elapsed time since refresh using recent Choreographer callbacks. The reader shows mid-run MHz. `cpu_khz` samples at the end. Exclusive stages cover surface acquisition, uploads, encoding, finishing the command buffer, queue submission, presentation and polling. Per frame, `submit` sums acquire, finish, queue and present. `prepare` includes staging, encode and poll. `render` covers the renderer. `main_less_acquire` removes the acquire interval.
+
+Counts are per run. Placements count page callbacks, swiftCalls counts Swift frame and scroll callbacks, allocations count the Rust allocator. Points include the 24 pt drag. Compare list and glass at the same Hz and `scroll_mode`. When retention is unavailable, `swift-per-frame` applies the Android fling curve through Swift on every frame. Swift drives the base list or chat only in the optional build. Its time includes bridge work and excludes timed page steps and placement. Rust drives overlays and motion in both.
+
+To add a scene, put a file in `pages/`, add its name to `SCENES` in `lab.rs`, select `document!("name")` in `draw` and set motion and duration in `draw` and `begin`. Run `bash headless.sh` for day and night checks, then build and send.
+
+Each run samples `memory` after the frame timers and allocation counter stop. `vm_rss_kib` comes from `/proc/self/status`. `graphics_kib` is Android Debug.MemoryInfo's `summary.graphics`. A device may report zero even with live GPU resources. `total_pss_kib` includes Android's graphics attribution. Never add graphics to RSS or PSS. `mapped_rss_kib` groups resident pages by mapping name when the kernel exposes smaps. Native heap size, allocated and free bytes come from Android Debug. Rust live bytes count allocations made through the lab allocator.
+
+`renderer_bytes` describes the last drawn frame. Atlas page totals separate images from glyphs and vectors. The peak excludes spares. Staging counts pooled buffers, with CPU atlas scratch separate. Frame size is for one RGBA surface image, excluding platform padding and extra swapchain images. Depth and effect images use the base-level dimensions and format, assuming four bytes per sample for opaque formats. Expired effect images are the subset with no live owner. Group size counts targets used in the frame. Device allocation and reserve depend on driver support. These numbers overlap the process totals. Missing or null fields mean unavailable.
+
+Both the standalone and full app lab report the `picture_bytes` breakdown in each scene's `memory`. The categories count unique CPU buffers by image identity, first by source and then by additional reduced, prepared, blurred and retired images. A shared image is charged once. These are renderer-owned pixels, excluding Swift caches, decoder scratch and GPU copies. Native heap and mapping totals include some of those same pixels. Mapping names give estimates. `summary.code` from Android and file-backed RSS have different definitions.
+
+Before a transition, `atlas_reserved` and `effect_reserved_layers` count the unclaimed picture page and layers prepared while idle. The spare atlas pool and live effect images exclude these reservations. `effect_uploads_cpu` and `effect_uploads_gpu` include the reusable uniform buffers and the spare prepared for the first transition.

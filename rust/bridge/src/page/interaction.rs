@@ -155,6 +155,10 @@ pub(super) fn editing(id: u64, live: &mut super::LivePage, args: &[Input<'_>], r
             }
             Some(w.0)
         }
+        [Input::List(_), Input::Text(command)] if command.ends_with(':') => {
+            let allowed = live.page.entry_allows(command, &field_rules(TYPING.get())).ok()??;
+            Some(vec![allowed.into()])
+        }
         [Input::List(_), Input::Text("owner")] => Some(live.editing.0?.0.to_le_bytes().to_vec()),
         [Input::List(_), Input::Text("bounds")] => {
             let at = live.page.snapshot().ok()?.layout.mounted_instance(live.editing.0?)?;
@@ -317,7 +321,7 @@ fn typed_reply(live: &mut super::LivePage, input: Typed<'_>, surface: Surface, r
     track_editor(live);
     if report {
         live.page.perform_entry_reports(&outcome, surface, &mut live.metrics).ok()?;
-        outcome.reports.retain(|(at, report)| matches!(report, Report::Submit(_)) && live.page.secret_name(*at).is_some());
+        outcome.reports.retain(|(at, report)| matches!(report, Report::Finished(_)) || matches!(report, Report::Submit(_)) && live.page.secret_name(*at).is_some());
         if matches!(outcome.stored, Some((Keeper::Slot(_), _))) || live.page.typing().is_some_and(|field| field.secure()) {
             outcome.stored = None;
         }
@@ -357,7 +361,7 @@ fn typed_reply(live: &mut super::LivePage, input: Typed<'_>, surface: Surface, r
             let place = instances.iter().take(at).filter(|item| matches!(Kind::from_code(item.kind), Some(Kind::TimePicker | Kind::KeyEntry | Kind::CodeField))).count();
             w.count(place)?;
             w.byte(match &report {
-                Report::Submit(_) => 1,
+                Report::Submit(_) | Report::Finished(_) => 1,
                 Report::Entry(Action::Focus(_)) => 2,
                 Report::Code(..) => 3,
                 Report::Remove => 4,
@@ -365,7 +369,7 @@ fn typed_reply(live: &mut super::LivePage, input: Typed<'_>, surface: Surface, r
             })?;
             match report {
                 Report::Time(time) => time.with_record(|value| library::input(&mut w, value))?,
-                Report::Submit(text) => library::input(&mut w, Input::Text(&text))?,
+                Report::Submit(text) | Report::Finished(text) => library::input(&mut w, Input::Text(&text))?,
                 Report::Remove => library::input(&mut w, Input::Null)?,
                 Report::Code(code, kind) => library::input(&mut w, Input::Record(&[("code", Input::Text(&code)), ("kind", Input::Text(kind))]))?,
                 Report::Entry(action) => action.with_record(|value| library::input(&mut w, value)).unwrap_or_else(|| w.byte(0))?,
@@ -964,6 +968,7 @@ fn act_spoken(live: &mut super::LivePage, part: u32, mode: u32, args: &[Input<'_
         let snapshot = live.page.snapshot().ok()?;
         let kind = Kind::from_code(snapshot.session.instances().get(at as usize)?.kind)?;
         let token = kind == Kind::TokenField && item.role == ToldRole::Button;
+        let token_index = || rows.iter().filter(|r| r.role == ToldRole::Button).position(|r| r.part == part)?.try_into().ok();
         let row = nodes.iter().position(|n| (n.role == Role::ScrollBar) == item.scroll.is_some() && (n.role == Role::Tokens) == token)?;
         let allowed = |right| item.is_enabled && item.allowed.has(right);
         let segment = kind == Kind::Segments && item.role == ToldRole::RadioButton;
@@ -986,7 +991,7 @@ fn act_spoken(live: &mut super::LivePage, part: u32, mode: u32, args: &[Input<'_
             let action = match requested {
                 0 if item.allowed.has(Allowed::PRESS) => {
                     if segment { Some(Act::Segment(part)) }
-                    else if token { Some(Act::Token(rows.iter().filter(|r| r.role == ToldRole::Button).position(|r| r.part == part)?.try_into().ok()?)) }
+                    else if token { Some(Act::Token(token_index()?)) }
                     else if kind == Kind::SearchField {
                         drop(snapshot);
                         edit_spoken(live, identity, part, None, None)?;
@@ -1014,6 +1019,7 @@ fn act_spoken(live: &mut super::LivePage, part: u32, mode: u32, args: &[Input<'_
                     }
                     _ => return None,
                 },
+                6 if token && item.allowed.has(Allowed::REVEAL) => Some(Act::Reveal(Some(token_index()?))),
                 6 if item.allowed.has(Allowed::REVEAL) => {
                     let linked = part > 0 && !loom_runtime::access::text_links(snapshot.session, snapshot.layout, &nodes[row]).ok()?.is_empty();
                     Some(Act::Reveal(if linked { Some(part - 1) } else { segment.then_some(part) }))
@@ -1045,6 +1051,9 @@ fn act_spoken(live: &mut super::LivePage, part: u32, mode: u32, args: &[Input<'_
                 if item.link.is_some() { nodes[row].link.clone_from(&item.link); }
                 moved = matches!(action, Act::MoveBack | Act::MoveForward);
                 live.page.act_on_told(nodes, row, action, scalar(now)?, &mut live.metrics).ok()?.then_some(())?;
+                if matches!(action, Act::Token(_)) && live.page.focused_identity() == Some(identity) && live.page.field_edit().is_none() {
+                    typed_reply(live, Typed::Unmark, live.surface, true)?;
+                }
             }
         }
     }
@@ -1215,7 +1224,7 @@ pub(crate) fn accessibility_action(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use loom_runtime::model::Frame;
     use crate::page::{Output, accessibility, motion_tests::{test_document, test_page}, perform};
@@ -2091,6 +2100,23 @@ mod tests {
     }
 
     #[test]
+    fn a_search_field_inside_margins_clears_under_its_button() {
+        let id = open(r#"state query = "cat" ZStack(alignment: .topLeading) { HStack(spacing: 0) { ZStack { SearchField("Search", text: $query).frame(width: 100, height: 30) }.frame(width: 100, height: 30).margin(leading: 60) }.margin(top: 40) }.frame(width: 200, height: 100)"#);
+        let point = Point { x: 143., y: 55. };
+        let handle = find::<PageHandle>(id).unwrap();
+        let mut guard = handle.lock().unwrap();
+        let live = guard.as_mut().unwrap();
+        let surface = live.surface;
+        follow_press(live, &Control::ClickPress { point, clicks: 1 }, surface, 0);
+        follow_press(live, &Control::Release { point, window_local: None, cancelled: false }, surface, 0);
+        drop(guard);
+        crate::with_page_snapshot(id, |s| {
+            assert_eq!(s.session.values().text(s.session.state()[0]).unwrap(), "");
+        }).unwrap();
+        assert!(crate::free(id));
+    }
+
+    #[test]
     fn cancelled_search_clear_press_does_not_consume_next_release() {
         let id = open(r#"state query = "cat" SearchField("Search", text: $query).frame(width: 300, height: 30)"#);
         let point = Point { x: 183., y: 50. };
@@ -2117,6 +2143,7 @@ mod tests {
         surface.viewport = loom_runtime::layout::box_model::Size { width: 200., height: 100. };
         surface.accessibility = true;
         surface.reduces_motion = true;
+        surface.renders_frames = true;
         perform(live, surface, &[], &[], Output::Advance).unwrap();
         id
     }
@@ -2486,6 +2513,109 @@ mod tests {
     }
 
     #[test]
+    fn token_clear_keeps_the_other_editor_until_a_chip_is_chosen() {
+        use Input::{Bool, Double, Int, Null, Text};
+
+        let id = token_field(3, "", "");
+        send_to_field(id, &[Int(16), Text("name"), Int(0)]);
+        let editor = || super::super::queries::query(id, &[Text("editing")]).unwrap();
+        let other = editor();
+        assert!(!other.is_empty());
+        let chips = told(id, false).unwrap();
+        let click = |clear| {
+            let frame = &chips[0][7..11];
+            let number = |i: usize| frame[i].parse::<f64>().unwrap();
+            let x = Double(number(0) + if clear { number(2) - 14.5 } else { 4. });
+            let y = Double(number(1) + number(3) / 2.);
+            send_to_field(id, &[Int(0), x, y, Int(1)]);
+            send_to_field(id, &[Int(16), Null, x, y, Int(1), Bool(false)]);
+            assert_eq!(editor(), other);
+            send_to_field(id, &[Int(1), x, y, Null, Bool(false), Int(1)]);
+        };
+        click(true);
+        assert_eq!(field_state(id).0, "remove 1, ");
+        assert_eq!(editor(), other);
+        click(false);
+        press_in_field(id, "right", 0);
+        assert_eq!(told(id, false).unwrap()[1][6], "Bool(true)");
+        assert!(crate::free(id));
+    }
+
+    fn token_action(id: u64, index: usize, request: i64) {
+        use Input::{Bool, Int, Null, Text};
+        let reply = super::super::accessibility_in(id, false, Frame { x: 0., y: 0., width: 200., height: 100. });
+        let bytes = find::<Vec<u8>>(reply.id).unwrap();
+        assert!(crate::free(reply.id));
+        let revision = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let (identity, part) = packet(&bytes[12..end], |root| {
+            let item = list(*list(root)?.get(index)?)?;
+            Some((integer::<i64>(item[0])?, integer::<u32>(item[1])?))
+        }).unwrap();
+        let data = written(&[Int(identity), Bool(false), Int(request), Null, Text(""), Int(0), Int(0), Int(200), Int(100), Int(0)]);
+        let answer = accessibility_action(id, revision, part, 14, Some(&[b"LPI1", data.as_slice()].concat()));
+        assert_eq!(answer.state, crate::DONE);
+        assert!(crate::free(answer.id));
+    }
+
+    #[test]
+    fn token_drawing_and_speech_follow_the_host_editor() {
+        use Input::{Int, List, Null, Text};
+        let id = token_field(3, "", "");
+        token_action(id, 0, 0);
+        let path = crate::with_page_snapshot(id, |s| {
+            s.session.instances().iter().take(2).flat_map(|node| [Int(node.node.0.into()), Int(0), Null]).collect::<Vec<_>>()
+        }).unwrap();
+        let revision = || crate::with_page_snapshot(id, |s| s.revision).unwrap();
+        for (index, expected) in [(Int(1), Some(2)), (Null, None)] {
+            let before = revision();
+            let _ = super::super::queries::query(id, &[Text("tokenFocus"), List(&path), index]);
+            let painted = crate::with_page_snapshot(id, |s| s.layout.chosen_token(1).map(|key| key.id)).unwrap();
+            assert_eq!(painted, expected);
+            assert!(revision() > before);
+            let rows = told(id, false).unwrap();
+            assert_eq!(rows.iter().position(|row| row[6] == "Bool(true)"), expected.map(|_| 1));
+        }
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_reader_reveals_the_requested_chip_and_the_input() {
+        let id = token_field(24, "", "");
+        let surface = [200, 100, 0, 1, 1, 8, 1, 1].map(Input::Int);
+        requested(id, &[Input::Text("render"), Input::List(&surface), Input::List(&[])]);
+        for (index, action) in [(23, 6), (0, 6), (24, 4)] {
+            assert_eq!(told(id, false).unwrap()[index][10], "0");
+            token_action(id, index, action);
+            assert_ne!(told(id, false).unwrap()[index][10], "0");
+        }
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_reader_press_opens_the_editor_for_backspace() {
+        let id = token_field(3, "abc", "");
+        token_action(id, 1, 0);
+        let editor = super::super::queries::query(id, &[Input::Text("editing")]).unwrap();
+        assert!(!editor.is_empty());
+        press_in_field(id, "backspace", 0);
+        assert_eq!(field_state(id).0, "remove 2, ");
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_reader_focus_returns_to_the_query_before_backspace() {
+        let id = token_field(3, "", "");
+        token_action(id, 0, 0);
+        assert_eq!(told(id, false).unwrap()[0][6], "Bool(true)");
+        token_action(id, 3, 4);
+        press_in_field(id, "backspace", 0);
+        assert_eq!(field_state(id).0, "");
+        assert_eq!(told(id, false).unwrap()[2][6], "Bool(true)");
+        assert!(crate::free(id));
+    }
+
+    #[test]
     fn a_token_field_takes_the_focus_that_the_page_or_the_app_asks_for() {
         use Input::{Int, Text};
 
@@ -2813,6 +2943,229 @@ mod tests {
             assert_eq!(edit.caret(), 7);
         }).unwrap();
         assert!(crate::free(id));
+    }
+
+    fn shown_edit(id: u64) -> (String, usize) {
+        crate::with_page_snapshot(id, |s| {
+            let edit = &s.layout.focused_field().unwrap().1.edit;
+            (edit.text().to_owned(), edit.caret())
+        })
+        .unwrap()
+    }
+
+    fn typed_over(own: &str, options: &str, inputs: &[Typed<'_>]) -> (String, usize) {
+        let id = open(&format!(
+            "state own = \"{own}\"\nTextField(\"Name\", text: $own){options}"
+        ));
+        type_field(id, Typed::Focus(Some(0), None));
+        for input in inputs {
+            type_field(id, *input);
+        }
+        let shown = shown_edit(id);
+        let stored = crate::with_page_snapshot(id, |s| {
+            s.session
+                .values()
+                .text(s.session.state()[0])
+                .unwrap()
+                .to_owned()
+        })
+        .unwrap();
+        assert_eq!(stored, shown.0);
+        assert!(crate::free(id));
+        shown
+    }
+
+    #[test]
+    fn a_text_of_the_document_longer_than_the_limit_can_be_replaced_and_does_not_grow() {
+        let all = Typed::Select([0, 6]);
+        let marked = Typed::Marked {
+            text: "uvwxyz1",
+            start: 7,
+            end: 7,
+        };
+        for (name, inputs, text, caret) in [
+            ("same text", &[all, Typed::Text("abcdef")][..], "abcdef", 6),
+            ("typing", &[all, Typed::Text("uvwxyz1")], "uvwxyz", 6),
+            ("paste", &[all, Typed::Paste("uvwxyz1")], "uvwxyz", 6),
+            (
+                "replace",
+                &[Typed::Replace {
+                    range: [0, 6],
+                    text: "uvwxyz1",
+                    marked: None,
+                }],
+                "uvwxyz",
+                6,
+            ),
+            (
+                "a part",
+                &[Typed::Select([1, 3]), Typed::Text("xyz")],
+                "axydef",
+                3,
+            ),
+            ("composition", &[all, marked, Typed::Unmark], "uvwxyz", 6),
+            ("at the end", &[Typed::Text("g")], "abcdef", 6),
+            (
+                "after a deletion",
+                &[
+                    Typed::Replace {
+                        range: [5, 6],
+                        text: "",
+                        marked: None,
+                    },
+                    Typed::Text("gh"),
+                ],
+                "abcde",
+                5,
+            ),
+            (
+                "after a short text",
+                &[all, Typed::Text("xy"), Typed::Text("zab")],
+                "xyz",
+                3,
+            ),
+        ] {
+            assert_eq!(
+                typed_over("abcdef", ".limit(3)", inputs),
+                (text.to_owned(), caret),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_within_its_limit_cuts_what_was_typed_and_keeps_whole_characters() {
+        for (limit, own, at, typed, text, caret) in [
+            (4, "", 0, "123456", "1234", 4),
+            (4, "234", 0, "19", "1234", 1),
+            (3, "ab", 2, "cd", "abc", 3),
+            (2, "", 0, "ab👩‍👩‍👧", "ab", 2),
+            (3, "yz", 0, "👍🏽x", "👍🏽yz", 4),
+        ] {
+            let inputs = [Typed::Select([at, at]), Typed::Text(typed)];
+            assert_eq!(
+                typed_over(own, &format!(".limit({limit})"), &inputs),
+                (text.to_owned(), caret),
+                "{typed}"
+            );
+        }
+        let all = [Typed::Select([0, 99]), Typed::Text("👍🏽👍🏽👍🏽x")];
+        assert_eq!(
+            typed_over("👩‍👩‍👧be\u{301}", ".limit(2)", &all),
+            ("👍🏽👍🏽👍🏽".into(), 12)
+        );
+    }
+
+    #[test]
+    fn a_limit_follows_a_text_set_by_the_document_and_undo_brings_back_a_longer_one() {
+        use loom_runtime::controls::keyboard::{COMMAND, SHIFT};
+        let id = open("state own = \"ab\"\nTextField(\"Name\", text: $own).limit(3)");
+        type_field(id, Typed::Focus(Some(0), None));
+        update_first_slot(id, Input::Text("abcdefgh"));
+        type_field(id, Typed::Select([0, 8]));
+        type_field(id, Typed::Text("123456789"));
+        assert_eq!(shown_edit(id).0, "12345678");
+        let undo = Typed::Key {
+            code: 6,
+            letter: Some("z"),
+            flags: COMMAND,
+        };
+        type_field(id, undo);
+        assert_eq!(shown_edit(id).0, "abcdefgh");
+        type_field(
+            id,
+            Typed::Key {
+                code: 6,
+                letter: Some("z"),
+                flags: COMMAND | SHIFT,
+            },
+        );
+        assert_eq!(shown_edit(id).0, "12345678");
+        type_field(id, undo);
+        type_field(id, Typed::Select([8, 8]));
+        type_field(id, Typed::Text("i"));
+        assert_eq!(shown_edit(id).0, "abcdefgh");
+        update_first_slot(id, Input::Text("a"));
+        type_field(id, Typed::Select([1, 1]));
+        type_field(id, Typed::Text("bcd"));
+        assert_eq!(shown_edit(id).0, "abc");
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_word_moves_inside_a_text_longer_than_the_limit() {
+        install_field_host();
+        let moved = |options: &str| {
+            let id = open(&format!(
+                "state own = \"alpha beta\"\nTextField(\"Name\", text: $own){options}.frame(width: 200, height: 50)"
+            ));
+            press_word(id);
+            let point = Point { x: 199., y: 25. };
+            {
+                let handle = find::<PageHandle>(id).unwrap();
+                let mut guard = handle.lock().unwrap();
+                assert!(
+                    guard
+                        .as_mut()
+                        .unwrap()
+                        .page
+                        .typing()
+                        .unwrap()
+                        .lift_text(point)
+                );
+            }
+            type_field(
+                id,
+                Typed::Drop {
+                    point,
+                    offset: None,
+                    flags: 0,
+                },
+            );
+            let shown = shown_edit(id).0;
+            assert!(crate::free(id));
+            shown
+        };
+        assert_ne!(moved(""), "alpha beta");
+        assert_eq!(moved(".limit(3)"), moved(""));
+    }
+
+    #[test]
+    fn only_a_tall_text_field_takes_a_line_break() {
+        use loom_runtime::controls::keyboard::SHIFT;
+        install_field_host();
+        let broken = |field: &str, input: Typed<'_>| {
+            let id = hosted(&format!(
+                "state own = \"a\"\n{field}.frame(width: 180, height: 80)"
+            ));
+            type_field(id, Typed::Focus(Some(0), None));
+            type_field(id, Typed::Select([1, 1]));
+            let answer = type_field(id, input);
+            let shown = shown_edit(id).0;
+            assert!(crate::free(id));
+            (answer, shown)
+        };
+        let enter = Typed::Key {
+            code: 36,
+            letter: None,
+            flags: SHIFT,
+        };
+        for input in [enter, Typed::Paste("b\nc")] {
+            let tall = r#"TextField("Note", text: $own).lineLimit(2)"#;
+            assert!(broken(tall, input).1.contains('\n'));
+            for field in [
+                r#"SearchField("Find", text: $own)"#,
+                r#"TokenField("People", text: $own, tokens: [])"#,
+            ] {
+                let single = broken(field, input);
+                assert!(!single.1.contains('\n'), "{field}");
+                assert_eq!(
+                    broken(&format!("{field}.lineLimit(2)"), input),
+                    single,
+                    "{field}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3909,6 +4262,78 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_field_is_found_by_its_name_and_never_tells_what_is_typed_in_it() {
+        use loom_runtime::{access::Role, model::Frame};
+        install_field_host();
+        let holds = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+        let words = ["zorbel", "quintavomir"];
+        let digits = ["13579", "86420"];
+        let password = r#"TextField("Password").secretField("pin")"#;
+        let fields = [
+            (password.to_owned(), Role::TextField, "Password", words),
+            (format!("{password}.secure()"), Role::TextField, "Password", words),
+            (format!("{password}.secure(false)"), Role::TextField, "Password", words),
+            (format!(r#"{password}.rich(["plainGrowing": true])"#), Role::TextField, "Password", words),
+            (r#"CodeField(count: 8).secretField("pin").accessibilityLabel("Passcode")"#.to_owned(), Role::Group, "Passcode", digits),
+        ];
+        let area = Frame { x: 0., y: 0., width: 200., height: 100. };
+        let bounds = crate::scroll::ControlRect { width: 200., height: 100., ..Default::default() };
+        let surface = crate::page::SpokenSurface { bounds, slide: u32::MAX, shown: 0. };
+        let mut leaks = Vec::new();
+        for (field, role, name, typed) in &fields {
+            for (sensitive, focused) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{field} sensitive={sensitive} focused={focused}");
+                let answers = typed.map(|typed| {
+                    let id = open(field);
+                    type_field(id, Typed::Focus(Some(0), None));
+                    type_field(id, Typed::Text(typed));
+                    if !focused {
+                        type_field(id, Typed::Focus(None, None));
+                    }
+                    let kept = crate::page::queries::query(id, &[Input::Text("secretField"), Input::Text("pin")]).unwrap();
+                    assert!(kept == [&(typed.len() as u32).to_le_bytes()[..], typed.as_bytes()].concat(), "{case}");
+                    let spoken = crate::page::spoken_tree(id, sensitive, surface, f64::NAN, f64::NAN, u64::MAX);
+                    let told = crate::page::told(id, sensitive, area);
+                    let answers = [("spoken", spoken), ("told", told)].map(|(path, answer)| {
+                        assert_eq!(answer.state, crate::DONE, "{case} {path}");
+                        let bytes = crate::find::<Vec<u8>>(answer.id).unwrap().to_vec();
+                        assert!(crate::free(answer.id));
+                        if holds(&bytes, typed) {
+                            leaks.push(format!("{case} {path}: tells the text"));
+                        }
+                        (path, bytes)
+                    });
+                    let handle = find::<PageHandle>(id).unwrap();
+                    {
+                        let mut guard = handle.lock().unwrap();
+                        let live = guard.as_mut().unwrap();
+                        let host = crate::page::Spoken(sensitive, None);
+                        let spoken_rows = live.page.spoken_nodes(&host).unwrap();
+                        let (told_rows, _) = live.page.told_nodes(&host, area, &mut live.metrics, None).unwrap().unwrap();
+                        for (path, rows) in [("spoken rows", &spoken_rows), ("told rows", &told_rows)] {
+                            if rows.iter().any(|row| [row.value.as_deref().unwrap_or_default(), &row.label, &row.help].iter().any(|text| text.contains(typed))) {
+                                leaks.push(format!("{case} {path}: hold the text"));
+                            }
+                        }
+                        if sensitive {
+                            assert!(spoken_rows.iter().any(|row| row.role == *role && row.label == *name), "{case}");
+                            assert!(answers.iter().all(|(_, bytes)| holds(bytes, name)), "{case}");
+                        }
+                    }
+                    assert!(crate::free(id));
+                    answers
+                });
+                for ((path, short), (_, long)) in answers[0].iter().zip(&answers[1]) {
+                    if short != long {
+                        leaks.push(format!("{case} {path}: changes with the text"));
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
     fn a_private_field_tells_its_document_the_length_and_a_masked_one_the_text() {
         use loom_runtime::controls::keyboard::COMMAND;
         install_field_host();
@@ -4838,7 +5263,7 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
         assert_eq!(press(SHIFT), 450.);
     }
 
-    fn install_field_host() {
+    pub(crate) fn install_field_host() {
         use loom_runtime::controls::field_geometry::Placement;
         const AREA: Frame = Frame { x: 10., y: 10., width: 100., height: 28. };
         fn single_line_rows(input: FieldRows<'_>) -> Rows {
@@ -5184,11 +5609,36 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
             assert!(bytes.windows(9).any(|w| w == b"\x83\x04\0\0\0menu"), "{press}");
             assert!(crate::free(answer.id));
             assert_ne!(crate::with_page_snapshot(id, |s| s.revision).unwrap(), revision);
-            assert!(anchor("compose", Null).is_none());
+            assert_eq!(anchor("compose", Null).unwrap(), shown);
             assert_eq!(anchor("compose", Text("opening")).unwrap(), shown);
             assert!(anchor("other", Bool(true)).is_none());
             assert!(crate::free(id));
         }
+    }
+
+    #[test]
+    fn a_tap_that_changes_the_page_opens_a_popover_at_another_named_view() {
+        use Input::{Bool, Double, Int, Null, Text};
+        let id = open(r#"state taps = 0
+        VStack(spacing: 0) {
+            Rect().frame(width: 200, height: 50).id("badge")
+            Rect().frame(width: 200, height: 50).id("change").onTap { taps = taps + 1; emit("pick", "badge") }
+            Rect().frame(width: 200, height: 10 + taps)
+        }"#);
+        let revision = || crate::with_page_snapshot(id, |s| s.revision).unwrap();
+        let shown = revision();
+        assert!(super::super::page_presented(id, shown));
+        let anchor = |name, scope| super::super::queries::query(id, &[Text("popoverAnchor"), Text(name), Null, Double(0.), scope]);
+        let badge = anchor("badge", Null).unwrap();
+        asked(id, &[Int(0), Int(100), Int(75), Int(1)]);
+        asked(id, &[Int(1), Int(100), Int(75), Null, Bool(false)]);
+        assert_ne!(revision(), shown);
+        assert_eq!(anchor("badge", Text("opening")).as_ref(), Some(&badge));
+        assert!(anchor("badge", Bool(true)).is_none());
+        assert_eq!(anchor("badge", Null).as_ref(), Some(&badge));
+        asked(id, &[Int(7)]);
+        assert_eq!(anchor("badge", Text("opening")).as_ref(), Some(&badge));
+        assert!(crate::free(id));
     }
 
     #[test]
@@ -5408,7 +5858,7 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
     }
 
     fn asked(id: u64, event: &[Input<'_>]) -> Vec<u8> {
-        let surface = [200, 100, 0, 1, 1, 0, 1, 1].map(Input::Int);
+        let surface = [200, 100, 0, 1, 1, 4096, 1, 1].map(Input::Int);
         let packet = [Input::List(&surface), Input::List(&[]), Input::List(&[Input::Int(0); 3]), Input::List(&[Input::List(event)])];
         let answer = dispatch(id, Some(&[b"LPI1", &written(&packet)[..]].concat()));
         assert_eq!(answer.state, crate::DONE, "{event:?}");
@@ -5951,7 +6401,9 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
 
     fn reported(id: u64, now: f64, events: &[Input<'_>]) -> Vec<u8> {
         use Input::{Bool, Int, List};
-        let packet = [List(&small_surface(now)), List(&[]), List(&[Int(100), Int(80), Int(0), Bool(true)]), List(events)];
+        let mut surface = small_surface(now);
+        surface[5] = Int(4096);
+        let packet = [List(&surface), List(&[]), List(&[Int(100), Int(80), Int(0), Bool(true)]), List(events)];
         let answer = dispatch(id, Some(&[b"LPI1", &written(&packet)[..]].concat()));
         assert_eq!(answer.state, crate::DONE, "{events:?}");
         let data = find::<Vec<u8>>(answer.id).unwrap().to_vec();
@@ -6012,6 +6464,33 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
         assert_eq!(click(scroll), None);
         assert!(crate::page_presented(id, revision()));
         assert_eq!(click(scroll), Some(found));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_window_opens_at_its_button_before_the_hover_is_drawn() {
+        use Input::{Bool, Int, List, Null, Text};
+        let id = hosted(r##"state over = false
+            ScrollView {
+                Rect().fill(over ? "#ff0000" : "#00ff00").frame(width: 40, height: 40)
+                    .onHover { over = hovering; emit("open") }.onTap { emit("open") }.id("emoji")
+                Rect().frame(width: 40, height: 200)
+            }.fillWidth().fillHeight().id("page")"##);
+        let anchor = |scroll, scope| crate::page::queries::query(id, &[Text("popoverAnchor"), Text("emoji"), scroll, Int(0), scope]);
+        let revision = || crate::with_page_snapshot(id, |s| s.revision).unwrap();
+        assert_eq!(anchor(Null, Null), None);
+        let shown = revision();
+        assert!(crate::page_presented(id, shown));
+        let found = anchor(Null, Null).unwrap();
+        let [page, button] = [0, 8].map(|at| Int(i64::from_le_bytes(found[at..at + 8].try_into().unwrap())));
+        let (held, scroll) = (List(&[page, button]), Int(crate::with_page_snapshot(id, |s| s.layout.unique_instance(s.session, "page", None).unwrap()[0]).unwrap().unwrap().into()));
+        assert_eq!(anchor(scroll, held), Some(found.clone()));
+        reported(id, 1., &[List(&[Int(2), Int(20), Int(20), Null, Bool(false)])]);
+        assert_ne!(revision(), shown);
+        assert_eq!([anchor(Null, Null), anchor(Null, held)], [Some(found.clone()), Some(found.clone())]);
+        assert_eq!([anchor(scroll, Null), anchor(scroll, held)], [None, None]);
+        assert!(crate::page_presented(id, revision()));
+        assert_eq!(anchor(scroll, held), Some(found));
         assert!(crate::free(id));
     }
 
@@ -6832,6 +7311,69 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
         assert_eq!(read("second").as_deref(), Some("1234"));
         assert_eq!(write("first", ""), [1]);
         assert_eq!(read("second").as_deref(), Some("1234"));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_secure_private_field_shows_its_dots_and_its_placeholder_only_when_empty() {
+        use loom_runtime::controls::field_label::FieldLabel;
+        install_field_host();
+        let id = open(r#"VStack {
+            TextField("Password").secure().secretField("held").frame(width: 200, height: 40)
+            TextField("Again").secure().secretField("again").frame(width: 200, height: 40)
+        }"#);
+        let labels = || {
+            crate::with_painted_page(id, |s| {
+                let labels = s.display.layers.iter().filter_map(|layer| FieldLabel::read(s.layout, s.session, layer).unwrap());
+                labels.map(|label| label.text).collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(labels(), ["Password", "Again"]);
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(id, Typed::Text("pass"));
+        assert_eq!(labels(), ["••••", "Again"]);
+        type_field(id, Typed::Focus(Some(1), None));
+        assert_eq!(labels(), ["••••", "Again"]);
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(id, Typed::Select([4, 4]));
+        type_field(id, Typed::Text("e"));
+        assert_eq!(labels(), ["•••••", "Again"]);
+        let cleared = crate::page::queries::query(id, &[Input::Text("secretField"), Input::Text("held"), Input::Text("")]);
+        assert_eq!(cleared.unwrap(), [1]);
+        type_field(id, Typed::Focus(None, None));
+        assert_eq!(labels(), ["Password", "Again"]);
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_private_field_without_dots_shows_what_is_typed_between_its_prefix_and_suffix() {
+        use loom_runtime::controls::field_label::FieldLabel;
+        install_field_host();
+        let id = open(r#"VStack {
+            TextField("Code").secretField("code").frame(width: 200, height: 40)
+            TextField("Name").secretField("name").prefix("p/").suffix("bot").frame(width: 200, height: 40)
+        }"#);
+        let labels = || {
+            crate::with_painted_page(id, |s| {
+                let labels = s.display.layers.iter().filter_map(|layer| FieldLabel::read(s.layout, s.session, layer).unwrap());
+                labels.map(|label| label.text).collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(labels(), ["Code", "p/bot"]);
+        type_field(id, Typed::Focus(Some(0), None));
+        type_field(id, Typed::Text("4821"));
+        assert_eq!(labels(), ["4821", "p/bot"]);
+        type_field(id, Typed::Focus(Some(1), None));
+        assert_eq!(labels(), ["4821", "p/bot"]);
+        type_field(id, Typed::Text("loom"));
+        assert_eq!(labels(), ["4821", "p/loombot"]);
+        type_field(id, Typed::Focus(None, None));
+        assert_eq!(labels(), ["4821", "p/loombot"]);
+        let cleared = crate::page::queries::query(id, &[Input::Text("secretField"), Input::Text("code"), Input::Text("")]);
+        assert_eq!(cleared.unwrap(), [1]);
+        assert_eq!(labels(), ["Code", "p/loombot"]);
         assert!(crate::free(id));
     }
 

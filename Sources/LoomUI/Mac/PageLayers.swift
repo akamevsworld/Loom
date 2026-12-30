@@ -9,8 +9,6 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
     var mediaOwnerView: LoomHost? { mediaVisibilityView ?? hostView }
     var theme: LoomTheme { didSet { themeGeneration &+= 1; suppliedWallpaper = nil } }
     var isPiece = false
-    weak var pieceDriver: LoomFrameDriver?
-    var frameDriver: LoomFrameDriver? { pieceDriver ?? hostView as? LoomFrameDriver }
     private(set) lazy var screenWallpapers = NSHashTable<Element>.weakObjects()
     var materialTint: (value: Value, generation: Int, color: CGColor)?
     private(set) var themeGeneration = 0
@@ -53,7 +51,6 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
     var emitterGate = LoomUserActionGate(runsPerAction: LoomEffectBudget.plugin.emitters)
     var shaderLibrary: Int?, portableShaders: Set<String> = []
     var hostedLayers: LoomHostedLayerFactory?, hostedLayerFilter: LoomHostedLayerFilter?
-    var followsMedia = false
     func offersHostedLayer(_ e: Element) -> Bool {
         hostedLayers != nil && (hostedLayerFilter?(e) ?? true)
     }
@@ -71,16 +68,11 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
     var raisedHost: (() -> CALayer?)?
     var raisedClipsToRoot = true
     var lowered: [ObjectIdentifier: LoomRaisedAnchor] = [:] { didSet { noteRoutes() } }
-    var scrollRaised: [ObjectIdentifier: LoomRaisedAnchor] = [:] { didSet { noteRoutes() } }
-    var overMedia = LoomOverMediaMarks() { didSet { noteRoutes() } }
-    private(set) var routesRaised = false
     private(set) var hostsLeaveTheirTree = false
 
     private func noteRoutes() {
-        routesRaised = !raised.isEmpty || !scrollRaised.isEmpty || !overMedia.isEmpty
         hostsLeaveTheirTree = !raised.isEmpty || !lowered.isEmpty || !presentations.isEmpty
     }
-    var liftsOverMedia = false
     let followHub = LoomFollowHub()
     private(set) lazy var pausedLayers = NSHashTable<CALayer>.weakObjects()
     var createdSincePause: [CALayer] = []
@@ -113,11 +105,6 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
     var glassPool: [LoomGlassKey: [LoomGlass]] { get { glassPoolBox.items } set { glassPoolBox.items = newValue } }
     private(set) lazy var hostedGlassPool = LoomHostedGlassPool<LoomHostedGlassSlot>()
     var metalGlass = LoomMetalGlassBoard()
-    var glassVisible: CGRect?, hostedGlassChecked: CGRect?
-    var hostedGlassTravel: CGFloat = 0
-    var hostedGlassScrolls: [ObjectIdentifier: CGPoint] = [:]
-    private(set) lazy var parkedHostedGlass = NSMapTable<LoomLayer, Element>.weakToWeakObjects()
-    private(set) lazy var liveHostedGlass = NSMapTable<LoomLayer, Element>.weakToWeakObjects()
     var glassFactory: LoomGlassFactory?, glassGroupFactory: LoomGlassGroupFactory?
     private(set) lazy var glassTierPool = LoomGlassTierPool<LoomGlassTier>()
     var liveGlassGroups: [ObjectIdentifier: LoomHostedGlassGroupSlot] = [:]
@@ -128,11 +115,10 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
     func blendingGlassRole(_ e: Element) -> LoomBlendingGlassRole {
         let id = ObjectIdentifier(e)
         return LoomBlendingGlassRole(e, in: (hostView as? LoomView)?.runtime.document,
-                                     isRaised: raised[id] != nil || lowered[id] != nil || scrollRaised[id] != nil || lifted === e)
+                                     isRaised: raised[id] != nil || lowered[id] != nil || lifted === e)
     }
 
     var glassMotionPassStart: CFTimeInterval?
-    var pendingBlendingGlass: [(layer: LoomLayer, slot: LoomHostedGlassSlot, spec: LoomGlassSpec)] = []
     var glassPlacementClock: () -> CFTimeInterval = CACurrentMediaTime
     var scheduleGlassPlacement: (CFTimeInterval, DispatchWorkItem) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -190,20 +176,6 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
             guard let layer = media.parent, media.hasMedia else { inlineMediaLayers.remove(media); continue }
             media.updatePlayback(visible: backgroundPlayback ? nil : visible) { layer.convert($0, to: root) }
         }
-    }
-
-    private(set) lazy var glassWaves = NSHashTable<GlassWaveLayer>.weakObjects()
-    var fireTimersVisible = false {
-        didSet {
-            guard fireTimersVisible != oldValue else { return }
-            for w in glassWaves.allObjects { w.visible = fireTimersVisible }
-        }
-    }
-
-    func adopt(_ w: GlassWaveLayer) {
-        glassWaves.add(w)
-        w.state.frameDriver = frameDriver
-        w.visible = fireTimersVisible
     }
 
     var mediaDust: NSHashTable<LoomMediaDustLayer>?, particleEmitters: NSHashTable<LoomEmitterLayer>?
@@ -278,7 +250,6 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
 
     private func frameInRoot(_ frame: CGRect, in layer: CALayer) -> CGRect {
         if !raised.isEmpty || !lowered.isEmpty, let r = raisedFrame(layer, frame: frame) { return r }
-        if !scrollRaised.isEmpty, let r = scrollRaisedFrame(layer, frame: frame) { return r }
         if LoomShaders.live > 0, let r = shadedFrameInRoot(layer, frame: frame) { return r }
         return layer.convert(frame, to: root)
     }
@@ -454,7 +425,7 @@ class LoomPageLayers: LoomHostedMediaHost, LoomSurfaceHost, LoomTextLayerHost, L
             if cachedScrollLayer === scroll {
                 window = cachedScrollWindow
             } else {
-                window = scroll.presentedRect(offset: e.scrollOffset, size: scroll.bounds.size)
+                window = CGRect(origin: e.scrollOffset, size: scroll.bounds.size)
                 cachedScrollLayer = scroll
                 cachedScrollWindow = window
             }

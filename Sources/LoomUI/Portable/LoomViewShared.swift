@@ -23,7 +23,7 @@ public extension LoomView {
     static var buttonPointer = false
     static var buttonFeedback = false
     static var buttonHoverFallback = true
-    package static var buttonFeedbackFlags: Int { buttonFeedback ? 16384 | (buttonHoverFallback ? 32768 : 0) : 0 }
+    package static var buttonFeedbackFlags: Int { (buttonFeedback ? 16384 | (buttonHoverFallback ? 32768 : 0) : 0) | (allowsPressScaling ? 0 : 2097152) }
     static var allowsPressScaling = true
     static var showsRedraws = LoomRedrawMarks.shownAtStart { didSet { if showsRedraws != oldValue { LoomRedrawMarks.show(showsRedraws) } } }
     static var glideActive: Bool { LoomTraceClock.glideActive }
@@ -285,7 +285,6 @@ extension LoomView {
     var interactionRoot: Element { runtime.root }
     var interactionBounds: CGRect { bounds }
     func interactionElement(_ id: String) -> Element? { element(id: id) }
-    func interactionRadius(_ element: Element) -> CGFloat { element.appKitLayer?.cornerRadius ?? 0 }
     func makeInteractionProxy(_ id: String) -> LoomInteractionView { LoomInteractionView(host: self, elementId: id) }
 
     func attachInteractionProxy(_ proxy: LoomInteractionView) {

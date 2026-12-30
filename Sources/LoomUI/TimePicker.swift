@@ -1,5 +1,6 @@
 import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 
 extension LoomView {
     public var focusesKeyField: Bool { focusedKeyField != nil }
@@ -26,7 +27,7 @@ extension LoomView {
 
     func resignKeyFieldFocus() {
         guard focusesKeyField else { return }
-        window?.makeFirstResponder(nil)
+        performHandling { _ = window?.makeFirstResponder(nil) }
     }
 
     func timePickerMouseDown(_ p: CGPoint) -> Bool {
@@ -92,32 +93,16 @@ extension LoomKeyFieldLayer {
 }
 
 extension KeyEntryLayer: LoomKeyFieldLayer, LoomKeyEntryTarget {
-    var selectedText: String { state.entry.selected }
-    var selectedRange: NSRange { state.selectedRange }
-    var fullRange: NSRange { state.fullRange }
-    var spokenLabel: String? { state.accessibilityLabel }
-    var spokenValue: String? { state.accessibilityValueDescription }
-    var isUnlocked: Bool { !state.locked }
+    var selectedText: String { shown.selected }
+    var selectedRange: NSRange { shown.utf16Range(shown.selection) }
+    var fullRange: NSRange { NSRange(location: 0, length: text.utf16.count) }
+    var spokenLabel: String? { label.isEmpty ? nil : label }
+    var spokenValue: String? { spoken.isEmpty ? nil : spoken }
+    var isUnlocked: Bool { !locked }
 
-    func keyDown(_ event: LoomInputEvent) -> Bool {
-        switch state.key(event.keyCode, shift: event.eventModifiers.contains(.shift), busy: isBusy) {
-        case let .moveFocus(forward): moveFocus(forward: forward)
-        case let .send(record): send(record)
-        case .interpret: responder.interpret(event)
-        case .ignored: break
-        }
-        return true
-    }
-
-    func string(in range: NSRange) -> String { state.string(in: range) }
-    func insert(_ text: String) { send(state.insert(text, busy: isBusy)) }
-    func perform(command: String) -> Bool { perform(state.action(for: command, busy: isBusy)) }
-    func selectAll() { send(state.selectAll(busy: isBusy)) }
-    func cut() -> (() -> Void)? { state.cut(busy: isBusy).map { record in { self.send(record) } } }
-    func paste(_ text: () -> String?) { send(state.paste(busy: isBusy, text)) }
-    func validates(_ command: String?, pasteboardHasText: () -> Bool) -> Bool { state.validates(command, busy: isBusy, pasteboardHasText: pasteboardHasText) }
-    func replaceText(with text: String) { send(state.set(text, busy: isBusy)) }
-    func select(_ range: NSRange) { send(state.select(range, busy: isBusy)) }
+    func string(in range: NSRange) -> String { (text as NSString).substring(with: NSIntersectionRange(range, fullRange)) }
+    func replaceText(with text: String) { if takesEdits { send(LoomKeyEntry.text("set", text)) } }
+    func select(_ range: NSRange) { if takesEdits { send(LoomKeyEntry.select(shown.characterRange(range))) } }
 
     func takeFocus() {
         guard !isFocused, responder.acceptsFirstResponder else { return }
@@ -125,8 +110,8 @@ extension KeyEntryLayer: LoomKeyFieldLayer, LoomKeyEntryTarget {
     }
 
     func confirm() -> Bool {
-        guard state.accepts(busy: isBusy) else { return false }
-        submit()
+        guard takesEdits else { return false }
+        if let view, let e = owner { view.keyFieldSubmitted(e, text) }
         return true
     }
 }
@@ -390,113 +375,32 @@ final class LoomTimeTextLayer: LoomActionlessCALayer {
     }
 }
 
-final class LoomCodeCell {
-    private static let font: LoomFont = {
-        if #available(macOS 10.15, *) { return .monospacedSystemFont(ofSize: 24, weight: .medium) }
-        return LoomFont.named("Menlo-Regular", size: 24) ?? .systemFont(ofSize: 24)
-    }()
-
-    let layer = CALayer()
-    private var text: LoomTimeTextLayer?
-
-    init() {
-        layer.anchorPoint = .zero
-        layer.cornerRadius = 10
-        if #available(macOS 10.15, *) { layer.cornerCurve = .continuous }
-        layer.masksToBounds = true
-        layer.borderWidth = 1
-        layer.delegate = LoomActionlessDelegate.shared
-    }
-
-    func place(in frame: CGRect, scale: CGFloat) {
-        layer.bounds = CGRect(origin: .zero, size: frame.size)
-        layer.position = frame.origin
-        if let text { place(text, in: LoomCodeDigitMotion(size: text.measure(), scale: scale).frame) }
-    }
-
-    private func place(_ text: LoomTimeTextLayer, in frame: CGRect) {
-        text.bounds = CGRect(origin: .zero, size: frame.size)
-        text.position = frame.origin
-    }
-
-    func paint(_ digit: Int?, fill: CGColor, border: CGColor, color: CGColor, scale: CGFloat) {
-        layer.backgroundColor = fill
-        layer.borderColor = border
-        if let text, let digit { text.configure(string: "\(digit)", color: color, fill: nil, scale: scale) }
-    }
-
-    func show(_ digit: Int?, color: CGColor, scale: CGFloat, animated: Bool) {
-        if let old = text {
-            text = nil
-            if animated { leave(old, scale: scale) } else { old.removeFromSuperlayer() }
-        }
-        guard let digit else { return }
-        let next = LoomTimeTextLayer()
-        next.font = Self.font
-        next.anchorPoint = .zero
-        next.configure(string: "\(digit)", color: color, fill: nil, scale: scale)
-        let motion = LoomCodeDigitMotion(size: next.measure(), scale: scale)
-        place(next, in: motion.frame)
-        layer.addSublayer(next)
-        text = next
-        if animated { appear(next, motion) }
-    }
-
-    private func appear(_ text: LoomTimeTextLayer, _ motion: LoomCodeDigitMotion) {
-        let ease = LoomCodeDigitMotion.ease
-        text.add(ease.animation(keyPath: "opacity", from: 0, to: 1), forKey: "opacity")
-        text.add(ease.animation(keyPath: "position", from: NSValue(point: motion.start), to: NSValue(point: motion.frame.origin)), forKey: "position")
-        let spring = LoomCodeDigitMotion.spring.animation(keyPath: "transform", from: NSValue(caTransform3D: CATransform3D(motion.small)), to: NSValue(caTransform3D: CATransform3D(motion.full)))
-        spring.speed = LoomCodeDigitMotion.springSpeed(settling: spring.duration)
-        text.add(spring, forKey: "transform")
-    }
-
-    private func leave(_ text: LoomTimeTextLayer, scale: CGFloat) {
-        let ease = LoomCodeDigitMotion.ease, motion = LoomCodeDigitMotion(size: text.bounds.size, scale: scale)
-        let fade = ease.animation(keyPath: "opacity", from: text.presentation()?.opacity ?? text.opacity, to: 0)
-        fade.delegate = LoomAnimationCompletion { [weak text] _ in text?.removeFromSuperlayer() }
-        let shrink = ease.animation(keyPath: "transform", from: NSValue(caTransform3D: CATransform3D(motion.full)), to: NSValue(caTransform3D: CATransform3D(motion.gone)))
-        for (key, animation) in [("opacity", fade), ("transform", shrink)] {
-            animation.isRemovedOnCompletion = false
-            animation.fillMode = .forwards
-            text.add(animation, forKey: key)
-        }
-    }
-}
-
 extension CodeFieldLayer: LoomKeyFieldLayer, LoomPastingFieldTarget, LoomFieldGroupTarget, LoomFieldPartTarget {
-    var cellLayers: [CALayer] { cells.map(\.layer) }
-
     func keyDown(_ event: LoomInputEvent) -> Bool {
-        switch LoomCodeFieldKey(event, locked: locked, busy: isBusy) {
-        case let .digit(digit): type(digit)
-        case .delete: delete()
-        case let .move(right): move(right: right, wrap: true)
-        case .submit: invoke()
+        let key = LoomCodeFieldKey(event, locked: locked, busy: isBusy)
+        switch key {
         case let .leave(forward): view?.moveFocus(from: self, forward: forward)
-        case .refuse:
-            if let i = focusedCell, i < cells.count { shake(i) }
-            LoomView.beep()
         case .ignore: break
         case .pass: return false
+        default: press(key, code: event.keyCode, shift: event.eventModifiers.contains(.shift))
         }
         return true
     }
 
-    func paste(_ texts: () -> [String]?) {
-        guard !locked, !isBusy, let texts = texts(), let digits = LoomCodeEntry.pasted(texts) else { return }
+    func paste() {
+        guard !locked, !isBusy, let digits = LoomHostPasteboard.texts.flatMap(LoomCodeEntry.pasted) else { return }
         insert(digits)
     }
 
     var isEnabled: Bool { !locked }
-    var spokenLabel: String? { label.isEmpty ? nil : label }
+    var spokenLabel: String? { owner.flatMap { $0.style.accessibilityLabel.isEmpty ? nil : $0.style.accessibilityLabel } }
     var spokenValue: String { code }
     var spokenFields: [AnyObject] { accessibilityCells }
     var spokenGroup: AnyObject { accessibilityGroup }
 
-    func spokenLabel(at index: Int) -> String? { cellName(index) }
-    func spokenValue(at index: Int) -> String? { cellValue(index) }
-    func screenFrame(at index: Int) -> CGRect { screenFrame(index) }
-    func isFocused(at index: Int) -> Bool { isCellFocused(index) }
+    func spokenLabel(at index: Int) -> String? { LoomCodeFieldNames { view?.runtime.environment?.localized($0) }.cell(index, of: places.count) }
+    func spokenValue(at index: Int) -> String? { digits.indices.contains(index) ? digits[index].map(String.init) ?? "" : "" }
+    func screenFrame(at index: Int) -> CGRect { index < places.count ? view?.screenRect(cellFrame(index), in: self) ?? .zero : .zero }
+    func isFocused(at index: Int) -> Bool { isFocused && focusedCell == index }
     func adjust(_ index: Int, up: Bool) -> Bool { false }
 }

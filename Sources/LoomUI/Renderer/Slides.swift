@@ -50,7 +50,6 @@ extension Screen {
     }
 
     func stepSlides(at time: Double, pagers: Bool? = nil) {
-        if pagers == true { steppedPagers = true }
         for (id, slide) in slides {
             guard let strip = slide.strip else {
                 slides[id] = nil
@@ -69,6 +68,6 @@ extension Screen {
         guard let slide = slides.removeValue(forKey: ObjectIdentifier(strip)) else { return }
         slide.move(to: nil)
         landed = true
-        loom_host_redraw()
+        requestHostFrame(267)
     }
 }

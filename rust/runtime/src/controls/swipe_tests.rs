@@ -109,6 +109,21 @@ fn an_option_fills_what_the_document_leaves_out() {
 }
 
 #[test]
+fn an_option_without_a_title_has_its_id_and_an_empty_title_stays_empty() {
+    let read = Record(&[("id", Text("Read")), ("icon", Text("eye")), ("color", Text("red"))]);
+    let skip = Record(&[("id", Text("skip")), ("title", Text(""))]);
+    let later = Record(&[("id", Text("later")), ("title", Text("Later")), ("destructive", Bool(true))]);
+    let row = Record(&[("leading", List(&[read, skip])), ("trailing", List(&[later]))]);
+    let shown = |direction| -> Vec<_> {
+        let items = items(row, direction, false).into_iter();
+        items.map(|item| (item.id, item.title, item.icon, item.destructive)).collect()
+    };
+    let option = |id: &str, title: &str, icon: &str, destructive| (id.to_owned(), title.to_owned(), icon.to_owned(), destructive);
+    assert_eq!(shown(1.), [option("Read", "Read", "eye", false), option("skip", "", "", false)]);
+    assert_eq!(shown(-1.), [option("later", "Later", "", true)]);
+}
+
+#[test]
 fn a_clear_color_of_an_option_is_none() {
     for name in ["clear", "none", "#zz"].map(Text) {
         let option = Record(&[("id", Text("pin")), ("color", name), ("iconColor", name), ("textColor", name)]);
@@ -564,6 +579,50 @@ fn primary_action_follows_direction_and_destructive_changes_parameters() {
         row.configure(|d| (d, 100.), false);
         assert_eq!(row.run.motion.destructive, destructive);
     }
+}
+
+#[test]
+fn the_single_button_sets_the_destructive_flag_on_the_motion() {
+    use loom_motion::{ButtonLabel, Size, SwipeLayout, SwipeMetrics};
+
+    const SIDES: Input<'static> = Record(&[
+        ("leading", List(&[PIN])),
+        ("trailing", List(&[Record(&[("id", Text("delete")), ("destructive", Bool(true))])])),
+    ]);
+    for (direction, id, destructive) in [(1., "pin", false), (-1., "delete", true)] {
+        let run = Run::new(direction, 10., SwipeMotion::default());
+        let mut row = Row::new(0, items(SIDES, direction, false), run);
+        let expected = Item {
+            id: id.into(),
+            title: id.into(),
+            destructive,
+            ..Default::default()
+        };
+        assert_eq!(row.primary(), Some(&expected));
+        let buttons = vec![ButtonLabel { title: Size { width: 40., height: 14. }, icon: None }];
+        let layout = SwipeLayout {
+            metrics: SwipeMetrics::fitting(50., &buttons, false, 14.),
+            buttons,
+            direction,
+            size: Size { width: 300., height: 50. },
+            scale: 2.,
+        };
+        row.configure(|d| layout.parameters(d), false);
+        assert_eq!(row.run.motion.parameters().is_destructive, destructive);
+    }
+}
+
+#[test]
+fn closing_a_one_button_row_clears_a_press_outside_its_options() {
+    let run = Run::new(-1., 10., SwipeMotion::default());
+    let options = items(Record(&[("trailing", List(&[PIN]))]), -1., false);
+    let mut row = Row::new(0, options, run);
+    row.begin();
+    row.buttons.pressed = Some(1);
+    row.completion = Some(0);
+    row.close(12., false);
+    assert!(!row.buttons.tracking && row.buttons.pressed.is_none() && row.completion.is_none());
+    assert_eq!(row.run.time, 12.);
 }
 
 #[test]

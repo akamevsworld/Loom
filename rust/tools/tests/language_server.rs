@@ -8,7 +8,7 @@ use loom_tools::{
     protocol::Fields,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -398,6 +398,128 @@ fn saving_an_incomplete_page_keeps_only_current_module_errors() {
     let issues = c.issues();
     assert!(!issues[&page].is_empty());
     assert!(issues[&parts].is_empty());
+}
+
+#[test]
+fn opening_a_module_under_another_uri_clears_its_saved_errors_for_every_caller() {
+    let bad = "component Tile() { Text(missing) }";
+    let root = Folder::new(&[("parts.loom", bad), ("other.loom", bad)]);
+    let saved = root.uri("parts.loom");
+    let other = root.uri("other.loom");
+    let unfinished = root.uri("unfinished.loom");
+    for opened in [saved.clone(), saved.replace("parts.loom", "p%61rts.loom")] {
+        let mut c = Client::new();
+        for name in ["one.loom", "two.loom"] {
+            c.open(&root.uri(name), "import \"./parts.loom\"\nTile()");
+        }
+        c.open(&unfinished, "import \"./other.loom\"\nTile()");
+        let issues = c.issues();
+        assert_eq!(
+            issues[&saved][0].string("message"),
+            Some("unknown name missing")
+        );
+        assert_eq!(issues[&other], issues[&saved]);
+        c.change(&unfinished, r#"{"text":"import \"./other.loom\"\nTile("}"#);
+        assert_eq!(c.issues()[&other], issues[&other]);
+
+        c.open(&opened, "component Tile(title) { Text(title) }");
+        let check = |c: &mut Client, version| {
+            let mut sent = BTreeSet::new();
+            while c.0.has_work() {
+                let Some(message) = c.0.work() else { continue };
+                let params = message.field("params");
+                let uri = params.string("uri").unwrap();
+                let list = params.field("diagnostics").as_list().unwrap();
+                if uri == saved || uri == opened {
+                    assert!(list.is_empty(), "{uri} {list:?}");
+                    assert_eq!(
+                        params.integer("version"),
+                        (uri == opened).then_some(version)
+                    );
+                } else if uri == other {
+                    assert_eq!(list, issues[&other]);
+                }
+                sent.insert(uri.to_owned());
+            }
+            assert!(sent.contains(&opened) && sent.contains(&other));
+            if version == 1 {
+                assert!(sent.contains(&saved));
+            }
+        };
+        check(&mut c, 1);
+        c.change(
+            &opened,
+            r#"{"text":"component Tile(label) { Text(label) }"}"#,
+        );
+        check(&mut c, 2);
+        c.tell("textDocument/didClose", &at(&opened, 0, 0));
+        assert_eq!(c.issues()[&saved], issues[&saved]);
+    }
+}
+
+#[test]
+fn opening_a_module_clears_the_old_uri_even_without_another_import_check() {
+    let root = Folder::new(&[("parts.loom", "component Tile() { Text(missing) }")]);
+    let page = root.uri("main.loom");
+    let parts = root.uri("parts.loom");
+    let escaped = parts.replace("parts.loom", "p%61rts.loom");
+    for pending in [true, false] {
+        let mut c = Client::new();
+        c.open(&page, "import \"./parts.loom\"\nTile()");
+        if pending {
+            let first = c.0.work().unwrap();
+            assert_eq!(first.field("params").string("uri"), Some(page.as_str()));
+        } else {
+            let old = &c.issues()[&parts];
+            assert_eq!(old[0].string("message"), Some("unknown name missing"));
+            c.change(&page, r#"{"text":"Tile("}"#);
+            assert_eq!(&c.issues()[&parts], old);
+        }
+        c.open(&escaped, "component Tile() {}");
+        let mut cleared = false;
+        while c.0.has_work() {
+            let Some(message) = c.0.work() else { continue };
+            let params = message.field("params");
+            if params.string("uri") == Some(&parts) {
+                assert!(params.field("diagnostics").as_list().unwrap().is_empty());
+                cleared = true;
+            }
+        }
+        assert!(cleared);
+    }
+}
+
+#[test]
+fn a_pending_clear_follows_the_open_documents_at_publication() {
+    let root = Folder::new(&[("parts.loom", "component Tile() { Text(missing) }")]);
+    let page = root.uri("main.loom");
+    let saved = root.uri("parts.loom");
+    let escaped = saved.replace("parts.loom", "p%61rts.loom");
+    for close in [true, false] {
+        let mut c = Client::new();
+        c.open(&page, "import \"./parts.loom\"\nTile()");
+        let old = &c.issues()[&saved];
+        assert_eq!(old[0].string("message"), Some("unknown name missing"));
+        c.change(&page, r#"{"text":"import \"./parts.loom\"\nTile("}"#);
+        assert_eq!(&c.issues()[&saved], old);
+        c.open(&escaped, "component Tile() {}");
+        if close {
+            c.tell("textDocument/didClose", &at(&escaped, 0, 0));
+            assert_eq!(&c.issues()[&saved], old);
+        } else {
+            c.open(&saved, "component Tile() {}");
+            let mut published = false;
+            while c.0.has_work() {
+                let Some(message) = c.0.work() else { continue };
+                let params = message.field("params");
+                if params.string("uri") == Some(&saved) {
+                    assert_eq!(params.integer("version"), Some(1));
+                    published = true;
+                }
+            }
+            assert!(published);
+        }
+    }
 }
 
 #[test]
@@ -890,6 +1012,118 @@ fn cross_file_definitions_references_and_open_module_changes() {
             .field("result"),
         &Value::Null
     );
+}
+
+#[test]
+fn a_new_relative_module_is_visible_before_its_first_save() {
+    let root = Folder::new(&[(
+        "other.loom",
+        "import \"./shared tile.loom\"\nTile(text: \"ok\")",
+    )]);
+    fs::create_dir(root.0.join("pages")).unwrap();
+    let parts = root.uri("shared tile.loom");
+    let page = root.uri("pages/main.loom");
+    let view = "import p from \"../shared tile.loom\"\np.Tile(text: \"Hi\")";
+    let pos = at(&page, 1, 3);
+    for importer_first in [true, false] {
+        let mut c = Client::new();
+        if importer_first {
+            c.open(&page, view);
+            assert!(!c.issues()[&page].is_empty());
+        }
+        c.open(&parts, "\ncomponent Tile(text) { Text(text) }");
+        if !importer_first {
+            c.open(&page, view);
+        }
+        assert!(c.issues()[&page].is_empty());
+        let reply = c.ask("textDocument/definition", &pos);
+        assert_eq!(reply.field("result").string("uri"), Some(parts.as_str()));
+        assert_eq!(span(reply.field("result").field("range")), [1, 10, 1, 14]);
+        let refs = c.ask("textDocument/references", &position(&parts, 1, 11, false));
+        let uses = refs.field("result").as_list().unwrap();
+        assert_eq!(uses.len(), 2);
+        for uri in [&page, &root.uri("other.loom")] {
+            assert!(uses.iter().any(|r| r.string("uri") == Some(uri)));
+        }
+        let items = c.ask("textDocument/completion", &at(&page, 1, 2));
+        let labels = items.field("result").field("items").as_list().unwrap();
+        assert_eq!(labels[0].string("label"), Some("Tile"));
+        assert_eq!(
+            hover_signature(&c.ask("textDocument/hover", &pos)),
+            "p.Tile(text)"
+        );
+        let help = c.ask("textDocument/signatureHelp", &at(&page, 1, 7));
+        let signatures = help.field("result").field("signatures").as_list().unwrap();
+        assert_eq!(signatures[0].string("label"), Some("p.Tile(text)"));
+        c.change(
+            &parts,
+            r#"{"text":"component Tile(text) { Text(missing) }"}"#,
+        );
+        assert_eq!(
+            c.issues()[&parts][0].string("message"),
+            Some("unknown name missing")
+        );
+        c.tell("textDocument/didClose", &at(&parts, 0, 0));
+        assert!(!c.issues()[&page].is_empty());
+        assert_eq!(
+            c.ask("textDocument/definition", &pos).field("result"),
+            &Value::Null
+        );
+    }
+}
+
+#[test]
+fn deleting_an_open_module_keeps_the_buffer_until_close() {
+    let root = Folder::new(&[("parts.loom", "component Old() {}")]);
+    let parts = root.uri("parts.loom");
+    let file = root.0.join("parts.loom");
+    let page = root.uri("page.loom");
+    let mut c = Client::new();
+    c.open(&parts, "component Row() {}");
+    c.open(&page, "import \"./parts.loom\"\nRow()\n");
+    assert!(c.issues()[&page].is_empty());
+    fs::remove_file(&file).unwrap();
+    c.tell(
+        "workspace/didChangeWatchedFiles",
+        &format!(r#"{{"changes":[{{"uri":{},"type":3}}]}}"#, quote(&parts)),
+    );
+    assert!(c.issues()[&page].is_empty());
+    assert_eq!(
+        answers_about_row(&mut c, &page),
+        (true, Some(parts.clone()), 2, true)
+    );
+    fs::write(&file, "component Row(title) { Text(title) }").unwrap();
+    c.tell("textDocument/didClose", &at(&parts, 0, 0));
+    assert_eq!(
+        c.issues()[&page][0].string("message"),
+        Some("missing argument title for Row")
+    );
+}
+
+#[test]
+fn open_buffers_still_obey_the_module_root_and_size_limits() {
+    let root = Folder::new(&[]);
+    let outside = navigation::uri(&root.0.parent().unwrap().join("outside.loom"));
+    let page = root.uri("page.loom");
+    let mut c = Client::new();
+    let row = "component Row() {}";
+    c.open(&outside, row);
+    c.open(&page, "import \"../outside.loom\"\nRow()\n");
+    let missing = (false, None, 0, false);
+    assert_eq!(answers_about_row(&mut c, &page), missing);
+    c.open(
+        &root.uri("large.loom"),
+        &format!("{row}{}", " ".repeat(1 << 20)),
+    );
+    c.open(&page, "import \"./large.loom\"\nRow()\n");
+    assert_eq!(answers_about_row(&mut c, &page), missing);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside.loom", root.0.join("link.loom")).unwrap();
+        c.open(&root.uri("link.loom"), row);
+        c.open(&page, "import \"./link.loom\"\nRow()\n");
+        assert_eq!(answers_about_row(&mut c, &page), missing);
+    }
 }
 
 const HOST_VIEWS: &str = "component GlassTile(text) { Text(text) }";
@@ -1901,3 +2135,204 @@ fn screen_diagnostics_resolve_relative_svg_and_sprite_files() {
         Some("Svg file missing.svg not found")
     );
 }
+
+#[test]
+fn relative_module_types_enums_and_actions_work_in_lsp_requests() {
+    let module = concat!(
+        "type Account { handle: string, active: bool }\n",
+        "enum Filter { all, unread }\n",
+        "func notify(message: string, urgent: bool) { emit(\"notify\", message, urgent) }\n",
+        "async func refresh(id: int, force: bool) -> Account { return [\"handle\": str(id), \"active\": force] }\n",
+    );
+    let root = Folder::new(&[("kit.loom", module)]);
+    let mut c = Client::new();
+    let direct = root.uri("direct.loom");
+    let aliased = root.uri("aliased.loom");
+
+    c.open(
+        &direct,
+        concat!(
+            "import \"./kit.loom\"\n",
+            "state account: Acc\n",
+            "state filter: Filter = .all\n",
+            "on load() {\n",
+            "    notify(\"hi\", true)\n",
+            "    await refresh(1, false)\n",
+            "}\n",
+            "Text(\"ok\")\n",
+        ),
+    );
+    let type_items = c
+        .ask("textDocument/completion", &at(&direct, 1, 18))
+        .field("result")
+        .field("items")
+        .as_list()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.string("label").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(type_items, ["Account"]);
+
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&direct, 2, 16))),
+        "enum Filter { all, unread }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&direct, 4, 6))),
+        "notify(message: string, urgent: bool)"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&direct, 5, 12))),
+        "refresh(id: int, force: bool) -> Account"
+    );
+    let notify_help = c.ask("textDocument/signatureHelp", &at(&direct, 4, 17));
+    assert_eq!(
+        notify_help.field("result").field("signatures").as_list().unwrap()[0].string("label"),
+        Some("notify(message: string, urgent: bool)")
+    );
+    assert_eq!(notify_help.field("result").integer("activeParameter"), Some(1));
+    let refresh_help = c.ask("textDocument/signatureHelp", &at(&direct, 5, 21));
+    assert_eq!(
+        refresh_help.field("result").field("signatures").as_list().unwrap()[0].string("label"),
+        Some("refresh(id: int, force: bool) -> Account")
+    );
+    assert_eq!(refresh_help.field("result").integer("activeParameter"), Some(1));
+
+    c.open(
+        &aliased,
+        concat!(
+            "import M from \"./kit.loom\"\n",
+            "state account: M.Account = [:]\n",
+            "state filter: M.Filter = .all\n",
+            "on load() {\n",
+            "    M.notify(\"hi\", true)\n",
+            "    await M.refresh(1, false)\n",
+            "}\n",
+            "Text(\"ok\")\n",
+        ),
+    );
+    let member_types = c
+        .ask("textDocument/completion", &at(&aliased, 1, 17))
+        .field("result")
+        .field("items")
+        .as_list()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.string("label").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(member_types, ["Account", "Filter"]);
+
+    let await_members = c
+        .ask("textDocument/completion", &at(&aliased, 5, 12))
+        .field("result")
+        .field("items")
+        .as_list()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.string("label").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(await_members, ["refresh"]);
+
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&aliased, 1, 20))),
+        "type M.Account { active: bool, handle: string }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&aliased, 2, 18))),
+        "enum M.Filter { all, unread }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&aliased, 4, 8))),
+        "M.notify(message: string, urgent: bool)"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(&aliased, 5, 14))),
+        "M.refresh(id: int, force: bool) -> Account"
+    );
+    let aliased_help = c.ask("textDocument/signatureHelp", &at(&aliased, 5, 23));
+    assert_eq!(
+        aliased_help.field("result").field("signatures").as_list().unwrap()[0].string("label"),
+        Some("M.refresh(id: int, force: bool) -> Account")
+    );
+    assert_eq!(aliased_help.field("result").integer("activeParameter"), Some(1));
+}
+
+#[test]
+fn open_prelude_types_enums_functions_and_constants_drive_editor_help() {
+    let prelude = concat!(
+        "type Account { handle: string }\n",
+        "enum Filter { all, unread }\n",
+        "func badge(count: int, label: string) -> string = label + str(count)\n",
+        "let defaultGap: int = 8\n",
+    );
+    let (dir, mut c) = with_prelude(prelude);
+    let prelude_uri = dir.uri("host views.loom");
+    let page = "untitled:page";
+    c.open(
+        page,
+        concat!(
+            "state account: Account = [\"handle\": \"ada\"]\n",
+            "state filter: Filter = .all\n",
+            "Text(badge(defaultGap, account.handle))\n",
+        ),
+    );
+    let type_labels = c
+        .ask("textDocument/completion", &at(page, 0, 18))
+        .field("result")
+        .field("items")
+        .as_list()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.string("label").map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(type_labels.contains(&"Account".to_owned()), "{type_labels:?}");
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 0, 17))),
+        "type Account { handle: string }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 1, 16))),
+        "enum Filter { all, unread }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 2, 7))),
+        "func badge(count: int, label: string) -> string"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 2, 14))),
+        "let defaultGap: int"
+    );
+    let help = c.ask("textDocument/signatureHelp", &at(page, 2, 24));
+    assert_eq!(
+        help.field("result").field("signatures").as_list().unwrap()[0].string("label"),
+        Some("func badge(count: int, label: string) -> string")
+    );
+    assert_eq!(help.field("result").integer("activeParameter"), Some(1));
+
+    c.open(
+        &prelude_uri,
+        concat!(
+            "type Account { handle: string, active: bool }\n",
+            "enum Filter { all, unread, muted }\n",
+            "func badge(count: int, title: string) -> string = title + str(count)\n",
+            "let defaultGap: double = 12.0\n",
+        ),
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 0, 17))),
+        "type Account { handle: string, active: bool }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 1, 16))),
+        "enum Filter { all, unread, muted }"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 2, 7))),
+        "func badge(count: int, title: string) -> string"
+    );
+    assert_eq!(
+        hover_signature(&c.ask("textDocument/hover", &at(page, 2, 14))),
+        "let defaultGap: double"
+    );
+}
+

@@ -3,30 +3,6 @@ import Foundation
 import LoomCore
 @_spi(LoomDesktop) import LoomRenderer
 
-protocol CheckKind: AnyObject {
-    static var name: String { get }
-    init()
-    func start(_ screen: Screen)
-    func see(_ frame: CheckFrame) -> [CheckFinding]
-    func finish() -> [CheckFinding]
-}
-
-extension CheckKind {
-    func start(_: Screen) {}
-    func finish() -> [CheckFinding] { [] }
-}
-
-enum CheckKinds {
-    static let all: [any CheckKind.Type] = [RowsJump.self, PictureFlashes.self, NeedlessDrawing.self]
-}
-
-struct CheckWork {
-    var evaluations = 0
-    var layouts = 0
-    var shapings = 0
-    var paints = 0
-}
-
 struct CheckItem {
     let element: Element
     let name: String
@@ -35,7 +11,6 @@ struct CheckItem {
     let size: CGSize
     let parent: Int?
     let scrollers: [ObjectIdentifier]
-    var work: CheckWork?
 }
 
 struct CheckPicture {
@@ -66,7 +41,7 @@ struct CheckFrame {
     }
 }
 
-struct CheckFinding: Encodable {
+struct CheckFinding {
     let kind: String
     let line: Int
     let element: String

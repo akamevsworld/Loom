@@ -166,7 +166,7 @@ VStack(spacing: 0) {
             found = int(last[3]), int(last[4])
             failed |= found != (anchor, caret_at)
             print("same" if found == (anchor, caret_at) else "DIFFERENT", name, *found)
-        wrapped = draw([*note, "word " * 40, "--key", "up", "--key", "home", "--key", "end"], 1)
+        wrapped = draw([*note, "word " * 40, "--key", "end", "--key", "up", "--key", "home", "--key", "end"], 1)
         last, up, home, end = [(int(match[4]), float(match[8])) for match in wrapped][-4:]
         kept = last[0] == 200 and up[1] == end[1] == home[1] < last[1] and 0 < home[0] < up[0] <= end[0] < 200
         failed |= not kept
@@ -189,12 +189,12 @@ VStack(spacing: 0) {
         failed |= not sent
         print("same" if sent else "DIFFERENT", "new line and send", typed[-1])
         for scale in (1, 1.25, 1.5, 2):
-            for keys in ([], ["up"] * 11, ["up"] * 11 + ["down"] * 7):
+            for keys in (["end"], ["up"] * 11 + ["end"], ["up"] * 11 + ["down"] * 7 + ["end"]):
                 draw([*note, "\n".join(["abcd"] * 12), *(v for key in keys for v in ("--key", key))], scale)
                 failed |= caret(trace, image, scale)
             for steps in (["--click", "200,133", "--wait", "0.25", "--commit", "東京", "--preedit", "にほん@1,1"],
                           ["--click", "200,175", "--commit", "one", "--key", "enter", "--preedit", "に"]):
-                draw(steps, scale)
+                draw([*steps, *steps[-2:]], scale)
                 failed |= caret(trace, image, scale)
     return failed
 

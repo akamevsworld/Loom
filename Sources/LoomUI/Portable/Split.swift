@@ -210,12 +210,16 @@ public final class LoomSplit {
 
     private func draw() {
         shownWallpaper = wallpaperValue
-        view.runtime.set("wallpaper", shownWallpaper)
         let waits = view.needsLayout
         isRendering = true
-        for page in [view, host.ownerLayer, host.trailingContainer] { page.updateNow() }
+        for page in [view, host.ownerLayer, host.trailingContainer] { draw(page) }
         isRendering = false
         if waits { view.needsLayout = true }
+    }
+
+    private func draw(_ page: LoomView) {
+        page.runtime.set("wallpaper", page === view ? shownWallpaper : .null)
+        page.updateNow()
     }
 
     public func add(pane: LoomSplitPane, proportion: LoomSplitProportion) {
@@ -317,7 +321,7 @@ public final class LoomSplit {
         pane.splitPaneView.frame = CGRect(origin: .zero, size: frame.size)
         pane.splitPaneWillAppear(false)
         host.trailingContainer.addSubview(pane.splitPaneView)
-        host.trailingContainer.updateNow()
+        draw(host.trailingContainer)
         pane.splitPaneDidAppear(false)
         returnFocus(to: pane.splitPaneView)
     }

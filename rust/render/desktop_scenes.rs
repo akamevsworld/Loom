@@ -531,19 +531,18 @@ fn texture(
 
 fn glyph_mask(c: char, [width, height]: [usize; 2], bold: bool) -> Option<Vec<u8>> {
     use crate::desktop::{glass, text};
-    if !(2..=256).contains(&width)
-        || !(2..=256).contains(&height)
-        || c.len_utf16() != 1
-        || c.is_control()
-    {
+    use icu_properties::{
+        CodePointMapData,
+        props::{GeneralCategory, GeneralCategoryGroup},
+    };
+    if !(2..=256).contains(&width) || !(2..=256).contains(&height) || c.len_utf16() != 1 {
         return None;
     }
     if c == ' ' {
         return Some(vec![0; width * height]);
     }
-    if c.is_whitespace()
-        || matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
-    {
+    let unseen = GeneralCategoryGroup::Other.union(GeneralCategoryGroup::Separator);
+    if unseen.contains(CodePointMapData::<GeneralCategory>::new().get(c)) {
         return None;
     }
     let mut face = super::resources::Face {
@@ -808,11 +807,32 @@ mod tests {
     use crate::desktop::{
         media::{loom_image_stamp, reset, tests::{Photo, exclusive, wait_until}},
         stage::runtime_render::DesktopMeasurer,
+        text,
     };
     use loom_render::{
         list::Trust,
         runtime::{Page, PageSurface, Size},
     };
+
+    #[test]
+    fn a_letter_of_a_scene_fits_its_cell_and_keeps_its_baseline() {
+        let _guard = exclusive();
+        text::install(text::tests::bundled());
+        assert_eq!(glyph_mask(' ', [6, 10], false), Some(vec![0; 60]));
+        for c in ['\0', '\n', '\u{378}', '\u{200d}', '\u{1f600}'] {
+            assert_eq!(glyph_mask(c, [12, 20], false), None, "{c:?}");
+        }
+        for size in [[1, 10], [6, 0], [257, 12], [12, 257], [usize::MAX; 2]] {
+            assert_eq!(glyph_mask(' ', size, false), None, "{size:?}");
+        }
+        let top = |c| glyph_mask(c, [18, 30], false).unwrap().iter().position(|&a| a > 0).unwrap() / 18;
+        assert!(top('.') > top('-'));
+        for (c, size, bold) in [('#', [6, 10], false), ('\u{2248}', [12, 20], true), ('M', [8, 32], true)] {
+            let mask = glyph_mask(c, size, bold).unwrap();
+            assert_eq!(mask.len(), size[0] * size[1]);
+            assert!(mask.iter().any(|&a| a != 0), "{c}");
+        }
+    }
 
     #[test]
     fn a_picture_of_the_app_is_read_once_until_it_changes() {

@@ -219,6 +219,14 @@ pub(crate) struct Resolved<'a> {
     standard: bool,
 }
 
+fn without_a_scene(name: &str) -> Input<'static> {
+    match name {
+        "g3d.fixedTime" => Input::Double(0.),
+        "g3d.contacts" | "g3d.overlap" | "g3d.clips" | "g3d.joints" => Input::List(&[]),
+        _ => Input::Null,
+    }
+}
+
 fn physics_query(name: &str) -> bool {
     matches!(
         name,
@@ -610,6 +618,7 @@ impl<'a> Hosts<'a> {
                 args,
             )?
         {
+            let input = if matches!(input, Input::Null) { without_a_scene(name) } else { input };
             return input.value(&doc.constants, arena);
         }
         if let Some(host) = self
@@ -814,6 +823,38 @@ mod tests {
             hosts.get(0, Kind::Action, 0, Trust::App),
             Err(Error::UnboundFunction(0))
         ));
+    }
+
+    #[test]
+    fn a_question_about_a_scene_has_an_empty_answer_without_one() {
+        struct NoScene;
+        impl crate::host::PureHost for NoScene {
+            fn reply(&self, _: &str, _: Values<'_>, _: &[Value]) -> Result<Option<Input<'_>>> {
+                Ok(Some(Input::Null))
+            }
+        }
+        let asked = |name: &str| {
+            let old = b"\x0cformat.bytes";
+            let mut bytes = host_document();
+            let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+            bytes.splice(at..at + old.len(), [&[name.len() as u8], name.as_bytes()].concat());
+            let doc = decode(&bytes, DecodeProfile::Bundled).unwrap();
+            assert_eq!(doc.constants.string(doc.functions[0]), Some(name));
+            let binding = Binding { name, kind: Kind::Pure, access: Trust::Untrusted, min_arguments: 0, max_arguments: 0, replies: &[] };
+            let mut hosts = Hosts::resolve(&doc, &[binding]).unwrap();
+            hosts.environment = Some(Box::new(crate::environment::Environment::default().with_pure_host(&NoScene)));
+            let mut arena = Arena::default();
+            let answer = hosts.pure(&doc, &mut arena, 0, &[], Trust::App).unwrap();
+            match answer {
+                Value::List(range) => format!("{:?}", Values { constants: &doc.constants, arena: &arena }.list(range).unwrap()),
+                other => format!("{other:?}"),
+            }
+        };
+        for name in ["g3d.contacts", "g3d.overlap", "g3d.clips", "g3d.joints"] {
+            assert_eq!(asked(name), "[]", "{name}");
+        }
+        assert_eq!(asked("g3d.fixedTime"), "Double(0.0)");
+        assert_eq!(asked("g3d.position"), "Null");
     }
 
     #[test]

@@ -8,7 +8,7 @@ import LoomUI
 final class Scenes {
     unowned let screen: Screen
     private var cancelFrames: (() -> Void)?
-    private var listener: SceneDriver3D?
+    private var listener: SceneListener3D?
     private weak var listened: Element?
     private weak var pressed: Element?
     private var isHeld = false
@@ -29,7 +29,7 @@ final class Scenes {
         for name in names {
             result.implementAction(name) { [weak self] args, _ in
                 guard let self else { return }
-                if isHeard { _ = heard?.perform(name, args) }
+                if isHeard { heard?.perform(name, args) }
                 screen.asksForFrame()
             }
         }
@@ -44,17 +44,15 @@ final class Scenes {
         #endif
     }
 
-    var heard: SceneDriver3D? {
-        guard let scene = SceneDriver3D.containers(in: screen.runtime.root, keeping: listened, limit: 1).first else {
+    var heard: SceneListener3D? {
+        guard let scene = SceneListener3D.container(in: screen.runtime.root, keeping: listened) else {
             (listener, listened) = (nil, nil)
             return nil
         }
         if listener == nil || listened !== scene {
-            (listener, listened) = (SceneDriver3D(trust: screen.runtime.trust, models: models), scene)
-            listener?.modelsArrived = { loom_host_redraw() }
+            (listener, listened) = (SceneListener3D(trust: screen.runtime.trust, models: models) { loom_host_redraw() }, scene)
         }
-        listener?.sync(scene)
-        listener?.look()
+        listener?.hear(scene)
         return listener
     }
 

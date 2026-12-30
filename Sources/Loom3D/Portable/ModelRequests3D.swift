@@ -9,16 +9,8 @@ public enum Loom3D {
         ModelLibrary.registerPayload(name: name, data: data)
     }
 
-    public static func registerModel(name: String, payload: ModelPreviewPayload) {
-        ModelLibrary.register(name: name, payload: payload)
-    }
-
     public static func unregisterModel(name: String) {
         ModelLibrary.unregister(name: name)
-    }
-
-    public static func clearModelCache() {
-        ModelLibrary.clearCache()
     }
 }
 

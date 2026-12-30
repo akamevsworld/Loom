@@ -156,14 +156,13 @@ fn collection_work_and_long_evaluations_are_bounded() {
     for id in [3, 9] {
         let data = fixture(id);
         let start = Instant::now();
-        let error = failure(restricted(&data, &[]));
-        assert!(
-            matches!(
-                error,
-                Error::Limit("instruction limit" | "frame work" | "evaluation time")
-            ),
-            "{id}: {error:?}"
-        );
+        if id == 3 {
+            let session = restricted(&data, &[]).unwrap();
+            assert!(!session.instances().is_empty(), "{id}: empty page");
+        } else {
+            let error = failure(restricted(&data, &[]));
+            assert!(matches!(error, Error::Limit("frame work" | "evaluation time")), "{id}: {error:?}");
+        }
         assert!(start.elapsed() < Duration::from_secs(if id == 3 { 10 } else { 22 }));
     }
 }

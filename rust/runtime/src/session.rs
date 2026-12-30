@@ -705,7 +705,7 @@ impl<'a> Turn<'a, '_> {
         }
         .eval_slow(expr, locals)
         .or_else(|error| match error {
-            Error::Limit("instruction limit") if self.trust == Trust::App => Ok(Value::Null),
+            Error::Limit("instruction limit") if self.trust == Trust::App || self.action_steps == 0 => Ok(Value::Null),
             error => Err(error),
         })?;
         self.state

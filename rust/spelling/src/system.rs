@@ -5,10 +5,12 @@ const MOST_WORDS: usize = 256;
 const LANGUAGES_LAST: Duration = Duration::from_secs(60);
 const FAILURE_PAUSE: Duration = Duration::from_secs(30);
 
-pub trait SystemChecker {
+pub trait SystemChecker: Send + Sync {
     fn preferred(&self) -> Vec<String>;
     fn supported(&self) -> Vec<String>;
     fn mistakes(&self, languages: &[String], words: &[String]) -> Option<Vec<bool>>;
+    fn suggestions(&self, language: &str, word: &str, limit: usize) -> Vec<String>;
+    fn learn(&self, language: &str, word: &str) -> bool;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +20,7 @@ pub struct Languages {
 }
 
 impl Languages {
-    pub fn read(system: &impl SystemChecker, surroundings: &Surroundings) -> Self {
+    pub fn read(system: &dyn SystemChecker, surroundings: &Surroundings) -> Self {
         let supported = system.supported();
         let own = if supported.is_empty() {
             Vec::new()
@@ -66,7 +68,7 @@ pub struct Answer {
 }
 
 impl Questions {
-    pub fn ask(self, system: &impl SystemChecker, surroundings: &Surroundings) -> Answer {
+    pub fn ask(self, system: &dyn SystemChecker, surroundings: &Surroundings) -> Answer {
         let is_new = self.known.is_none();
         let languages = self
             .known

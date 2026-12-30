@@ -30,6 +30,8 @@ pub enum Script {
 }
 
 impl Script {
+    pub const COUNT: usize = Self::Hangul as usize + 1;
+
     pub fn of(letter: u16) -> Option<Self> {
         Some(match letter {
             0x41..=0x5A | 0x61..=0x7A | 0xAA | 0xBA => Self::Latin,

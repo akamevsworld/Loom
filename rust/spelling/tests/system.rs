@@ -1,5 +1,5 @@
 use loom_spelling::{News, Queue, Script, Surroundings, SystemChecker};
-use std::{cell::RefCell, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 #[derive(Default)]
 struct Fake {
@@ -8,7 +8,7 @@ struct Fake {
     right: Vec<&'static str>,
     fails: bool,
     is_short: bool,
-    asked: RefCell<Vec<(Vec<String>, Vec<String>)>>,
+    asked: Mutex<Vec<(Vec<String>, Vec<String>)>>,
 }
 
 fn owned(words: &[&str]) -> Vec<String> {
@@ -26,13 +26,22 @@ impl SystemChecker for Fake {
 
     fn mistakes(&self, languages: &[String], words: &[String]) -> Option<Vec<bool>> {
         self.asked
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((languages.to_vec(), words.to_vec()));
         let count = words.len() - usize::from(self.is_short);
         let wrong = words[..count]
             .iter()
             .map(|word| !self.right.contains(&word.as_str()));
         (!self.fails).then(|| wrong.collect())
+    }
+
+    fn suggestions(&self, _: &str, _: &str, _: usize) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn learn(&self, _: &str, _: &str) -> bool {
+        false
     }
 }
 
@@ -83,7 +92,7 @@ fn words_are_asked_in_the_languages_of_their_script() {
         [checked(&["hello", "γεια"], &["wrold", "превет"])]
     );
     assert_eq!(
-        *system.asked.borrow(),
+        *system.asked.lock().unwrap(),
         [
             (owned(&["en-US"]), owned(&["hello", "wrold"])),
             (owned(&["ru-RU"]), owned(&["превет"])),
@@ -105,7 +114,7 @@ fn a_long_text_is_asked_in_parts_and_told_once() {
         panic!("{news:?}")
     };
     assert_eq!((right.len(), wrong.len()), (0, 600));
-    let asked = system.asked.borrow();
+    let asked = system.asked.lock().unwrap();
     assert_eq!(
         asked
             .iter()
@@ -150,13 +159,13 @@ fn a_failure_marks_nothing_and_waits_before_the_next_question() {
         };
         assert_eq!(ask(&broken, seconds(0)), (failed.to_vec(), true));
         assert_eq!(ask(&broken, seconds(29)), (failed.to_vec(), true));
-        assert_eq!(broken.asked.borrow().len(), 1);
+        assert_eq!(broken.asked.lock().unwrap().len(), 1);
         let healed = english();
         assert_eq!(
             ask(&healed, seconds(30)),
             (vec![checked(&[], &["wrold"])], true)
         );
-        assert_eq!(healed.asked.borrow().len(), 1);
+        assert_eq!(healed.asked.lock().unwrap().len(), 1);
     }
 }
 
@@ -210,5 +219,5 @@ fn a_system_without_languages_marks_nothing() {
         turn(&mut queue, &system, seconds(0)),
         [checked(&["wrold"], &[])]
     );
-    assert!(system.asked.borrow().is_empty());
+    assert!(system.asked.lock().unwrap().is_empty());
 }

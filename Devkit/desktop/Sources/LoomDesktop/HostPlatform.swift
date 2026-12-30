@@ -109,6 +109,16 @@ extension Desktop {
     static func installPlatform(followsSystem _: Bool, identity _: HostIdentity? = nil) {}
     #endif
 
+    static func installSpeller(inBackground: Bool) {
+        installSpeller(LoomSpellingChecker(loom_host_speller(), work: inBackground ? { find, done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = find()
+                DispatchQueue.main.async { done(found) }
+                loom_host_signal()
+            }
+        } : nil))
+    }
+
     static func installSpeller(_ speller: LoomSpellingChecker) {
         (Screen.speller, LoomTypesetEditor.speller) = (speller, speller)
         speller.onChange = {

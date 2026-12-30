@@ -1,39 +1,41 @@
+import CLoomBridge
+import LoomBridge
+
 public struct LoomSpellingCheck: Equatable, Sendable {
     public let checked: Range<Int>
     public let misspellings: [Range<Int>]
     public let typed: Range<Int>?
 }
 
+public struct LoomSpellingWord: Equatable, Sendable {
+    public let range: Range<Int>
+    public let text: String
+
+    public static func finished(in letters: [UInt16]) -> (word: LoomSpellingWord, startsSentence: Bool)? {
+        guard let found = (try? loom_spelling_finished(letters, letters.count).numbers())?.map(Int.init), found.count == 3 else { return nil }
+        return (LoomSpellingWord(range: found[0] ..< found[1], text: String(decoding: letters[found[0] ..< found[1]], as: UTF16.self)), found[2] != 0)
+    }
+}
+
 public final class LoomSpellingChecker {
-    public typealias Load = (LoomSpellingScript, @escaping ([LoomSpellingDictionary]) -> Void) -> Void
-    public typealias Work = (_ find: @escaping @Sendable () -> [String], _ done: @escaping ([String]) -> Void) -> Void
+    public typealias Work = (_ find: @escaping @Sendable () -> [UInt32], _ done: @escaping ([UInt32]) -> Void) -> Void
 
     public var onChange: (() -> Void)?
     public private(set) var revision = 0
+    private let speller: LoomBridgeObject
+    private let work: Work?
 
-    private let load: Load
-    private let work: Work
-    private let keep: (String) -> Void
-    private let service: LoomSpellingService?
-    private var served: Set<LoomSpellingScript> = []
-    private var answers = SpellingAnswers()
-    private var dictionaries: [LoomSpellingScript: [LoomSpellingDictionary]] = [:]
-    private var learned: Set<String>
-    private var ignored: Set<String> = []
-    private var packed: SpellingLists?
+    private init(_ speller: LoomBridgeObject, _ work: Work?) { (self.speller, self.work) = (speller, work) }
 
-    public init(learned: some Sequence<String> = [], keep: @escaping (String) -> Void = { _ in }, work: @escaping Work = { find, done in done(find()) }, service: LoomSpellingService? = nil, load: @escaping Load) {
-        self.learned = Set(learned)
-        self.keep = keep
-        self.work = work
-        self.load = load
-        self.service = service
-        service?.onNews = { [weak self] news in
-            guard let self else { return }
-            self.packed = nil
-            guard self.answers.take(news) else { return }
-            self.announce()
-        }
+    public convenience init?(_ id: UInt64, work: Work? = nil) {
+        guard let speller = try? LoomBridgeObject(LoomBridgeAnswer(id: id, length: 0, state: LOOM_BRIDGE_DONE)) else { return nil }
+        self.init(speller, work)
+    }
+
+    public convenience init?(affixes: String, words: String, work: Work? = nil) {
+        let (affixes, words) = (Array(affixes.utf8), Array(words.utf8))
+        guard let speller = try? LoomBridgeObject(loom_spelling_open(affixes, affixes.count, words, words.count)) else { return nil }
+        self.init(speller, work)
     }
 
     public func misspellings(in text: String) -> [Range<Int>] {
@@ -42,92 +44,55 @@ public final class LoomSpellingChecker {
     }
 
     public func check(_ letters: [UInt16], in range: Range<Int>, typingAt caret: Int? = nil, mostLetters: Int = .max, longestTurn: UInt64 = .max) -> LoomSpellingCheck {
-        let reading = SpellingReading(letters, in: range, dictionaries: dictionaries, served: served, lists: lists(), mostLetters: mostLetters, caret: caret ?? .max, longestTurn: longestTurn)
+        let answer = speller.use { loom_spelling_check($0, letters, letters.count, range.lowerBound, range.upperBound, caret ?? .max, mostLetters, longestTurn) }
+        guard let found = (try? answer.numbers())?.map(Int.init), found.count > 4 else { return LoomSpellingCheck(checked: range, misspellings: [], typed: nil) }
         let before = revision
-        for (code, script) in LoomSpellingScript.allCases.enumerated() where reading.present & 1 << code != 0 && dictionaries[script] == nil {
-            startLoading(script)
-        }
-        if revision == before {
-            let unknown = reading.asked.filter { answers.needs($0.word) }
-            unknown.forEach { service?.check($0.word, $0.script) }
-            if !unknown.contains(where: { answers.wrong.contains($0.word) }) {
-                return LoomSpellingCheck(checked: reading.checked, misspellings: reading.misspellings, typed: reading.typed)
-            }
-        }
-        return check(letters, in: range, typingAt: caret, mostLetters: mostLetters, longestTurn: longestTurn)
+        perform(found[0])
+        guard revision == before else { return check(letters, in: range, typingAt: caret, mostLetters: mostLetters, longestTurn: longestTurn) }
+        return LoomSpellingCheck(checked: found[1] ..< found[2], misspellings: stride(from: 5, to: found.count - 1, by: 2).map { found[$0] ..< found[$0 + 1] },
+                                 typed: found[3] < Int(UInt32.max) ? found[3] ..< found[4] : nil)
     }
-
-    public func suggestions(for word: String, limit: Int = 8) -> [String] { finder(word, limit)() }
 
     public func suggestions(for word: String, limit: Int = 8, isWanted: @escaping @Sendable () -> Bool = { true }, done: @escaping ([String]) -> Void) {
-        guard limit > 0, let service, let found = LoomSpellingWord.words(in: word).first, served.contains(found.script) else { return work(finder(word, limit, isWanted), done) }
-        service.suggestions(for: found.text, found.script, limit: limit, isWanted: isWanted, done: done)
+        search(word, limit, false, isWanted) { done(Array($0.dropFirst())) }
     }
 
-    public static func merged(_ lists: [[String]], limit: Int) -> [String] {
-        var result: [String] = []
-        for place in 0 ..< (lists.map(\.count).max() ?? 0) {
-            for list in lists where place < list.count && !result.contains(list[place]) { result.append(list[place]) }
-        }
-        return Array(result.prefix(limit))
+    public func correction(for word: LoomSpellingWord, startsSentence: Bool, isWanted: @escaping @Sendable () -> Bool = { true }, done: @escaping (String?) -> Void) {
+        search(word.text, 8, startsSentence, isWanted) { done($0.first.flatMap { $0.isEmpty ? nil : $0 }) }
     }
 
-    private func finder(_ word: String, _ limit: Int, _ isWanted: @escaping @Sendable () -> Bool = { true }) -> @Sendable () -> [String] {
-        guard limit > 0, let word = LoomSpellingWord.words(in: word).first, let dictionaries = dictionaries[word.script] else { return { [] } }
-        let text = word.text
-        return {
-            Self.merged(dictionaries.map { isWanted() ? $0.suggestions(for: text, limit: limit) : [] }, limit: limit)
+    public func ignore(_ word: String) { accept(word, keeps: false) }
+
+    public func learn(_ word: String) { accept(word, keeps: true) }
+
+    private func search(_ word: String, _ limit: Int, _ startsSentence: Bool, _ isWanted: @escaping @Sendable () -> Bool, _ done: @escaping ([String]) -> Void) {
+        let letters = Array(word.utf16)
+        run({ [speller] in isWanted() ? (try? speller.use { loom_spelling_suggestions($0, letters, letters.count, max(0, limit), startsSentence) }.numbers()) ?? [] : [] }) {
+            done(String(decoding: $0.map { UInt16(truncatingIfNeeded: $0) }, as: UTF16.self).split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init))
         }
     }
 
-    public func ignore(_ word: String) {
-        guard ignored.insert(plain(word)).inserted else { return }
-        changed()
+    private func accept(_ word: String, keeps: Bool) {
+        let letters = Array(word.utf16)
+        take((try? speller.use { loom_spelling_accept($0, letters, letters.count, keeps) }.numbers()) ?? [])
     }
 
-    public func learn(_ word: String) {
-        let script = LoomSpellingWord.words(in: word).first?.script, word = plain(word)
-        guard learned.insert(word).inserted else { return }
-        if let service, let script, served.contains(script) {
-            service.learn(word, script) { [keep] in if !$0 { keep(word) } }
-        } else {
-            keep(word)
+    private func perform(_ jobs: Int) {
+        for _ in 0 ..< jobs {
+            run({ [speller, waits = work != nil] in (try? speller.use { loom_spelling_work($0, waits) }.numbers()) ?? [] }) { [weak self] in self?.take($0) }
         }
-        changed()
     }
 
-    private func plain(_ word: String) -> String { LoomSpellingWord.words(in: word).first?.text ?? word }
-
-    private func lists() -> SpellingLists {
-        if let packed { return packed }
-        let made = SpellingLists(ignored: stamped(ignored), learned: stamped(learned), refused: stamped(answers.wrong))
-        packed = made
-        return made
+    private func run(_ find: @escaping @Sendable () -> [UInt32], _ done: @escaping ([UInt32]) -> Void) {
+        if let work { work(find, done) } else { done(find()) }
     }
 
-    private func stamped(_ words: Set<String>) -> [UInt16] {
-        guard !words.isEmpty else { return [] }
-        let stamp = UInt64.random(in: .min ... .max)
-        return (0 ..< 4).map { UInt16(truncatingIfNeeded: stamp >> ($0 * 16)) } + LoomSpellingDictionary.pack(words)
-    }
-
-    private func changed() {
-        packed = nil
-        announce()
-    }
-
-    private func announce() {
-        revision += 1
-        onChange?()
-    }
-
-    private func startLoading(_ script: LoomSpellingScript) {
-        dictionaries[script] = []
-        load(script) { [weak self] found in
-            guard let self, !found.isEmpty || self.service != nil else { return }
-            self.dictionaries[script] = found
-            if found.isEmpty { self.served.insert(script) }
-            self.changed()
+    private func take(_ told: [UInt32]) {
+        guard told.count == 2 else { return }
+        if told[0] > revision {
+            revision = Int(told[0])
+            onChange?()
         }
+        perform(Int(told[1]))
     }
 }

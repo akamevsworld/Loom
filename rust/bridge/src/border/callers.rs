@@ -1,40 +1,10 @@
 use super::*;
-use std::ptr::NonNull;
 
 const DEFLATE: u32 = 0;
 
-fn check(ids: &[u64], scripts: &[u8], text: &[u16]) -> LoomBridgeAnswer {
-    let none = NonNull::<u16>::dangling().as_ptr();
-    loom_spelling_misspellings(
-        ids.as_ptr(), scripts.as_ptr(), ids.len(), 0, text.as_ptr(), text.len(), 0, text.len(), usize::MAX, usize::MAX, u64::MAX,
-        none, 0, none, 0, none, 0,
-    )
-}
-
-fn checked(ids: &[u64], scripts: &[u8], text: &str) -> (Vec<u32>, Vec<u32>) {
+fn checked(speller: u64, text: &str) -> Vec<u32> {
     let letters = text.encode_utf16().collect::<Vec<u16>>();
-    let raw = read(check(ids, scripts, &letters));
-    let mut at = 20;
-    let mut number = || {
-        let found = whole_words(&raw[at..at + 4])[0];
-        at += 4;
-        found
-    };
-    let ranges = (0..number() * 2).map(|_| number()).collect();
-    assert_eq!(number(), 0);
-    at += match raw[at] {
-        0 => 1,
-        _ => 16 + whole_words(&raw[at + 12..at + 16])[0] as usize,
-    };
-    let mut places = Vec::new();
-    let count = whole_words(&raw[at..at + 4])[0];
-    at += 4;
-    for _ in 0..count {
-        places.extend(whole_words(&raw[at..at + 8]));
-        at += 14 + whole_words(&raw[at + 10..at + 14])[0] as usize;
-    }
-    assert_eq!(at, raw.len());
-    (places, ranges)
+    numbers(loom_spelling_check(speller, letters.as_ptr(), letters.len(), 0, letters.len(), usize::MAX, usize::MAX, u64::MAX))
 }
 
 fn numbers(answer: LoomBridgeAnswer) -> Vec<u32> {
@@ -64,26 +34,6 @@ fn is_refused(answer: LoomBridgeAnswer) -> bool {
 }
 
 #[test]
-fn words_keep_their_places_in_the_text() {
-    let cases: [(&str, &[u32]); 8] = [
-        ("", &[]),
-        (" ", &[]),
-        ("a", &[]),
-        ("hello, wrold", &[0, 5, 7, 12]),
-        ("👍🏽 привет", &[5, 11]),
-        ("машина-лапма и т.д. «кавычки»", &[0, 12, 21, 28]),
-        ("me@example.com ~/one and/or", &[21, 24, 25, 27]),
-        ("caf\u{65}\u{301} мо\u{438}\u{306} שלום", &[0, 5, 6, 10, 11, 15]),
-    ];
-    for (text, expected) in cases {
-        assert_eq!(checked(&[], &[], text).0, expected, "{text}");
-    }
-    let long = "one два ".repeat(20_000);
-    let expected = (0..20_000u32).flat_map(|index| [index * 8, index * 8 + 3, index * 8 + 4, index * 8 + 7]).collect::<Vec<u32>>();
-    assert_eq!(checked(&[], &[], &long).0, expected);
-}
-
-#[test]
 fn numbers_are_the_whole_words_of_the_bytes() {
     for length in (0..=9usize).chain([254, 255]) {
         let input = (0..length).map(|at| (((at + length) as u64).wrapping_mul(0x9E37_79B9) >> 13) as u8).collect::<Vec<u8>>();
@@ -100,7 +50,9 @@ fn answers_of_many_threads_stay_apart() {
         for thread in 0..8 {
             scope.spawn(move || {
                 for index in (thread..200).step_by(8) {
-                    assert_eq!(checked(&[], &[], &"word ".repeat(index)).0.len(), index * 2);
+                    let text = "word ".repeat(index + 1).encode_utf16().collect::<Vec<u16>>();
+                    let end = text.len() as u32 - 1;
+                    assert_eq!(numbers(loom_spelling_finished(text.as_ptr(), text.len())), [end - 4, end, u32::from(index == 0)]);
                 }
             });
         }
@@ -182,19 +134,19 @@ fn dictionary_open_check_and_free_cross_the_border_cleanly() {
     let affixes = "SET UTF-8\nTRY aehlorstw\nSFX S Y 1\nSFX S 0 s .\n".as_bytes();
     let list = "2\nhello\nworld/S\n".as_bytes();
     let opened = loom_spelling_open(affixes.as_ptr(), affixes.len(), list.as_ptr(), list.len());
-    assert_eq!((opened.length, opened.state, opened.reason), (2, DONE, 0));
+    assert_eq!((opened.length, opened.state, opened.reason), (0, DONE, 0));
     let bad = "SET KLINGON\n".as_bytes();
     assert!(is_refused(loom_spelling_open(bad.as_ptr(), bad.len(), list.as_ptr(), list.len())));
-    let (ids, scripts) = ([opened.id], [0u8]);
-    assert_eq!(checked(&ids, &scripts, "hello worlds wrold world-wrold привет").1, [13, 18, 25, 30]);
-    let text = "hello".encode_utf16().collect::<Vec<u16>>();
-    assert!(is_refused(check(&ids, &[99], &text)));
+    let text = "hello worlds wrold world-wrold привет";
+    assert_eq!(checked(opened.id, text)[..3], [2, 0, 37]);
+    assert_eq!(numbers(loom_spelling_work(opened.id, false)), [1, 0]);
+    assert_eq!(numbers(loom_spelling_work(opened.id, false)), [1, 0]);
+    assert_eq!(checked(opened.id, text)[5..], [13, 18, 25, 30]);
     let wrold = "wrold".encode_utf16().collect::<Vec<u16>>();
-    let found = read(loom_spelling_suggestions(opened.id, wrold.as_ptr(), wrold.len(), 4));
-    assert_eq!(&found[..9], [5, 0, 0, 0, b'w', b'o', b'r', b'l', b'd']);
-    let candidates = [5u16, 0, 0x77, 0x6F, 0x72, 0x6C, 0x64];
-    let chosen = read(loom_spelling_choice(wrold.as_ptr(), wrold.len(), candidates.as_ptr(), candidates.len()));
-    assert_eq!(chosen, b"world");
+    let found = numbers(loom_spelling_suggestions(opened.id, wrold.as_ptr(), wrold.len(), 1, false));
+    assert_eq!(found, "world\nworld\n".encode_utf16().map(u32::from).collect::<Vec<u32>>());
+    assert_eq!(numbers(loom_spelling_accept(opened.id, wrold.as_ptr(), wrold.len(), false)), [2, 0]);
+    assert_eq!(checked(opened.id, text)[5..], [19, 30]);
     assert!(loom_bridge_free(opened.id));
 }
 

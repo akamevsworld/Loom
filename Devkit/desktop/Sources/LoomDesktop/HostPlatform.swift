@@ -110,13 +110,14 @@ extension Desktop {
     #endif
 
     static func installSpeller(inBackground: Bool) {
-        installSpeller(LoomSpellingChecker(loom_host_speller(), work: inBackground ? { find, done in
+        let speller = LoomSpellingChecker(loom_host_speller(), work: inBackground ? { find, done in
             DispatchQueue.global(qos: .userInitiated).async {
                 let found = find()
                 DispatchQueue.main.async { done(found) }
                 loom_host_signal()
             }
-        } : nil))
+        } : nil)
+        if let speller { installSpeller(speller) }
     }
 
     static func installSpeller(_ speller: LoomSpellingChecker) {

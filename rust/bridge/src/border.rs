@@ -563,8 +563,10 @@ extern "C" fn loom_spelling_check(
     longest_ns: u64,
     waits: bool,
 ) -> LoomBridgeAnswer {
-    let turn = Turn { range: start..end, caret, most, longest: Duration::from_nanos(longest_ns) };
-    guard(FAILED_ANSWER, || lend(text, length, |text| spelling::check(speller, text, &turn, waits)))
+    guard(FAILED_ANSWER, || {
+        let turn = Turn { range: start..end, caret, most, longest: Duration::from_nanos(longest_ns) };
+        lend(text, length, |text| spelling::check(speller, text, &turn, waits))
+    })
 }
 
 #[unsafe(no_mangle)]

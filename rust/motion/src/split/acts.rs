@@ -305,7 +305,8 @@ impl Split {
             self.undock();
         }
         let is_current = self.current() == Some(removal.pane);
-        self.acts.push(Act::Remove(Removal { is_current, empties: is_empty, ..removal }));
+        let before_draw = self.acts.iter().position(|act| *act == Act::Draw).unwrap_or(self.acts.len());
+        self.acts.insert(before_draw, Act::Remove(Removal { is_current, empties: is_empty, ..removal }));
         self.draw_acts();
     }
 

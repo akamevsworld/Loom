@@ -2912,6 +2912,20 @@ extern "C" fn loom_scene_box_ray(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn loom_scene_perspective(fov: f32, aspect: f32, near: f32, far: f32) -> LoomRigMatrix {
+    guard(LoomRigMatrix::default(), || {
+        camera::perspective(fov, aspect, near, far).into()
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_scene_planes(matrix: LoomRigMatrix) -> crate::pose::project::ViewPlanes {
+    guard(Default::default(), || crate::pose::project::ViewPlanes {
+        planes: camera::planes(matrix.into()),
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn loom_scene_ortho(width: f32, height: f32, near: f32, far: f32) -> LoomRigMatrix {
     guard(LoomRigMatrix::default(), || {
         camera::ortho(width, height, near, far).into()

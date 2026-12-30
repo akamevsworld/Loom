@@ -1,7 +1,10 @@
 use crate::{LoomBridgeAnswer, find, keep, scroll::ControlRect};
 use loom_motion::{
     Insets, Point, Rect, Size,
-    split::{Accessory, Act, Ask, Docked, Drag, Drawing, Host, Mode, Proportion, Request, Split, Tokens, TrailingHost},
+    split::{
+        Accessory, Act, Ask, Docked, Drag, Drawing, Follower, Host, Mode, Proportion, Request, Split, Tokens,
+        TrailingHost,
+    },
 };
 use loom_runtime::{
     document::Document,
@@ -30,6 +33,8 @@ pub struct LoomSplitHost {
     pub(crate) awaits_layout: bool,
     pub(crate) has_owner: bool,
     pub(crate) dock_insets: LoomSplitInsets,
+    pub(crate) owner_page: u64,
+    pub(crate) dock_page: u64,
 }
 
 impl From<LoomSplitHost> for Host {
@@ -73,11 +78,11 @@ impl From<LoomSplitInsets> for Insets {
 #[repr(C)]
 #[derive(Default)]
 pub struct LoomSplitRequest {
-    width: f64,
-    content_minimum: f64,
-    animated: bool,
-    floats: bool,
-    is_pop: bool,
+    pub(crate) width: f64,
+    pub(crate) content_minimum: f64,
+    pub(crate) animated: bool,
+    pub(crate) floats: bool,
+    pub(crate) is_pop: bool,
 }
 
 impl LoomSplitRequest {
@@ -96,9 +101,9 @@ impl LoomSplitRequest {
 #[repr(C)]
 #[derive(Default)]
 pub struct LoomSplitDocked {
-    is_covered: bool,
-    has_current: bool,
-    sees_current: bool,
+    pub(crate) is_covered: bool,
+    pub(crate) has_current: bool,
+    pub(crate) sees_current: bool,
 }
 
 impl From<LoomSplitDocked> for Docked {
@@ -201,7 +206,6 @@ impl From<Act> for LoomSplitAct {
     fn from(act: Act) -> Self {
         let make = |kind| Self { kind, ..Self::default() };
         let pane = |kind, pane, animated| Self { kind, pane, animated, ..Self::default() };
-        let place = |kind, pane, frame| Self { kind, pane, frame: rect(frame), ..Self::default() };
         match act {
             Act::Notice(phase) => Self { phase, ..make(1) },
             Act::Layout => make(2),
@@ -222,7 +226,6 @@ impl From<Act> for LoomSplitAct {
             },
             Act::Raise(id) => pane(12, id, false),
             Act::Resume(id) => pane(13, id.unwrap_or(0), false),
-            Act::Shift(id, frame) => place(14, id, frame),
             Act::Host { reserved, docks } => {
                 Self { leading: reserved.unwrap_or(0.), is_on: reserved.is_some(), docks, ..make(15) }
             }
@@ -232,14 +235,14 @@ impl From<Act> for LoomSplitAct {
             Act::Overlay(id, is_on) => Self { is_on, ..pane(17, id, false) },
             Act::Dock(id) => pane(18, id, false),
             Act::Draw => make(19),
-            Act::Hold(frame) => place(20, 0, frame),
-            Act::Mount(id, frame) => place(21, id, frame),
+            Act::Hold => make(20),
+            Act::Mount(id, frame) => Self { frame: rect(frame), ..pane(21, id, false) },
             Act::Cursor => make(22),
             Act::Resize(point) => {
                 Self { frame: ControlRect { x: point.x, y: point.y, ..Default::default() }, ..make(23) }
             }
             Act::Fold(is_on) => Self { is_on, ..make(24) },
-            Act::Release => make(25),
+            Act::Release => make(14),
         }
     }
 }
@@ -279,12 +282,48 @@ fn rect(frame: Rect) -> ControlRect {
     ControlRect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height }
 }
 
-#[derive(Default)]
+struct Beside {
+    page: u64,
+    follower: Follower,
+    shown: Option<Drawing>,
+}
+
+impl Beside {
+    fn new(follower: Follower) -> Self {
+        Self { page: 0, follower, shown: Some(Drawing::default()) }
+    }
+
+    fn follow(&mut self, page: u64) {
+        if self.page != page {
+            *self = Self { page, ..Self::new(self.follower) };
+        }
+    }
+
+    fn draw(&mut self, split: &Split) -> Option<Drawing> {
+        let drawing = split.beside(self.follower);
+        (self.shown.as_ref() != Some(&drawing)).then(|| self.shown.insert(drawing).clone())
+    }
+}
+
 struct Held {
     split: Split,
     page: u64,
+    beside: [Beside; 2],
     is_timed: bool,
     frame: Option<f64>,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        let beside = [Follower::Owner, Follower::Dock].map(Beside::new);
+        Self { split: Split::default(), page: 0, beside, is_timed: false, frame: None }
+    }
+}
+
+impl Held {
+    fn beside(&mut self, page: u64) -> Option<(&mut Beside, &Split)> {
+        self.beside.iter_mut().find(|beside| beside.page == page).map(|beside| (beside, &self.split))
+    }
 }
 
 pub fn new() -> LoomBridgeAnswer {
@@ -305,8 +344,21 @@ fn now() -> f64 {
     START.elapsed().as_secs_f64()
 }
 
-pub(crate) fn moves(id: u64) -> bool {
-    hold(id, |held| held.split.runs() && !held.is_timed)
+pub(crate) fn moves(id: u64, page: u64) -> bool {
+    hold(id, |held| {
+        let runs = held.split.runs() && !held.is_timed;
+        held.beside(page).map_or(runs, |(beside, split)| {
+            let drawing = split.beside(beside.follower);
+            beside.shown.as_ref() != Some(&drawing) || runs && drawing != Drawing::default()
+        })
+    })
+}
+
+pub(crate) fn draw_again(id: u64, page: u64) {
+    hold(id, |held| match held.beside(page) {
+        Some((beside, _)) => beside.shown = None,
+        None => held.split.draw_again(),
+    });
 }
 
 pub(crate) struct Shown {
@@ -316,6 +368,9 @@ pub(crate) struct Shown {
 
 pub(crate) fn show(id: u64, page: u64, frame: Option<f64>) -> Option<Shown> {
     hold(id, |held| {
+        if let Some((beside, split)) = held.beside(page) {
+            return beside.draw(split).map(|drawing| Shown { drawing: Some(drawing), has_stepped: false });
+        }
         let comes = frame.is_some() && std::mem::replace(&mut held.frame, frame) != frame;
         let has_stepped = comes && !held.is_timed && (held.split.frame(now()) || held.split.act_count() > 0);
         if std::mem::replace(&mut held.page, page) != page {
@@ -387,8 +442,10 @@ pub fn tell(
     ask: LoomSplitAsk,
     panes: Option<&[LoomSplitInsets]>,
 ) -> LoomSplitPlan {
+    let beside = [host.owner_page, host.dock_page];
     let panes: Vec<_> = panes.unwrap_or_default().iter().map(|&item| item.is_live.then(|| item.into())).collect();
     let plan = hold(id, |held| {
+        held.beside.iter_mut().zip(beside).for_each(|(held, page)| held.follow(page));
         let mut host = Host::from(host);
         held.is_timed = host.now.is_finite();
         if !held.is_timed {
@@ -397,7 +454,9 @@ pub fn tell(
         held.split.tell(host, ask.into(), &panes);
         plan(&held.split)
     });
-    crate::page::follow_split(page, id);
+    for page in [page].into_iter().chain(beside) {
+        crate::page::follow_split(page, id);
+    }
     plan
 }
 
@@ -484,6 +543,8 @@ pub(crate) mod tests {
             awaits_layout: false,
             has_owner: false,
             dock_insets: LoomSplitInsets::default(),
+            owner_page: 0,
+            dock_page: 0,
         }
     }
 

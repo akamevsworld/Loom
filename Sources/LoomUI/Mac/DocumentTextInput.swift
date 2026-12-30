@@ -500,7 +500,7 @@ extension LoomSplit {
     }
 
     func configurePlatformHost() {
-        view.userInterfaceLayoutDirection = .leftToRight
+        for page in [view, host.ownerLayer, host.trailingContainer] { page.userInterfaceLayoutDirection = .leftToRight }
         view.pointerCursor = { [weak self] point in self?.hoverCursor(at: point) }
         view.firstMouse = { [weak self] event in self?.acceptsFirstMouse(for: event) ?? false }
         view.hostAccessibilityChildren = { [weak self] fallback in self?.accessibilityChildren() ?? fallback() }

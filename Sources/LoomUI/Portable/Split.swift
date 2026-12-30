@@ -18,7 +18,8 @@ public final class LoomSplit {
     struct Entry {
         weak var pane: LoomSplitPane?
         let id: UInt64
-        var slot: String { "pane:\(id)" }
+        var slot: String { Self.slot(id) }
+        static func slot(_ id: UInt64) -> String { "pane:\(id)" }
     }
 
     private struct Docked {
@@ -116,7 +117,8 @@ public final class LoomSplit {
             width: frame.width, height: frame.height, now: clockNow?() ?? .nan, folds: mustMinimisize, changes: canChangeState,
             hides_list: collapseToSingle, list_trails: sidebarSide == .trailing, right_to_left: rightToLeft, resizes: view.inLiveResize,
             reduces_motion: Host.reducesMotion, has_window: window != nil, is_shown: animationsVisible, awaits_layout: needsLayout, has_owner: trailingOwner != nil,
-            dock_insets: docked[plan.docked].map { LoomSplitInsets($0.pane.splitPaneInsets) } ?? LoomSplitInsets())
+            dock_insets: docked[plan.docked].map { LoomSplitInsets($0.pane.splitPaneInsets) } ?? LoomSplitInsets(),
+            owner_page: host.ownerLayer.runtime.handle?.id ?? 0, dock_page: host.trailingContainer.runtime.handle?.id ?? 0)
         let panes = insets ? entries.map { $0.pane.map { LoomSplitInsets($0.splitPaneInsets) } ?? LoomSplitInsets() } : []
         return split.use {
             plan = loom_split_tell($0, view.runtime.handle?.id ?? 0, host, ask, panes, panes.count)
@@ -179,9 +181,8 @@ public final class LoomSplit {
         case LOOM_SPLIT_WILL_DISAPPEAR: pane?.splitPaneWillDisappear(act.animated)
         case LOOM_SPLIT_DID_DISAPPEAR: pane?.splitPaneDidDisappear(act.animated)
         case LOOM_SPLIT_UNMOUNT: if let pane, inTrailing(pane) { unmount(pane, act) }
-        case LOOM_SPLIT_RAISE: if let pane { raise(pane) }
+        case LOOM_SPLIT_RAISE: docked[plan.current]?.pane.splitPaneView.layoutSubtreeIfNeeded()
         case LOOM_SPLIT_RESUME: acts += ask(LOOM_SPLIT_ASK_RESUME) { $0.docked = facts }
-        case LOOM_SPLIT_SHIFT: if let pane, inTrailing(pane) { place(pane.splitPaneView, CGRect(act.frame)) }
         case LOOM_SPLIT_HOST:
             trailingPage = trailingOwner?.splitTrailingHost(reservedWidth: act.is_on ? act.leading : nil)
             if act.is_on, act.docks, trailingPage == nil { _ = trailingOwner?.splitTrailingHost(reservedWidth: nil) }
@@ -190,11 +191,9 @@ public final class LoomSplit {
         case LOOM_SPLIT_DOCK: if let pane { dock(pane) }
         case LOOM_SPLIT_DRAW: draw()
         case LOOM_SPLIT_HOLD:
-            host.trailingContainer.autoresizingMask = rightToLeft ? [.maxXMargin, .height] : [.minXMargin, .height]
-            place(host.trailingContainer, CGRect(act.frame))
-            guard let trailingPage, host.trailingContainer.superview !== trailingPage else { return }
-            host.trailingContainer.removeFromSuperview()
-            trailingPage.addSubview(host.trailingContainer)
+            guard let trailingPage, host.ownerLayer.superview !== trailingPage else { return }
+            host.ownerLayer.frame = trailingPage.bounds
+            trailingPage.addSubview(host.ownerLayer)
         case LOOM_SPLIT_MOUNT: if let pane { mount(pane, CGRect(act.frame)) }
         case LOOM_SPLIT_CURSOR: showResizeCursor()
         case LOOM_SPLIT_RESIZE: delegate?.splitViewShouldResize(at: CGPoint(x: act.frame.x, y: act.frame.y))
@@ -214,7 +213,7 @@ public final class LoomSplit {
         view.runtime.set("wallpaper", shownWallpaper)
         let waits = view.needsLayout
         isRendering = true
-        view.updateNow()
+        for page in [view, host.ownerLayer, host.trailingContainer] { page.updateNow() }
         isRendering = false
         if waits { view.needsLayout = true }
     }
@@ -318,6 +317,7 @@ public final class LoomSplit {
         pane.splitPaneView.frame = CGRect(origin: .zero, size: frame.size)
         pane.splitPaneWillAppear(false)
         host.trailingContainer.addSubview(pane.splitPaneView)
+        host.trailingContainer.updateNow()
         pane.splitPaneDidAppear(false)
         returnFocus(to: pane.splitPaneView)
     }
@@ -338,18 +338,13 @@ public final class LoomSplit {
         if act.leaves { pane.splitPaneWillDisappear(false) }
         pane.splitPaneView.removeFromSuperview()
         if !act.silent { pane.splitPaneDidDisappear(act.animated) }
-        if act.empties { host.trailingContainer.removeFromSuperview() }
+        if act.empties { host.ownerLayer.removeFromSuperview() }
     }
 
     private func own(_ owner: LoomSplitTrailingOwner?) {
         guard trailingOwner !== owner else { return }
         _ = trailingOwner?.splitTrailingHost(reservedWidth: nil)
         trailingOwner = owner
-    }
-
-    private func raise(_ pane: LoomSplitPane) {
-        host.trailingContainer.addSubview(pane.splitPaneView, positioned: .above, relativeTo: nil)
-        if let current = docked[plan.current]?.pane { current.splitPaneView.layoutSubtreeIfNeeded() }
     }
 
     func inHandle(_ point: CGPoint) -> Bool { isHandleActive && handleFrame.contains(point) }
@@ -384,7 +379,7 @@ public final class LoomSplit {
     private var facts: LoomSplitDocked {
         let current = docked[plan.current]?.pane, isDocked = current.map(inTrailing) == true
         return LoomSplitDocked(
-            is_covered: trailingOwner?.splitOwnerIsCovered == true && host.trailingContainer.superview != nil, has_current: isDocked,
+            is_covered: trailingOwner?.splitOwnerIsCovered == true && host.ownerLayer.superview != nil, has_current: isDocked,
             sees_current: isDocked && current?.splitPaneView.visibleRect.isEmpty == false)
     }
 
@@ -409,24 +404,16 @@ extension LoomSplit {
     }
 
     private func slot(_ name: String) -> LoomNativeControl? {
-        guard name == "trailing" else { return entries.first { $0.slot == name }?.pane.map { LoomViewSlot($0.splitPaneView) } }
+        guard name == "trailing" else {
+            let pane = entries.first { $0.slot == name }?.pane ?? docked.first { Entry.slot($0.key) == name && inTrailing($0.value.pane) }?.value.pane
+            return pane.map { LoomViewSlot($0.splitPaneView) }
+        }
         host.trailingContainer.autoresizingMask = []
         return LoomViewSlot(host.trailingContainer)
     }
 
     private func inTrailing(_ pane: LoomSplitPane) -> Bool {
         pane.splitPaneIsLoaded && pane.splitPaneView.superview === host.trailingContainer
-    }
-
-    private func place(_ paneView: LoomPlatformView, _ rect: CGRect) {
-        let current = paneView.frame
-        if current.size == rect.size {
-            if current.origin != rect.origin {
-                paneView.setFrameOrigin(rect.origin)
-            }
-        } else {
-            paneView.frame = rect
-        }
     }
 
     var resizeCursor: LoomSplitCursor {
@@ -436,9 +423,13 @@ extension LoomSplit {
 
     final class Host {
         weak var split: LoomSplit?
-        let trailingContainer = LoomPlatformView(frame: .zero)
+        private(set) lazy var trailingContainer = page(), ownerLayer = page()
         var explicitRightToLeft: Bool?
         var endResize: (() -> Void)?
+
+        private func page() -> LoomView {
+            LoomView(document: LoomPlans.split, media: { [weak self] element, _ in self?.split?.slot(element.style.image) }, trust: .app)
+        }
 
         func endHandleLiveResize(windowResizes: Bool) {
             let end = endResize
@@ -461,17 +452,20 @@ extension LoomSplit {
     var window: LoomPlatformWindow? { view.window }
 
     private func configureHost(corner: CGFloat) {
-        view.adoptLayer(true)
-        view.backgroundToken = "clear"
-        view.showOverflow()
-        view.autoresizesSubviews = false
-        view.autoresizingMask = [.width, .height]
-        view.acceptsFocus = false
-        view.nativesFollowPaintOrder = true
-        host.trailingContainer.adoptLayer(true)
+        for page in [view, host.ownerLayer, host.trailingContainer] {
+            page.adoptLayer(true)
+            page.backgroundToken = "clear"
+            page.autoresizesSubviews = false
+            page.acceptsFocus = false
+            page.nativesFollowPaintOrder = true
+        }
+        for page in [view, host.ownerLayer] {
+            page.showOverflow()
+            page.autoresizingMask = [.width, .height]
+        }
+        host.ownerLayer.passesThroughUnpainted = true
         host.roundTrailing(corner)
         host.trailingContainer.smoothCorners()
-        host.trailingContainer.autoresizingMask = [.minXMargin, .height]
         configurePlatformHost()
     }
 

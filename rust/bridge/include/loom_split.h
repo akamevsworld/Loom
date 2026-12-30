@@ -15,7 +15,7 @@
 #define LOOM_SPLIT_UNMOUNT 11u
 #define LOOM_SPLIT_RAISE 12u
 #define LOOM_SPLIT_RESUME 13u
-#define LOOM_SPLIT_SHIFT 14u
+#define LOOM_SPLIT_RELEASE 14u
 #define LOOM_SPLIT_HOST 15u
 #define LOOM_SPLIT_SLOT 16u
 #define LOOM_SPLIT_OVERLAY 17u
@@ -26,7 +26,6 @@
 #define LOOM_SPLIT_CURSOR 22u
 #define LOOM_SPLIT_RESIZE 23u
 #define LOOM_SPLIT_FOLD 24u
-#define LOOM_SPLIT_RELEASE 25u
 
 #define LOOM_SPLIT_ASK_LOOK 0u
 #define LOOM_SPLIT_ASK_INSERT 1u
@@ -46,7 +45,7 @@
 #define LOOM_SPLIT_ASK_RESUME 15u
 
 typedef struct { double top, leading, bottom, trailing; bool is_live; } LoomSplitInsets;
-typedef struct { double width, height, now; bool folds, changes, hides_list, list_trails, right_to_left, resizes, reduces_motion, has_window, is_shown, awaits_layout, has_owner; LoomSplitInsets dock_insets; } LoomSplitHost;
+typedef struct { double width, height, now; bool folds, changes, hides_list, list_trails, right_to_left, resizes, reduces_motion, has_window, is_shown, awaits_layout, has_owner; LoomSplitInsets dock_insets; uint64_t owner_page, dock_page; } LoomSplitHost;
 typedef struct { double width, content_minimum; bool animated, floats, is_pop; } LoomSplitRequest;
 typedef struct { bool is_covered, has_current, sees_current; } LoomSplitDocked;
 typedef struct {

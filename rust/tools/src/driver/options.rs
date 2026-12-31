@@ -39,6 +39,9 @@ pub enum Step {
     Files { at: [f64; 2], paths: Vec<String>, is_released: bool },
     Mouse(Button, [f64; 2]),
     Wait(f64),
+    Handle(String, Vec<Value>),
+    Fill(String, String),
+    ScrollFirst(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,10 +1,10 @@
-use super::options::Options;
+use super::options::{Options, Step};
 use crate::{
     arguments::{Arguments, Configured},
     files, runner,
     scenario::{Scenario, Scenarios},
 };
-use loom_compiler::{Document, Value};
+use loom_compiler::{Document, Value, language::Fields};
 use std::path::{Path, PathBuf};
 
 pub(super) fn setup(parsed: &Arguments<'_>, file: &Path) -> Result<Configured, String> {
@@ -79,6 +79,26 @@ impl Options {
     }
 }
 
+pub fn fixture_steps(scenario: &Scenario) -> Result<Vec<Step>, String> {
+    let step = |action: &Value| {
+        let fields = action.as_record().filter(|fields| fields.len() == 1);
+        let (name, value) = fields.and_then(|fields| fields.iter().next()).ok_or("each scenario action is one command")?;
+        let parts = value.as_list().unwrap_or_default();
+        let step = match (&**name, parts) {
+            ("handle", _) => value.as_str().or_else(|| value.field("name").as_str()).map(|handler| {
+                Step::Handle(handler.to_owned(), value.field("args").as_list().unwrap_or_default().to_vec())
+            }),
+            ("tap", _) => value.as_str().map(|id| Step::Tap(id.to_owned())),
+            ("type", [id, text]) => Some(Step::Fill(id.text(), text.text())),
+            ("advance", _) => value.as_double().map(|millis| Step::Wait(millis / 1000.)),
+            ("scroll", _) => value.as_double().map(Step::ScrollFirst),
+            _ => None,
+        };
+        step.ok_or_else(|| format!("scenario action {name} is not supported here"))
+    };
+    scenario.actions.iter().map(step).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +135,24 @@ mod tests {
         assert_eq!(refused(&["broken.loom"]), format!("{}:2:1: unknown view Nobody", broken.display()));
         assert!(refused(&["absent.loom"]).contains("absent.loom: "));
         fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
+    fn a_fixture_plays_the_actions_of_its_scenario() {
+        let scenario = |actions: &str| Scenario {
+            actions: crate::json::parse(actions).unwrap().as_list().unwrap().to_vec(),
+            ..Scenario::default()
+        };
+        let all = r#"[{"handle":"open"},{"handle":{"name":"move","args":[2]}},{"tap":"row"},{"type":["name","Ann"]},{"advance":250},{"scroll":40}]"#;
+        let known = [
+            Step::Handle("open".into(), vec![]),
+            Step::Handle("move".into(), vec![Value::Int(2)]),
+            Step::Tap("row".into()),
+            Step::Fill("name".into(), "Ann".into()),
+            Step::Wait(0.25),
+            Step::ScrollFirst(40.),
+        ];
+        assert_eq!(fixture_steps(&scenario(all)).unwrap(), known);
+        assert_eq!(fixture_steps(&scenario(r#"[{"key":"down"}]"#)).unwrap_err(), "scenario action key is not supported here");
+        assert_eq!(fixture_steps(&scenario(r#"[{"tap":"a","key":"b"}]"#)).unwrap_err(), "each scenario action is one command");
     }
 }

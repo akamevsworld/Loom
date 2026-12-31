@@ -61,7 +61,7 @@ enum Desktop {
 
     static func run(_ screen: Screen, _ options: Options) throws -> Bool {
         Desktop.screen = screen
-        steps = screen.fixtureSteps + options.steps
+        steps = options.steps
         element = options.element
         tree = options.tree
         let width = Float(screen.initialSize.width), height = Float(screen.initialSize.height)

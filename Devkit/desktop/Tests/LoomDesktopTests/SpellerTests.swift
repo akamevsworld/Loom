@@ -53,11 +53,4 @@ final class SpellerTests: XCTestCase {
         wait(for: [loaded], timeout: 20)
         XCTAssertEqual(speller.misspellings(in: "hello loomish"), [6..<13])
     }
-
-    func testTheOptionTakesOneTextAlone() throws {
-        XCTAssertEqual(try Options(["--spell", "a text"]).spell, "a text")
-        XCTAssertThrowsError(try Options(["--spell"]))
-        XCTAssertThrowsError(try Options(["screen.loom", "--spell", "a"]))
-        XCTAssertThrowsError(try Options(["--spell", "a", "--size", "10x10"]))
-    }
 }

@@ -245,7 +245,7 @@ pub fn with_page<T>(id: u64, work: impl FnOnce(&mut Page<'static>) -> T) -> Opti
 }
 
 pub fn selected_text(id: u64) -> Option<String> {
-    with_live(id, |live| live.selected_string().map(str::to_owned))
+    with_live(id, |live| live.selected_string())
 }
 
 impl Hosted {

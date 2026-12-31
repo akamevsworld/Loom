@@ -1,7 +1,8 @@
 import Foundation
 import LoomCompiler
 import LoomCore
-import LoomRenderer
+@testable import LoomDesktop
+@testable import LoomRenderer
 
 struct Prelude {
     final class Source {
@@ -190,9 +191,7 @@ struct Prelude {
 
     private static func withDialogs(_ libraries: LoomLibraries) -> LoomLibraries {
         let registry = LoomLibraries().merged(with: libraries)
-        #if LOOM_PORTABLE
         DocumentMenu.implement(in: registry)
-        #endif
         let targets: [(String, (Screen, String, Bool) -> Void)] = [
             ("ui.focus", { $0.wantFocus($1, selectAll: $2) }),
             ("ui.shake", { $0.wantShake($1, whole: false, silent: $2) }),

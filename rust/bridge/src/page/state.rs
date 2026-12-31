@@ -137,6 +137,7 @@ fn changed_slots(out: &mut frame::Writer, session: &Session<'_>, before: u64) ->
 }
 
 pub(super) fn outcome(live: &mut LivePage, before: u64, mut out: frame::Writer) -> Option<Vec<u8>> {
+    program::hear(live);
     let answered = code::effects(live)?;
     let session = live.page.session();
     out.u32(session.animation_ms())?;
@@ -327,10 +328,14 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
         }
         return Reason::Stale.refused();
     };
-    reply_handle(&handle, |guard, reason| {
+    command(id, &handle, program::Asked::Packet(data))
+}
+
+pub(super) fn command(id: u64, handle: &PageHandle, asked: program::Asked<'_>) -> LoomBridgeAnswer {
+    reply_handle(handle, |guard, reason| {
         let live = guard.as_mut()?;
         let mut restore_missed = false;
-        let result = packet(data, |root| {
+        let result = asked.read(|root| {
             let request = list(root)?;
             let snap = live.page.snapshot().ok()?;
             let session = snap.session;

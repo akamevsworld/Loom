@@ -208,7 +208,7 @@ impl Writer {
     fn singles(&mut self, values: &[f32]) -> Option<()> {
         values.iter().try_for_each(|value| self.put(&value.to_le_bytes()))
     }
-    fn args(&mut self, v: Values<'_>, args: &[Value]) -> Option<()> {
+    pub(super) fn args(&mut self, v: Values<'_>, args: &[Value]) -> Option<()> {
         self.count(args.len())?;
         for &value in args {
             self.value(v, value, 0)?;

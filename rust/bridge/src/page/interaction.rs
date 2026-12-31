@@ -1,4 +1,4 @@
-use super::{Measurements, PageHandle, find, frame, input::*, library, surface};
+use super::{Measurements, PageHandle, find, frame, input::*, library, program::Asked, surface};
 use loom_runtime::{
     layout::page::PageLayout,
     page::Surface,
@@ -959,8 +959,12 @@ pub(crate) fn dispatch(id: u64, data: Option<&[u8]>) -> super::LoomBridgeAnswer 
             Some(super::bytes(|| Some(data)))
         });
     }
+    receive(id, Asked::Packet(data.unwrap_or_default()))
+}
+
+pub(super) fn receive(id: u64, asked: Asked<'_>) -> super::LoomBridgeAnswer {
     super::reply(id, |guard, reason| {
-        packet(data?, |root| {
+        asked.read(|root| {
             let [settings, measurements, context, inputs, replies @ ..] = list(root)? else {
                 return None;
             };

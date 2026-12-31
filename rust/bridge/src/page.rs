@@ -59,6 +59,7 @@ pub(crate) mod pointer_lock;
 mod row_ways;
 pub(crate) mod navigation;
 mod offscreen;
+pub(crate) mod program;
 mod scene_keys;
 mod swipes;
 pub(crate) mod selection;
@@ -105,6 +106,7 @@ struct ScrollPlaces {
 
 struct LivePage {
     code: Option<Box<loom_code_editor::CodeEditor>>,
+    calls: Option<Vec<program::PageCall>>,
     art: queries::Art,
     presented: Option<u64>,
     shown_rects: Vec<queries::ShownRect>,
@@ -233,6 +235,7 @@ impl LivePage {
     fn boxed(page: Box<Page<'static>>, surface: Surface, metrics: Measurements, library: std::sync::Arc<library::Library>) -> Box<Self> {
         Box::new(Self {
             code: code::editor(page.session()),
+            calls: None,
             art: queries::Art::default(),
             presented: None,
             shown_rects: Vec::new(),
@@ -1073,6 +1076,9 @@ impl Hosted {
     }
 
     pub fn icon(&self, name: &str) -> Option<Size> {
+        if self.has_own_pictures() {
+            return program::icons()?(name);
+        }
         let [width, height] = if self.raw_inputs {
             self.asker.image_dimensions(name)?
         } else {
@@ -1500,6 +1506,9 @@ impl TextHost for Measurements {
     }
 
     fn page_image(&mut self, item: loom_runtime::layout::page::ImageItem<'_>, session: &Session<'_>) -> Size {
+        if self.hosted.as_ref().is_some_and(Hosted::has_own_pictures) && let Some(measure) = program::pictures() {
+            return measure(item, session);
+        }
         if let Some(size) = self.hosted.as_mut().and_then(|h| h.picture(item.instance, session)) {
             return size;
         }

@@ -1,0 +1,176 @@
+use super::{super::media::tests::exclusive, *};
+use gpui::{KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Pixels, Point, point, px};
+use loom_compiler::{Options, libraries::{Libraries, Library}};
+
+type Heard = Rc<RefCell<Vec<String>>>;
+
+struct Told(Heard);
+
+fn shown(args: &[Input<'_>]) -> String {
+    args.iter().map(|arg| format!(" {arg:?}")).collect()
+}
+
+impl Program for Told {
+    fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]) {
+        self.0.borrow_mut().push(format!("{name}{}", shown(args)));
+        match name {
+            "add" => assert!(page.set("count", Input::Int(5))),
+            "later" => {
+                let heard = self.0.clone();
+                page.after(0.5, move |page| {
+                    heard.borrow_mut().push("fired".into());
+                    page.set("count", Input::Int(9));
+                });
+            }
+            _ => (),
+        }
+    }
+
+    fn call(&mut self, page: &Page, call: Call, name: &str, args: &[Input<'_>]) {
+        self.0.borrow_mut().push(format!("call {name}{}", shown(args)));
+        match name {
+            "app.fetch" => {
+                let value = Input::Text("no network");
+                assert!(page.answer(call, if matches!(args, [Input::Int(1)]) { Ok(Input::Int(7)) } else { Err(value) }));
+            }
+            "app.room" => page.after(0.1, move |page| assert!([3, 4].iter().all(|&count| page.answer(call, Ok(Input::Int(count)))))),
+            _ => assert!(!page.answer(call, Ok(Input::Null))),
+        }
+    }
+}
+
+fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) -> bool) -> (Vec<String>, image::RgbaImage) {
+    let _guard = exclusive();
+    let mut libraries = Libraries::standard();
+    let app = r#"{"name": "app", "functions": [
+        {"name": "app.fetch", "parameters": ["id"], "kind": "async", "access": "app"},
+        {"name": "app.room", "parameters": [], "kind": "source", "access": "app"},
+        {"name": "app.save", "parameters": ["count"], "kind": "action", "access": "app"}
+    ]}"#;
+    libraries.declare(Library::from_json(app).unwrap());
+    let options = Options { trust: loom_compiler::Trust::App, prelude: None, libraries: &libraries, resolver: None, source_id: None, lints: false, pixels: false };
+    let bytes = loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap();
+    let square = std::env::temp_dir().join(format!("loom-program-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(24, 24, image::Rgba([255, 0, 0, 255])).save(&square).unwrap();
+    let path = square.clone();
+    let pictures: PictureSource = Rc::new(move |name| (name == "square").then(|| NamedPicture::File { path: path.clone(), scale: 1. }));
+    let function = |name, kind| NamedBinding { name, kind, access: Trust::App, min_arguments: 0, max_arguments: 1, replies: &[] };
+    let functions = [function("app.fetch", FunctionKind::Async), function("app.room", FunctionKind::Source), function("app.save", FunctionKind::Action)];
+    let environment = Environment::new(&[], &[]).unwrap();
+    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, state: &[], functions: &functions, environment, pictures };
+    let heard = Heard::default();
+    let picture = picture(document, size, 1., Told(heard.clone()), step).unwrap();
+    std::fs::remove_file(square).unwrap();
+    (heard.take(), picture)
+}
+
+fn at(x: f32, y: f32) -> Point<Pixels> {
+    point(px(x), px(y))
+}
+
+fn click(page: &Page, x: f32, y: f32) {
+    let (button, position, modifiers) = (MouseButton::Left, at(x, y), Modifiers::default());
+    page.input(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }));
+    page.input(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }));
+}
+
+fn press(page: &Page, name: &'static str) {
+    let keystroke = Keystroke::parse(name).unwrap();
+    page.input(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }));
+}
+
+#[test]
+fn a_program_opens_a_page_hears_it_and_draws_its_picture() {
+    let source = r#"
+        state count = 0
+        VStack(spacing: 0) {
+            Rect().fill(count == 5 ? .green : .blue).frame(width: 100, height: 60).onTap { emit("add", 2) }
+            Image("square").frame(width: 24, height: 24)
+        }
+    "#;
+    let mut colors = Vec::new();
+    let (heard, picture) = film(source, [100., 100.], |index, page| {
+        colors.push(page.read(|page| page.session.state().len()));
+        if index == 0 {
+            click(page, 50., 30.);
+        }
+        index == 0
+    });
+    assert_eq!(heard, ["add Int(2)"]);
+    assert_eq!(colors, [Some(1), Some(1)]);
+    assert_eq!(picture.dimensions(), (100, 100));
+    let [red, green, blue, _] = picture.get_pixel(50, 40).0;
+    assert!(green > red && green > blue, "{red} {green} {blue}");
+    assert_eq!(picture.get_pixel(50, 80).0, [255, 0, 0, 255]);
+}
+
+#[test]
+fn a_timer_of_a_program_runs_on_the_clock_of_its_picture() {
+    let source = r#"
+        state count = 0
+        Rect().fill(count == 9 ? .green : .blue).frame(width: 40, height: 40).onTap { emit("later") }
+    "#;
+    let mut seen = Vec::new();
+    let (heard, _) = film(source, [40., 40.], |index, page| {
+        match index {
+            0 => click(page, 20., 20.),
+            1 => page.wait(0.4),
+            2 => page.wait(0.2),
+            _ => return false,
+        }
+        seen.push(page.0.view.get().now);
+        true
+    });
+    assert_eq!(heard, ["later", "fired"]);
+    assert_eq!(seen, [0., 0., 0.4]);
+}
+
+#[test]
+fn typing_reaches_the_field_and_keys_reach_the_document() {
+    let source = r#"
+        state text = ""
+        on key(name) { emit("key", name) }
+        VStack(spacing: 0) {
+            TextField("Name", text: $text).frame(width: 200, height: 40).onChange { emit("typed", newValue) }
+            Rect().fill(.blue).frame(width: 200, height: 40)
+        }
+    "#;
+    let (heard, _) = film(source, [200., 80.], |index, page| {
+        match index {
+            0 => press(page, "down"),
+            1 => click(page, 20., 20.),
+            2 => ["h", "i", "backspace"].into_iter().for_each(|key| press(page, key)),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(heard, [r#"key Text("down")"#, r#"typed Text("h")"#, r#"typed Text("hi")"#, r#"typed Text("h")"#]);
+}
+
+#[test]
+fn a_program_answers_the_functions_of_a_page() {
+    let source = r#"
+        import app
+        state room = 0 from app.room()
+        on load() {
+            app.save(room)
+            let good = await app.fetch(1)
+            emit("good", good)
+            try { await app.fetch(2) } catch reason { emit("bad", reason) }
+        }
+        Rect().fill(.blue).frame(width: 40, height: 40)
+    "#;
+    let mut rooms = Vec::new();
+    let (heard, _) = film(source, [40., 40.], |index, page| {
+        rooms.push(page.read(|page| format!("{:?}", page.session.state()[0])).unwrap());
+        match index {
+            0 => page.wait(0.2),
+            1 => assert!(page.handle("load", &[]) && !page.handle("missing", &[]) && !page.set("missing", Input::Null)),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(rooms, ["Int(0)", "Int(4)", "Int(4)"]);
+    let known = ["call app.room", "call app.save Int(4)", "call app.fetch Int(1)", "good Int(7)", "call app.fetch Int(2)", r#"bad Text("no network")"#];
+    assert_eq!(heard, known);
+}

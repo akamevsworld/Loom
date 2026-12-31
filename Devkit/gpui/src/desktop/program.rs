@@ -2,6 +2,7 @@ mod access;
 mod drops;
 mod input;
 mod menu;
+mod popup;
 #[cfg(feature = "capture")]
 mod steps;
 #[cfg(all(test, feature = "capture"))]
@@ -13,6 +14,8 @@ pub use super::place::LoomWindowPlace as Place;
 pub use loom_bridge::{open_sounds, Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
 pub use loom_render::text::{NamedPicture, PictureSource, TextStyles};
 pub use super::spelling::spell;
+pub use popup::{Anchor, MenuAnswer, MenuPage, MenuRows};
+pub use loom_bridge::menu_levels::Row as MenuRow;
 pub use stage::runtime_render::OwnModels;
 use std::{
     cell::{Cell, RefCell},
@@ -39,6 +42,7 @@ pub struct Document<'a> {
     pub models: OwnModels,
     pub sounds: Option<u64>,
     pub fonts: Option<TextStyles>,
+    pub menu: Option<MenuPage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +85,7 @@ pub trait Program {
     fn opened(&mut self, _page: &Page) {}
     fn moved(&mut self, _place: Place) {}
     fn note(&mut self, _note: Note<'_>) {}
+    fn menu(&mut self, _page: &Page, _answer: MenuAnswer<'_>) {}
     fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]);
     fn call(&mut self, page: &Page, call: Call, name: &str, args: &[Input<'_>]);
 }
@@ -110,6 +115,15 @@ struct Running {
     program: RefCell<Box<dyn Program>>,
     hands: input::Hands,
     described: RefCell<access::Described>,
+    menu: Option<MenuPage>,
+    popup: RefCell<Option<popup::Popup>>,
+}
+
+struct Own {
+    background: Option<String>,
+    glass: Option<Glass>,
+    menu: Option<MenuPage>,
+    program: Box<dyn Program>,
 }
 
 impl Drop for Running {
@@ -150,7 +164,7 @@ pub struct Page(Rc<Running>);
 
 impl Page {
     fn start(document: Document<'_>, size: [f32; 2], scale: f32, is_capturing: bool, program: Box<dyn Program>) -> Result<Self, String> {
-        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds, fonts } = document;
+        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds, fonts, menu } = document;
         super::text::ensure_system();
         stage::runtime_render::answer_pages();
         set_own(Some(pictures));
@@ -162,11 +176,17 @@ impl Page {
         };
         let fonts = fonts.map(|fonts| stage::runtime_render::page_styles(&fonts)).unwrap_or_default();
         let sounds = (!is_capturing).then_some(sounds);
-        let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view, sounds, fonts: &fonts })?;
+        let own = Own { background: background.map(str::to_owned), glass, menu, program };
+        Self::begin(Opening { bytes, trust, state, functions, environment, view, sounds, fonts: &fonts }, own)
+    }
+
+    fn begin(opening: Opening<'_>, Own { background, glass, menu, program }: Own) -> Result<Self, String> {
+        let view = opening.view;
+        let (id, slots) = loom_bridge::open_page(opening)?;
         let page = Self(Rc::new(Running {
             id,
             slots,
-            background: background.map(str::to_owned),
+            background,
             glass,
             view: Cell::new(view),
             ahead: Cell::new(0.),
@@ -180,6 +200,8 @@ impl Page {
             program: RefCell::new(program),
             hands: input::Hands::default(),
             described: RefCell::default(),
+            menu,
+            popup: RefCell::default(),
         }));
         page.tick();
         page.command(&[Input::Text("projectChanges"), Input::List(&[])]);
@@ -341,6 +363,12 @@ impl Page {
         self.0.view.set(View { now: now.max(view.now), ..view });
     }
 
+    fn catch_up(&self) {
+        if !self.0.view.get().is_capturing {
+            self.move_clock(window::now());
+        }
+    }
+
     fn run_timers(&self, now: f64) {
         loop {
             let work = {
@@ -405,9 +433,13 @@ impl Page {
         let [width, height] = size.map(f64::from);
         self.0.view.set(View { size: [width, height], scale: scale.into(), is_active, is_key, reduces_transparency, blurs, is_spoken: view.is_spoken || super::access::loom_access_active(), ..view });
         self.resize_menu(size);
+        if !is_key || view.size != [width, height] {
+            self.close_menu();
+        }
         let now = if view.is_capturing { 0. } else { time } + self.0.ahead.get();
         self.run_timers(now);
         self.move_clock(now);
+        self.run_menu();
         self.render();
         self.follow();
         self.0.is_secret.set(loom_bridge::with_page(self.0.id, |page| page.holds_secret_input()).unwrap_or(true));
@@ -419,11 +451,13 @@ impl Page {
         let background = loom_render::runtime::packed(background, 1.);
         let now = self.0.view.get().now;
         window::loom_host_page_begin_at(now, false, false, 0, true, false);
-        stage::loom_cursor(self.0.hands.cursor(), self.0.hands.is_pressed.get());
+        let menu = self.menu_under();
+        let hands = &menu.as_ref().unwrap_or(self).0.hands;
+        stage::loom_cursor(if self.has_popup() && menu.is_none() { 0 } else { hands.cursor() }, hands.is_pressed.get());
         window::loom_host_page_place(
             self.0.id, size[0], size[1], scale, 0., 0., 1., 1., false, background, c"".into(), 0., 0., 0, 0, 0, None,
         );
-        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline().min(self.hold()).min(self.describe()), f64::min);
+        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline().min(self.hold()).min(self.show_popup()).min(self.describe()), f64::min);
         if !view.is_capturing {
             window::loom_host_wake((soonest - now).max(0.));
         }

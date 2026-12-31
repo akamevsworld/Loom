@@ -1,5 +1,5 @@
 use super::{
-    drive::theme, mocks::Mocks, nearby, prepare, registry, screen_check::Named,
+    drive::theme, menus, mocks::Mocks, nearby, prepare, registry, screen_check::Named,
     surroundings::{Called, environment}, values::lasting_inputs, viewport::LayoutHost,
 };
 use crate::{
@@ -22,6 +22,7 @@ pub struct Live {
     pub pictures: PictureSource,
     pub fonts: Option<TextStyles>,
     pub scripts: &'static BTreeMap<String, Value>,
+    pub menu: Rc<dyn Fn() -> Result<Environment<'static>, String>>,
 }
 
 fn lasting<T>(value: T) -> &'static T {
@@ -65,6 +66,7 @@ impl Loaded {
             pictures: Rc::new(move |name| named.find(name)),
             fonts: theme.and_then(|theme| theme.fonts),
             scripts: &scenario.libraries,
+            menu: Rc::new(move || menus::environment(&palette)),
         })
     }
 }

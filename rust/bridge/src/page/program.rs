@@ -296,6 +296,11 @@ pub fn with_page<T>(id: u64, work: impl FnOnce(&mut Page<'static>) -> T) -> Opti
     with_live(id, |live| Some(work(&mut live.page)))
 }
 
+pub fn menu_rows(id: u64, flags: &[u8], at: loom_runtime::controls::Point, highlights: bool) -> loom_runtime::controls::submenu::Rows {
+    let entries = flags.iter().copied().map(crate::menu::entry).collect::<Vec<_>>();
+    with_page(id, |page| page.menu_rows(&entries, at, highlights).ok()).flatten().unwrap_or_default()
+}
+
 pub struct SpokenItem {
     pub identity: u64,
     pub told: Told,

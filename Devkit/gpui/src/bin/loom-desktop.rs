@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use loom_gpui::program::{self, Call, Document, FunctionKind, Glass, Input, Mouse, Note, OwnModels, Page, Place, Program};
+use loom_gpui::program::{self, Anchor, Call, Document, FunctionKind, Glass, Input, MenuAnswer, MenuPage, MenuRow, MenuRows, Mouse, Note, OwnModels, Page, PictureSource, Place, Program};
 use loom_tools::{
     Record, Value,
     driver::{
@@ -13,6 +13,7 @@ use loom_tools::{
     runner::{
         answers::{self, Cursors, Reply},
         live::Live,
+        menus::{self, Menu},
         nearby,
         values::with_inputs,
     },
@@ -108,7 +109,42 @@ impl Talk {
     }
 }
 
+struct Rows(Rc<Menu>);
+
+impl MenuRows for Rows {
+    fn rows(&self, level: u64) -> Vec<MenuRow> {
+        self.0.rows(level)
+    }
+
+    fn show(&self, level: u64, work: &mut dyn FnMut(Input<'_>)) {
+        let _ = with_inputs(&[&self.0.shown(level)], |rows| {
+            work(rows[0]);
+            Ok(())
+        });
+    }
+
+    fn picks(&self, level: u64, row: usize) -> bool {
+        self.0.picks(level, row)
+    }
+}
+
+enum Answers {
+    Handlers { picked: String, hovered: Option<String>, slid: Option<String>, more: Option<String>, closed: Option<String> },
+    Awaited(Call),
+}
+
+struct Opened {
+    menu: Rc<Menu>,
+    answers: Answers,
+}
+
+fn handler(value: &Value) -> Option<String> {
+    value.as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+}
+
 struct Desktop {
+    opened: Option<Opened>,
+    pictures: PictureSource,
     talk: Rc<Talk>,
     scripts: &'static BTreeMap<String, Value>,
     cursors: Cursors,
@@ -117,6 +153,75 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn open_menu(&mut self, page: &Page, call: Call, args: &[Value]) -> Result<(), String> {
+        let is_awaited = call.kind() == FunctionKind::Async;
+        let (items, options) = if is_awaited { (args.first(), None) } else { (args.get(1), args.get(3)) };
+        let options = options.unwrap_or(&Value::Null);
+        self.finish(page, None)?;
+        let menu = Menu::read(items.and_then(Value::as_list).unwrap_or_default(), &|name| (self.pictures)(name).is_some());
+        menu.notes.iter().for_each(|note| self.talk.note(note.clone()));
+        let menu = Rc::new(menu);
+        let hovered = args.get(2).and_then(handler).filter(|_| !is_awaited);
+        let side = |name: &str| options.field(name).as_finite_double().unwrap_or(0.);
+        let anchor = options.field("trailingAnchor").as_str().filter(|id| !id.is_empty());
+        let anchor = anchor.map(|id| Anchor { id, x: side("anchorX"), y: side("anchorY") });
+        if !page.open_menu(Rc::new(Rows(menu.clone())), anchor, hovered.is_some())? {
+            return if is_awaited { give(page, call, false, &Value::Null) } else { Ok(()) };
+        }
+        let option = |name: &str| handler(options.field(name));
+        let answers = if is_awaited {
+            Answers::Awaited(call)
+        } else {
+            let picked = args.first().map(Value::text).unwrap_or_default();
+            Answers::Handlers { picked, hovered, slid: option("slide"), more: option("more"), closed: option("close") }
+        };
+        self.opened = Some(Opened { menu, answers });
+        option("open").filter(|_| !is_awaited).map_or(Ok(()), |name| handle(page, &name, &[]).map(drop))
+    }
+
+    fn update_menu(&mut self, page: &Page, args: &[Value]) {
+        let (Some(opened), Some(items)) = (&mut self.opened, args.first().and_then(Value::as_list)) else { return };
+        let menu = Rc::new(opened.menu.updated(items, &|name| (self.pictures)(name).is_some()));
+        opened.menu = menu.clone();
+        page.update_menu(Rc::new(Rows(menu)));
+    }
+
+    fn finish(&mut self, page: &Page, value: Option<Value>) -> Result<(), String> {
+        match self.opened.take().map(|opened| opened.answers) {
+            None => Ok(()),
+            Some(Answers::Awaited(call)) => give(page, call, false, &value.unwrap_or(Value::Null)),
+            Some(Answers::Handlers { picked, closed, .. }) => {
+                if let Some(value) = value {
+                    handle(page, &picked, &[value])?;
+                }
+                closed.map_or(Ok(()), |closed| handle(page, &closed, &[]).map(drop))
+            }
+        }
+    }
+
+    fn follow_menu(&mut self, page: &Page, answer: MenuAnswer<'_>) -> Result<(), String> {
+        let Some(Opened { menu, answers }) = &self.opened else { return Ok(()) };
+        let send = |name: &Option<String>, value: Value| name.as_ref().map_or(Ok(()), |name| handle(page, name, &[value]).map(drop));
+        match (answer, answers) {
+            (MenuAnswer::Picked { level, row }, _) => {
+                let id = menu.id(level, row);
+                self.finish(page, Some(id))
+            }
+            (MenuAnswer::Tile(id), _) => self.finish(page, Some(value(&id))),
+            (MenuAnswer::Closed, _) => self.finish(page, None),
+            (MenuAnswer::Hovered { level, row }, Answers::Handlers { hovered, .. }) => send(hovered, menu.id(level, row)),
+            (MenuAnswer::More(level), Answers::Handlers { more, .. }) => send(more, menu.level_id(level)),
+            (MenuAnswer::Slid([id, change, moved, is_final]), _) => {
+                let [id, moved, is_final] = [id, moved, is_final].map(value);
+                match answers {
+                    Answers::Handlers { slid: Some(slid), .. } => handle(page, slid, &[id, moved, is_final]).map(drop),
+                    _ => handler(&value(change)).map_or(Ok(()), |change| handle(page, &change, &[moved, is_final]).map(drop)),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn answer(&mut self, page: &Page, call: Call, name: &str, args: &[Value]) -> Result<(), String> {
         let script = self.scripts.get(name);
         if name == "theme.components" && script.is_none() {
@@ -178,6 +283,12 @@ impl Program for Desktop {
         }
     }
 
+    fn menu(&mut self, page: &Page, answer: MenuAnswer<'_>) {
+        if let Err(problem) = self.follow_menu(page, answer) {
+            self.talk.fail(problem);
+        }
+    }
+
     fn event(&mut self, _: &Page, name: &str, args: &[Input<'_>]) {
         let args = args.iter().map(|arg| value(arg).text()).collect::<Vec<_>>();
         self.talk.note(format!("event {name}({})", args.join(", ")));
@@ -192,6 +303,12 @@ impl Program for Desktop {
             ("ui.shake", Some(id)) => page.shake(id, false),
             ("ui.shakeWhole", Some(id)) => page.shake(id, true),
             ("ui.pass", _) => (),
+            ("ui.menuUpdate", _) => self.update_menu(page, &args),
+            ("ui.menu", _) => {
+                if let Err(problem) = self.open_menu(page, call, &args) {
+                    self.talk.fail(problem);
+                }
+            }
             _ => {
                 if let Err(problem) = self.answer(page, call, name, &args) {
                     self.talk.fail(problem);
@@ -377,12 +494,13 @@ fn run(options: Options) -> Result<(), String> {
         state: &live.state,
         functions: &live.functions,
         environment: live.environment,
-        pictures: live.pictures,
+        pictures: live.pictures.clone(),
         models,
         sounds,
         fonts: live.fonts,
+        menu: Some(MenuPage { bytes: menus::chrome()?.into(), environment: live.menu }),
     };
-    let desktop = Desktop { talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone() };
+    let desktop = Desktop { opened: None, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone() };
     let Some(shot) = &options.shot else {
         if let Some(place) = place.as_deref().and_then(kept) {
             program::stand(place);

@@ -4,6 +4,8 @@ use loom_bridge::{Allowed, Frame, SpokenItem, act_on_spoken, field_speech::Field
 const PAGE: u64 = 1 << 61;
 const MENU: u64 = 1 << 62;
 const VOICE: u64 = 1 << 63;
+const LEVEL: u32 = 56;
+const LEVELS: u64 = 31;
 const TEXT_ROLE: u32 = 4;
 const MENU_ITEM: u32 = 16;
 
@@ -78,10 +80,14 @@ impl Page {
             return f64::INFINITY;
         }
         let view = self.0.view.get();
-        if self.shows_menu() {
+        if self.has_popup() {
+            for (level, (page, corner)) in (1..=LEVELS).zip(self.levels()) {
+                page.describe_page(PAGE | level << LEVEL, corner);
+            }
+        } else if self.shows_menu() {
             self.describe_menu();
         } else {
-            self.describe_page(view.size);
+            self.describe_page(PAGE, [0.; 2]);
         }
         let speech = with_page(self.0.id, |page| page.speech(access::loom_access_frame(), view.now, false).ok()).flatten().unwrap_or_default();
         for (part, said) in &speech.lines {
@@ -90,7 +96,8 @@ impl Page {
         speech.next.unwrap_or(f64::INFINITY)
     }
 
-    fn describe_page(&self, [width, height]: [f64; 2]) {
+    fn describe_page(&self, tag: u64, [left, top]: [f64; 2]) {
+        let [width, height] = self.0.view.get().size;
         let reads_sensitive = access::loom_access_screen_reader();
         let area = Frame { x: 0., y: 0., width, height };
         let (revision, items) = spoken_items(self.0.id, reads_sensitive, area).unwrap_or_default();
@@ -99,7 +106,8 @@ impl Page {
             let told = &item.told;
             let [value, low, high] = told.range.unwrap_or_default();
             let jump = told.scroll.map_or(0., |(jump, _)| jump);
-            send(PAGE | item.identity, told.part, told.role as u32, flags(item), told.frame, [value, low, high, jump], [&told.label, &told.value, &told.help]);
+            let frame = Frame { x: told.frame.x + left, y: told.frame.y + top, ..told.frame };
+            send(tag | item.identity, told.part, told.role as u32, flags(item), frame, [value, low, high, jump], [&told.label, &told.value, &told.help]);
             if told.is_selected == Some(true) && let Some(selected) = &selected {
                 access::loom_access_selected_word(selected.as_ref());
             }
@@ -134,6 +142,13 @@ impl Page {
     fn perform(&self, id: u64, part: u32, action: u32, value: f64, text: &str) {
         if id == MENU && action == PRESS {
             return self.choose_row(part as usize);
+        }
+        let level = if id & (MENU | VOICE) == 0 { id >> LEVEL & LEVELS } else { 0 };
+        if self.has_popup() || level > 0 {
+            if let Some((page, _)) = level.checked_sub(1).and_then(|level| self.levels().into_iter().nth(level as usize)) {
+                page.perform(id & !(LEVELS << LEVEL), part, action, value, text);
+            }
+            return;
         }
         let described = self.0.described.borrow();
         let Some(offer) = described.offers.iter().find(|offer| PAGE | offer.identity == id && offer.part == part) else { return };

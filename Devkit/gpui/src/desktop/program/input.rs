@@ -4,12 +4,14 @@ use loom_bridge::{Point, commands::{self, control, typing}, with_page};
 use std::cell::{Cell, RefCell};
 
 const NONE: u32 = u32::MAX;
-const HELD: u32 = 32;
+pub(super) const HELD: u32 = 32;
 const LINE: f64 = 40.;
 const SLOP: f64 = 4.;
+const SHOWN_MOVE: u32 = 6;
+const SHOWN_PRESS: u32 = 7;
 pub(super) const SHIFT: u32 = 1;
 pub(super) const CONTROL: u32 = 2;
-const OPTION: u32 = 4;
+pub(super) const OPTION: u32 = 4;
 pub(super) const COMMAND: u32 = 16;
 const PLATFORM: u32 = 8;
 const MODIFIERS: [(u32, u32); 4] = [(SHIFT, 1 << 17), (CONTROL, 1 << 18), (OPTION, 1 << 19), (COMMAND, 1 << 20)];
@@ -44,6 +46,10 @@ impl Reader<'_> {
 
     fn whole(&mut self) -> Option<i64> {
         self.take().map(i64::from_le_bytes)
+    }
+
+    pub(super) fn pair(&mut self) -> Option<[f64; 2]> {
+        Some([f64::from_le_bytes(self.take()?), f64::from_le_bytes(self.take()?)])
     }
 
     fn frame(&mut self) -> Option<[f64; 4]> {
@@ -324,17 +330,25 @@ impl Page {
     }
 
     fn scroll(&self, at: [f64; 2], by: [f64; 2], is_precise: bool, modifiers: u32) {
-        if !self.shows_menu() {
+        if self.has_popup() {
+            self.over_popup(at, |page, at| page.scroll(at, by, is_precise, modifiers));
+        } else if !self.shows_menu() {
             self.wheel(at, by, is_precise, [PHASE_NONE; 2], modifiers);
         }
     }
 
     fn glide(&self, at: [f64; 2], by: [f64; 2]) -> bool {
+        if self.has_popup() {
+            return self.over_popup(at, |page, at| page.glide(at, by)).unwrap_or(false);
+        }
         let momentum = if by == [0.; 2] { PHASE_ENDED } else { PHASE_CHANGED };
         self.wheel(at, by, true, [PHASE_NONE, momentum], 0)
     }
 
     fn lift(&self, velocity: [f64; 2]) -> bool {
+        if let Some(page) = self.menu_under() {
+            return page.lift(velocity);
+        }
         let Some(at) = self.0.hands.pointer.get() else { return false };
         let [x, y] = point(velocity);
         self.touch(at, 0, &[Input::Int(control::LIFT_SPEED), x, y]);
@@ -344,13 +358,19 @@ impl Page {
 
     fn pinch(&self, is_rotation: bool, phase: u32, at: [f64; 2], amount: f64) {
         const PHASES: [i64; 4] = [1, PHASE_CHANGED, PHASE_ENDED, 16];
+        if self.has_popup() {
+            return;
+        }
         let [x, y] = point(at);
         let phase = PHASES.get(phase as usize).copied().unwrap_or(PHASE_NONE);
         self.touch(at, 0, &[Input::Int(control::PINCH), x, y, Input::Bool(is_rotation), Input::Int(phase), Input::Double(amount)]);
     }
 
-    fn pointer(&self, kind: u32, at: [f64; 2], button: u32, clicks: u32, modifiers: u32) {
+    pub(super) fn pointer(&self, kind: u32, at: [f64; 2], button: u32, clicks: u32, modifiers: u32) {
         let hands = &self.0.hands;
+        if self.has_popup() {
+            return self.point_at_popup(kind, at, button, clicks, modifiers);
+        }
         if self.shows_menu() {
             hands.pointer.set(Some(at));
             return self.point_at_menu(kind, at);
@@ -369,7 +389,7 @@ impl Page {
                 hands.pointer.set(Some(at));
                 self.touch(at, modifiers, &[Input::Int(control::HOVER), x, y, Input::Null, Input::Bool(false)]);
             }
-            (1 | 7, 0) => {
+            (1, 0) => {
                 hands.pointer.set(Some(at));
                 hands.is_pressed.set(true);
                 self.touch(at, modifiers, &[Input::Int(control::PRESS), x, y, Input::Int(clicks.into())]);
@@ -441,6 +461,9 @@ impl Page {
     }
 
     pub(super) fn key(&self, name: &str, modifiers: u32) {
+        if self.has_popup() {
+            return self.press_popup_key(name, modifiers);
+        }
         if self.shows_menu() {
             return self.press_menu_key(name);
         }
@@ -496,6 +519,9 @@ impl Page {
     }
 
     fn type_text(&self, edit: Edit<'_>) {
+        if self.has_popup() {
+            return self.type_in_popup(edit.kind, edit.text);
+        }
         if self.shows_menu() {
             return self.type_in_menu(edit.text);
         }
@@ -525,46 +551,55 @@ impl Page {
     }
 }
 
+fn touched() -> Option<Page> {
+    running().inspect(Page::catch_up)
+}
+
 extern "C" fn mouse(kind: u32, x: f32, y: f32, button: u32, clicks: u32, modifiers: u32) {
-    if let Some(page) = running() {
+    if let Some(page) = touched() {
+        let kind = match kind {
+            SHOWN_MOVE => 0,
+            SHOWN_PRESS => 1,
+            kind => kind,
+        };
         page.pointer(kind, [x.into(), y.into()], button, clicks, modifiers);
     }
 }
 
 extern "C" fn scroll(x: f32, y: f32, dx: f32, dy: f32, is_precise: bool, modifiers: u32) {
-    if let Some(page) = running() {
+    if let Some(page) = touched() {
         page.scroll([x.into(), y.into()], [dx.into(), dy.into()], is_precise, modifiers);
     }
 }
 
 extern "C" fn glide(x: f32, y: f32, dx: f32, dy: f32) -> bool {
-    running().is_some_and(|page| page.glide([x.into(), y.into()], [dx.into(), dy.into()]))
+    touched().is_some_and(|page| page.glide([x.into(), y.into()], [dx.into(), dy.into()]))
 }
 
 extern "C" fn lift(x: f64, y: f64, _: window::LoomScrollState) -> bool {
-    running().is_some_and(|page| page.lift([x, y]))
+    touched().is_some_and(|page| page.lift([x, y]))
 }
 
 extern "C" fn reset_scroll(_: bool, _: bool, _: window::LoomScrollState) {
-    if let Some(page) = running() {
+    if let Some(page) = touched() {
         page.touch([0.; 2], 0, &[Input::Int(control::CANCEL_SCROLL)]);
     }
 }
 
 extern "C" fn pinch(is_rotation: bool, phase: u32, x: f32, y: f32, amount: f32) {
-    if let Some(page) = running() {
+    if let Some(page) = touched() {
         page.pinch(is_rotation, phase, [x.into(), y.into()], amount.into());
     }
 }
 
 extern "C" fn key(kind: u32, code: u32, modifiers: u32) {
-    if kind == 0 && let (Some(page), Some(name)) = (running(), window::key_name(code)) {
+    if kind == 0 && let (Some(page), Some(name)) = (touched(), window::key_name(code)) {
         page.key(name, modifiers);
     }
 }
 
 fn typed(edit: Edit<'_>) {
-    if let Some(page) = running() {
+    if let Some(page) = touched() {
         page.type_text(edit);
     }
 }

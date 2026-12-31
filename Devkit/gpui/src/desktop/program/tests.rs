@@ -10,11 +10,55 @@ fn shown(args: &[Input<'_>]) -> String {
     args.iter().map(|arg| format!(" {arg:?}")).collect()
 }
 
+struct Rows(Vec<u8>, Vec<u8>);
+
+impl MenuRows for Rows {
+    fn rows(&self, level: u64) -> Vec<MenuRow> {
+        let flags = if level == 0 { &self.0 } else { &self.1 };
+        let row = |(at, &flags): (usize, &u8)| MenuRow { title: at.to_string(), searchable: at.to_string(), id: at as u64 + 1, source: u64::from(flags & 8), flags, ..MenuRow::default() };
+        flags.iter().enumerate().map(row).collect()
+    }
+
+    fn show(&self, level: u64, work: &mut dyn FnMut(Input<'_>)) {
+        let rows = self.rows(level).iter().map(|row| Input::Int(row.flags.into())).collect::<Vec<_>>();
+        work(Input::List(&rows));
+    }
+
+    fn picks(&self, _: u64, row: usize) -> bool {
+        row != 1
+    }
+}
+
+const MENU: &str = r#"
+    state items = []
+    state selected = -1
+    state room = 0
+    state dark = false
+    ZStack {
+        VStack(spacing: 0) {
+            for row, i in items key i {
+                Rect().fill(i == selected ? .red : .green).frame(width: 100, height: 20).onTap { emit("menuPick", i) }.id("menu.\(i)")
+            }
+        }
+    }.padding(20)
+"#;
+
 impl Program for Told {
+    fn menu(&mut self, _: &Page, answer: MenuAnswer<'_>) {
+        self.0.borrow_mut().push(match answer {
+            MenuAnswer::Picked { level, row } => format!("picked {level} {row}"),
+            MenuAnswer::Hovered { level, row } => format!("hovered {level} {row}"),
+            MenuAnswer::Closed => "closed".into(),
+            _ => "other".into(),
+        });
+    }
+
     fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]) {
         self.0.borrow_mut().push(format!("{name}{}", shown(args)));
         match name {
             "add" => assert!(page.set("count", Input::Int(5))),
+            "menu" => assert_eq!(page.open_menu(Rc::new(Rows(vec![4, 0, 12], vec![4, 4])), None, true), Ok(true)),
+            "anchored" => assert_eq!(page.open_menu(Rc::new(Rows(vec![4], vec![])), Some(Anchor { id: "end", x: 150., y: -60. }), true), Ok(true)),
             "later" => {
                 let heard = self.0.clone();
                 page.after(0.5, move |page| {
@@ -49,7 +93,9 @@ pub(super) fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) ->
     ]}"#;
     libraries.declare(Library::from_json(app).unwrap());
     let options = Options { trust: loom_compiler::Trust::App, prelude: None, libraries: &libraries, resolver: None, source_id: None, lints: false, pixels: false };
-    let bytes = loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap();
+    let compiled = |source| loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap();
+    let bytes = compiled(source);
+    let menu = Some(MenuPage { bytes: compiled(MENU).into(), environment: Rc::new(|| Ok(Environment::new(&[], &[]).unwrap())) });
     let square = std::env::temp_dir().join(format!("loom-program-{}.png", std::process::id()));
     image::RgbaImage::from_pixel(24, 24, image::Rgba([255, 0, 0, 255])).save(&square).unwrap();
     let path = square.clone();
@@ -57,7 +103,7 @@ pub(super) fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) ->
     let function = |name, kind| NamedBinding { name, kind, access: Trust::App, min_arguments: 0, max_arguments: 1, replies: &[] };
     let functions = [function("app.fetch", FunctionKind::Async), function("app.room", FunctionKind::Source), function("app.save", FunctionKind::Action)];
     let environment = Environment::new(&[], &[]).unwrap();
-    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: None, glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None };
+    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: None, glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None, menu };
     let heard = Heard::default();
     let picture = picture(document, size, 1., Told(heard.clone()), step).unwrap();
     std::fs::remove_file(square).unwrap();
@@ -321,4 +367,76 @@ fn a_page_that_declines_focus_keeps_the_keys_to_itself() {
         true
     });
     assert_eq!(heard, [r#"key Text("return")"#]);
+}
+
+const OPENS_MENUS: &str = r#"
+    VStack(spacing: 0) {
+        Rect().fill(.blue).frame(width: 300, height: 260).onMenu { emit("menu") }.onTap { emit("tapped") }
+        Rect().fill(.white).frame(width: 200, height: 40).id("end").onTap { emit("anchored") }
+    }
+"#;
+
+fn play(steps: &[&dyn Fn(&Page)]) -> (Vec<String>, image::RgbaImage) {
+    film(OPENS_MENUS, [300., 300.], |index, page| steps.get(index as usize).inspect(|step| step(page)).is_some())
+}
+
+fn right_click(page: &Page) {
+    page.click([20., 30.], true);
+}
+
+fn color(picture: &image::RgbaImage, at: [u32; 2]) -> &'static str {
+    let [red, green, blue, _] = picture.get_pixel(at[0], at[1]).0;
+    if red > 200 && green > 200 { "white" } else if red > green && red > blue { "red" } else if green > blue { "green" } else { "blue" }
+}
+
+#[test]
+fn a_menu_opens_at_the_pointer_and_tells_what_is_picked() {
+    let (heard, picture) = play(&[&right_click]);
+    assert_eq!(heard, ["menu"]);
+    assert_eq!([[23, 32], [120, 88], [20, 40], [60, 92]].map(|at| color(&picture, at)), ["green", "green", "blue", "blue"]);
+    let (heard, picture) = play(&[&right_click, &|page| click(page, 60., 40.), &|page| click(page, 60., 40.)]);
+    assert_eq!(heard, ["menu", "picked 0 0", "tapped"]);
+    assert_eq!(color(&picture, [60, 40]), "blue");
+}
+
+#[test]
+fn a_click_outside_a_menu_only_closes_it() {
+    let away = |page: &Page| click(page, 250., 200.);
+    assert_eq!(play(&[&right_click, &away, &away]).0, ["menu", "closed", "tapped"]);
+    assert_eq!(play(&[&right_click, &|page| press(page, "escape"), &away]).0, ["menu", "closed", "tapped"]);
+}
+
+#[test]
+fn keys_walk_through_a_menu_and_its_submenu() {
+    let down = |page: &Page| press(page, "down");
+    let right = |page: &Page| press(page, "right");
+    let (_, picture) = play(&[&right_click, &down, &down, &right]);
+    assert_eq!([[60, 75], [160, 75], [160, 95]].map(|at| color(&picture, at)), ["red", "red", "green"]);
+    let (heard, _) = play(&[&right_click, &down, &down, &right, &|page| press(page, "enter")]);
+    assert_eq!(heard, ["menu", "picked 8 0"]);
+    let (heard, picture) = play(&[&right_click, &down, &down, &right, &|page| press(page, "left"), &down]);
+    assert_eq!(heard, ["menu"]);
+    assert_eq!([[60, 40], [60, 75], [160, 75]].map(|at| color(&picture, at)), ["red", "green", "blue"]);
+}
+
+#[test]
+fn a_submenu_opens_under_a_resting_pointer_and_an_update_takes_it_away() {
+    let hover = |page: &Page| page.mouse(Mouse::Moved, [60., 80.], false, 1);
+    let wait = |page: &Page| page.wait(1.);
+    let (_, picture) = play(&[&right_click, &hover, &wait, &wait]);
+    assert_eq!(color(&picture, [160, 80]), "green");
+    let update = |page: &Page| page.update_menu(Rc::new(Rows(vec![4, 4], vec![])));
+    let (heard, picture) = play(&[&right_click, &hover, &wait, &wait, &update]);
+    assert_eq!(heard, ["menu"]);
+    assert_eq!([[60, 60], [60, 80], [160, 80]].map(|at| color(&picture, at)), ["green", "blue", "blue"]);
+    assert_eq!(play(&[&right_click, &|page| page.update_menu(Rc::new(Rows(vec![], vec![])))]).0, ["menu", "closed"]);
+}
+
+#[test]
+fn a_menu_stands_at_the_anchor_the_page_names() {
+    let (heard, picture) = play(&[&|page| click(page, 60., 280.), &|page| click(page, 150., 210.)]);
+    assert_eq!(heard, ["anchored", "picked 0 0"]);
+    assert_eq!(color(&picture, [150, 210]), "blue");
+    let (_, picture) = play(&[&|page| click(page, 60., 280.)]);
+    assert_eq!([[101, 201], [199, 219], [97, 210], [203, 210]].map(|at| color(&picture, at)), ["green", "green", "blue", "blue"]);
 }

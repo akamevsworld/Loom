@@ -6,7 +6,6 @@ const FIELDS: [ElementKind; 5] =
 
 const MOVED: u32 = 0;
 const PRESSED: u32 = 1;
-const PRESSED_AGAIN: u32 = 7;
 const RELEASED: u32 = 2;
 
 fn spot([x, y]: [f64; 2]) -> Point {
@@ -46,7 +45,7 @@ impl Page {
             if !self.is_selected(field, at) {
                 self.focus(Input::Null, at, 0, false);
             }
-            return self.open_menu(at);
+            return self.open_edits(at);
         }
         if loom_bridge::selected_text(self.0.id).is_some() {
             if let Some(offer) = with_page(self.0.id, |page| page.copy_offer()) {
@@ -61,11 +60,11 @@ impl Page {
     pub(super) fn open_menu_at_caret(&self) {
         let caret = self.0.hands.caret.get();
         if self.0.hands.editor().is_some() {
-            self.open_menu([caret[0], caret[1] + caret[3]]);
+            self.open_edits([caret[0], caret[1] + caret[3]]);
         }
     }
 
-    fn open_menu(&self, at: [f64; 2]) {
+    fn open_edits(&self, at: [f64; 2]) {
         let offer = with_page(self.0.id, |page| {
             let field = page.focused_identity()?;
             page.edit_offer(field, page.field_edit()?, None).ok()
@@ -87,7 +86,7 @@ impl Page {
                 menus.point_at(spot(at));
                 None
             }
-            PRESSED | PRESSED_AGAIN => {
+            PRESSED => {
                 menus.point_at(spot(at));
                 menus.press(spot(at));
                 None

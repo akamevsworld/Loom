@@ -14,6 +14,7 @@ pub mod expression;
 pub mod live;
 mod locale;
 mod lookup;
+pub mod menus;
 mod mocks;
 mod surroundings;
 pub mod preview;

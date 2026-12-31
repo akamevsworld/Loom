@@ -119,7 +119,7 @@ pub fn monitor(same: bool, drag: bool, up: bool) -> u32 {
     u32::from(swallow) + 2 * u32::from(remove)
 }
 
-fn entry(bits: u8) -> Entry {
+pub(crate) fn entry(bits: u8) -> Entry {
     Entry {
         selectable: bits & 3 == 0,
         enabled: bits & 4 != 0,

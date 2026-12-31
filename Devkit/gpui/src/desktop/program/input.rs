@@ -1,4 +1,4 @@
-use super::{super::{field, window}, Input, Note, Page, running};
+use super::{super::{drag_out, field, touch, wheel_press, window}, Input, Note, Page, running};
 use field::{Edit, LoomHostRect, REPEATED_TEXT};
 use loom_bridge::{Point, PressTravel, commands::{self, control, typing}, with_page};
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,9 @@ const MODIFIERS: [(u32, u32); 4] = [(SHIFT, 1 << 17), (CONTROL, 1 << 18), (OPTIO
 const NAMES: [(u32, &str); 4] = [(SHIFT, "shift"), (PLATFORM, "cmd"), (OPTION, "option"), (CONTROL, "ctrl")];
 
 const LISTED: [&str; 8] = ["left", "right", "up", "down", "home", "end", "escape", "space"];
+
+const MIDDLE: u32 = 2;
+const BACK: u32 = 3;
 
 const PHASE_NONE: i64 = 0;
 const PHASE_CHANGED: i64 = 4;
@@ -100,6 +103,8 @@ pub(super) struct Hands {
     editor: Cell<Option<Editor>>,
     pub(super) selected: Cell<[u32; 2]>,
     pub(super) caret: Cell<[f64; 4]>,
+    untouched: RefCell<Option<String>>,
+    drags_text: Cell<bool>,
     pub(super) dropped: RefCell<super::drops::Dropped>,
     session: Cell<u32>,
     cursor: Cell<u32>,
@@ -168,7 +173,7 @@ impl Page {
         self.give(at, flags(modifiers), None, &[Input::List(row)]).is_some_and(|reply| reply[4] & CONSUMED != 0)
     }
 
-    fn edit(&self, event: &[Input<'_>]) -> bool {
+    pub(super) fn edit(&self, event: &[Input<'_>]) -> bool {
         let Some(editor) = self.0.hands.editor.get() else { return false };
         let Some(reply) = self.give([0.; 2], 0, Some(editor), &[Input::List(event)]) else { return false };
         if reply[4] & COPIED != 0 && let Some(text) = Reader(&reply[5..]).text() {
@@ -186,6 +191,84 @@ impl Page {
             window::loom_host_copy(copied.as_ref());
             self.note(Note::Copied(text));
         }
+    }
+
+    pub(super) fn shown_units(&self, range: std::ops::Range<usize>) -> Option<String> {
+        let units = self.0.hands.shown.borrow().encode_utf16().skip(range.start).take(range.len()).collect::<Vec<_>>();
+        String::from_utf16(&units).ok()
+    }
+
+    fn selection(&self) -> Option<String> {
+        if self.0.hands.editor.get().is_none() {
+            return loom_bridge::selected_text(self.0.id);
+        }
+        let is_open = with_page(self.0.id, |page| page.field_edit().is_some() && !page.types_secret())?;
+        let [start, end] = self.0.hands.selected.get().map(|unit| unit as usize);
+        self.shown_units(start..end).filter(|text| is_open && !text.is_empty())
+    }
+
+    fn offer_selection(&self, earlier: Option<String>) {
+        if let Some(text) = self.selection().filter(|text| earlier.as_ref() != Some(text))
+            && let Some(text) = field::sanitized_c_box(&text)
+        {
+            window::loom_host_select(text.as_ref());
+        }
+    }
+
+    fn paste_selection(&self, at: [f64; 2]) {
+        if self.read(|page| page.session.declines_focus()) == Some(true) || self.clears_search(at) {
+            return;
+        }
+        let Some(field) = self.field_under(at) else { return };
+        self.focus(Input::Null, at, 0, false);
+        if self.0.hands.editor.get().is_some_and(|editor| editor.field == field) {
+            window::loom_host_paste(true);
+        }
+    }
+
+    fn clears_search(&self, [x, y]: [f64; 2]) -> bool {
+        let scale = self.0.view.get().scale;
+        let pressed = with_page(self.0.id, |page| page.search_press(Point { x, y }, scale).ok()?);
+        pressed.flatten().is_some_and(|(_, clears)| clears)
+    }
+
+    fn drag_text(&self) {
+        let text = with_page(self.0.id, |page| page.offered_drag().map(|drag| drag.text().to_owned())).flatten();
+        if self.0.hands.drags_text.replace(text.is_some()) != text.is_some()
+            && let Some(text) = field::sanitized_c_box(&text.unwrap_or_default())
+        {
+            drag_out::loom_host_drag_text(text.as_ref());
+        }
+    }
+
+    fn go_back(&self) {
+        let is_composing = with_page(self.0.id, |page| page.field_edit().is_some_and(|edit| edit.marked().is_some()));
+        if !self.0.hands.is_pressed.get() && is_composing != Some(true) && (self.has_popup() || self.shows_menu()) {
+            self.key("escape", 0);
+        }
+    }
+
+    pub(super) fn scrolls(&self, at: [f64; 2]) -> bool {
+        const SCROLLS: u8 = 1;
+        const DECIDED: u8 = 12;
+        const TAKES: u8 = 8;
+        if self.has_popup() {
+            return self.over_popup(at, |page, at| page.scrolls(at)).unwrap_or(false);
+        }
+        let [x, y] = point(at);
+        let found = self.ask(&[Input::Text("scrollsAt"), x, y]).and_then(|answer| answer.first().copied()).unwrap_or(0);
+        !self.shows_menu() && found & if found & DECIDED == 0 { SCROLLS } else { TAKES } != 0
+    }
+
+    fn finger(&self, is_down: bool, at: [f64; 2]) -> touch::LoomHostFingerTarget {
+        if self.has_popup() {
+            return self.over_popup(at, |page, at| page.finger(is_down, at)).unwrap_or_default();
+        }
+        if is_down {
+            self.touch([0.; 2], 0, &[Input::Int(control::CANCEL_SCROLL)]);
+        }
+        let [x, y] = at;
+        if self.shows_menu() { Default::default() } else { touch::LoomHostFingerTarget { page: self.0.id, x, y, in_scroll: false } }
     }
 
     fn closed_search(&self, [x, y]: [f64; 2]) -> Option<u64> {
@@ -380,6 +463,15 @@ impl Page {
 
     pub(super) fn pointer(&self, kind: u32, at: [f64; 2], button: u32, clicks: u32, modifiers: u32) {
         let hands = &self.0.hands;
+        if matches!(kind, 1 | 2) && button > MIDDLE {
+            if (kind, button) == (1, BACK) {
+                self.go_back();
+            }
+            return;
+        }
+        if kind == 1 {
+            self.0.guessed.take();
+        }
         if self.has_popup() {
             return self.point_at_popup(kind, at, button, clicks, modifiers);
         }
@@ -396,6 +488,7 @@ impl Page {
                 if hands.editor.get().is_some_and(|editor| editor.typing == Typing::Entry) {
                     self.edit(&[Input::Int(typing::DRAG), x, y, Input::Bool(is_shifted)]);
                 }
+                self.drag_text();
             }
             (0, _) => {
                 hands.pointer.set(Some(at));
@@ -404,17 +497,22 @@ impl Page {
             (1, 0) => {
                 hands.pointer.set(Some(at));
                 hands.is_pressed.set(true);
+                let earlier = self.selection();
                 self.touch(at, modifiers, &[Input::Int(control::PRESS), x, y, Input::Int(clicks.into())]);
                 match self.closed_search(at) {
                     _ if self.read(|page| page.session.declines_focus()) == Some(true) => (),
                     Some(field) => self.type_row(&[Input::Int(typing::FOCUS), Input::Int(field as i64), Input::Int(0)]),
                     None => self.focus(Input::Null, at, clicks, is_shifted),
                 }
+                hands.untouched.replace(earlier.filter(|earlier| self.selection().as_ref() == Some(earlier)));
             }
             (1, 1) => self.press_menu(at, modifiers),
+            (1, MIDDLE) if cfg!(target_os = "linux") => self.paste_selection(at),
             (2, 0) if hands.is_pressed.replace(false) => {
                 self.touch(at, modifiers, &[Input::Int(control::RELEASE), x, y, Input::Null, Input::Bool(false), Input::Int(clicks.into())]);
                 self.publish();
+                self.drag_text();
+                self.offer_selection(hands.untouched.take());
             }
             (3, _) => {
                 hands.pointer.set(None);
@@ -423,6 +521,7 @@ impl Page {
             (4, _) => {
                 hands.is_pressed.set(false);
                 self.touch([0.; 2], 0, &[Input::Int(control::CANCEL_PRESS), Input::Bool(true)]);
+                self.drag_text();
             }
             _ => (),
         }
@@ -473,6 +572,13 @@ impl Page {
     }
 
     pub(super) fn key(&self, name: &str, modifiers: u32) {
+        self.0.guessed.take();
+        let earlier = self.selection();
+        self.take_key(name, modifiers);
+        self.offer_selection(earlier);
+    }
+
+    fn take_key(&self, name: &str, modifiers: u32) {
         if self.has_popup() {
             return self.press_popup_key(name, modifiers);
         }
@@ -531,6 +637,7 @@ impl Page {
     }
 
     fn type_text(&self, edit: Edit<'_>) {
+        self.0.guessed.take();
         if self.has_popup() {
             return self.type_in_popup(edit.kind, edit.text);
         }
@@ -610,6 +717,14 @@ extern "C" fn key(kind: u32, code: u32, modifiers: u32) {
     }
 }
 
+extern "C" fn finger(kind: u32, x: f32, y: f32) -> touch::LoomHostFingerTarget {
+    touched().map(|page| page.finger(kind == 0, [x.into(), y.into()])).unwrap_or_default()
+}
+
+extern "C" fn scrolls(x: f32, y: f32) -> bool {
+    touched().is_some_and(|page| page.scrolls([x.into(), y.into()]))
+}
+
 fn typed(edit: Edit<'_>) {
     if let Some(page) = touched() {
         page.type_text(edit);
@@ -644,6 +759,8 @@ pub(super) fn hooks() -> window::Input {
     window::loom_host_on_lift(lift);
     window::loom_host_on_scroll_reset(reset_scroll);
     super::super::pinch::loom_host_on_pinch(pinch);
+    touch::loom_host_on_finger(finger);
+    wheel_press::loom_host_on_wheel_press(scrolls);
     super::drops::listen();
     super::access::listen();
     window::Input { mouse, scroll, key }

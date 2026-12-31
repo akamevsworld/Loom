@@ -135,6 +135,7 @@ struct Running {
     described: RefCell<access::Described>,
     menu: Option<MenuPage>,
     popup: RefCell<Option<popup::Popup>>,
+    guessed: RefCell<Option<menu::Guessed>>,
 }
 
 struct Own {
@@ -224,6 +225,7 @@ impl Page {
             described: RefCell::default(),
             menu,
             popup: RefCell::default(),
+            guessed: RefCell::default(),
         }));
         page.tick();
         page.command(&[Input::Text("projectChanges"), Input::List(&[])]);
@@ -467,6 +469,7 @@ impl Page {
         self.run_timers(now);
         self.move_clock(now);
         self.run_menu();
+        self.offer_guesses();
         self.render();
         self.follow();
         self.check_spelling();

@@ -1,5 +1,5 @@
 use super::{super::window, Input, Page, input::{COMMAND, CONTROL, Reader, SHIFT, documented, point}};
-use loom_bridge::{ElementKind, Point, Size, UnicodeMenuText, commands::control, edit_menu::{EditChoice, EditCommand, EditMenus, EditOffer}, with_page};
+use loom_bridge::{ElementKind, Point, Size, UnicodeMenuText, Misspelled, commands::{control, typing}, edit_menu::{Correction, EditChoice, EditCommand, EditMenus, EditOffer}, with_page};
 
 const FIELDS: [ElementKind; 5] =
     [ElementKind::TextField, ElementKind::SearchField, ElementKind::TokenField, ElementKind::CodeField, ElementKind::TimePicker];
@@ -7,6 +7,11 @@ const FIELDS: [ElementKind; 5] =
 const MOVED: u32 = 0;
 const PRESSED: u32 = 1;
 const RELEASED: u32 = 2;
+
+pub(super) struct Guessed {
+    at: [f64; 2],
+    word: Misspelled,
+}
 
 fn spot([x, y]: [f64; 2]) -> Point {
     Point { x, y }
@@ -21,7 +26,7 @@ impl Page {
         with_page(self.0.id, |page| work(page.edit_menus()))
     }
 
-    fn field_under(&self, at: [f64; 2]) -> Option<i64> {
+    pub(super) fn field_under(&self, at: [f64; 2]) -> Option<i64> {
         let found = with_page(self.0.id, |page| {
             let field = FIELDS.iter().find_map(|&kind| page.field_at(kind as u8, spot(at)).ok()?)?;
             let (_, menu) = page.menu_hits(spot(at), None).ok()?;
@@ -31,12 +36,15 @@ impl Page {
         found?
     }
 
-    fn is_selected(&self, field: i64, at: [f64; 2]) -> bool {
+    fn unit_under(&self, at: [f64; 2]) -> Option<u32> {
         let [x, y] = point(at);
+        Reader(&self.editor(&[x, y, Input::Null])?).count()
+    }
+
+    fn is_selected(&self, field: i64, at: [f64; 2]) -> bool {
         let [start, end] = self.0.hands.selected.get();
         let is_edited = self.0.hands.editor().is_some_and(|editor| editor.field == field);
-        let index = || Reader(&self.editor(&[x, y, Input::Null])?).count();
-        is_edited && index().is_some_and(|index| (start..end).contains(&index))
+        is_edited && self.unit_under(at).is_some_and(|index| (start..end).contains(&index))
     }
 
     pub(super) fn press_menu(&self, at: [f64; 2], modifiers: u32) {
@@ -45,7 +53,7 @@ impl Page {
             if !self.is_selected(field, at) {
                 self.focus(Input::Null, at, 0, false);
             }
-            return self.open_edits(at);
+            return self.open_edits(at, self.unit_under(at));
         }
         if loom_bridge::selected_text(self.0.id).is_some() {
             if let Some(offer) = with_page(self.0.id, |page| page.copy_offer()) {
@@ -60,7 +68,7 @@ impl Page {
     pub(super) fn open_menu_at_caret(&self) {
         let caret = self.0.hands.caret.get();
         if self.0.hands.editor().is_some() {
-            return self.open_edits([caret[0], caret[1] + caret[3]]);
+            return self.open_edits([caret[0], caret[1] + caret[3]], None);
         }
         let middle = with_page(self.0.id, |page| {
             let focused = page.focused_identity()?;
@@ -74,10 +82,29 @@ impl Page {
         }
     }
 
-    fn open_edits(&self, at: [f64; 2]) {
+    fn open_edits(&self, at: [f64; 2], unit: Option<u32>) {
+        let unit = unit.unwrap_or(self.0.hands.selected.get()[1]);
+        let word = self.misspelled_at(unit as usize);
+        self.0.guessed.replace(word.map(|word| Guessed { at, word }));
+        if self.0.guessed.borrow().is_some() { self.offer_guesses() } else { self.show_edits(at, None) }
+    }
+
+    pub(super) fn offer_guesses(&self) {
+        let view = self.0.view.get();
+        let Some(Guessed { at, word }) = self.0.guessed.take() else { return };
+        match word.correction(Correction::guesses_in(view.size[1]), view.is_capturing) {
+            Some(correction) => self.show_edits(at, Some(correction)),
+            None => {
+                self.0.guessed.replace(Some(Guessed { at, word }));
+                window::loom_host_wake(1. / 60.);
+            }
+        }
+    }
+
+    fn show_edits(&self, at: [f64; 2], correction: Option<Correction>) {
         let offer = with_page(self.0.id, |page| {
             let field = page.focused_identity()?;
-            page.edit_offer(field, page.field_edit()?, None).ok()
+            page.edit_offer(field, page.field_edit()?, correction).ok()
         });
         if let Some(offer) = offer.flatten() {
             self.show_menu(at, offer);
@@ -132,7 +159,17 @@ impl Page {
 
     fn choose(&self, choice: Option<EditChoice>) {
         const EDITS: u32 = CONTROL | COMMAND;
-        let Some(EditChoice { command, .. }) = choice else { return };
+        let Some(EditChoice { command, correction }) = choice else { return };
+        if let Some(Correction { range, word, .. }) = correction
+            && self.shown_units(range.clone()) == Some(word.clone())
+        {
+            let range = [range.start, range.end].map(|unit| Input::Int(unit as i64));
+            match &command {
+                EditCommand::Guess(guess) => _ = self.edit(&[&[Input::Int(typing::TEXT), Input::Text(guess)], &range[..]].concat()),
+                EditCommand::IgnoreSpelling | EditCommand::LearnSpelling => self.accept_word(&word, command == EditCommand::LearnSpelling),
+                _ => (),
+            }
+        }
         match command {
             EditCommand::Undo => self.key("z", EDITS),
             EditCommand::Redo => self.key("z", EDITS | SHIFT),

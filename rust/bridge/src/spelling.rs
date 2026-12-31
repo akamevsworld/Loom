@@ -85,6 +85,10 @@ pub(crate) fn accept(speller: u64, word: &[u16], keeps: bool) -> Option<usize> {
     Some(work.revision)
 }
 
+pub fn accept_word(speller: u64, word: &str, keeps: bool) {
+    accept(speller, &word.encode_utf16().collect::<Vec<_>>(), keeps);
+}
+
 pub fn open_speller(system: Option<Arc<dyn SystemChecker>>) -> u64 {
     keep(|_| 0, || Some(Speller::new(Surroundings::current(), system))).id
 }

@@ -654,3 +654,157 @@ fn a_field_is_told_once_for_each_edit_with_the_caret_as_it_is_drawn() {
     });
     assert_eq!(heard.iter().map(|line| line.split(" [").next().unwrap()).collect::<Vec<_>>(), ["noted", "noted again"]);
 }
+
+fn press_with(page: &Page, button: MouseButton, x: f32, y: f32) {
+    let (position, modifiers) = (at(x, y), Modifiers::default());
+    page.input(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }));
+    page.input(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }));
+}
+
+struct English;
+
+impl loom_bridge::SystemChecker for English {
+    fn preferred(&self) -> Vec<String> {
+        vec!["en-US".into()]
+    }
+
+    fn supported(&self) -> Vec<String> {
+        self.preferred()
+    }
+
+    fn mistakes(&self, _: &[String], words: &[String]) -> Option<Vec<bool>> {
+        Some(words.iter().map(|word| word == "wrold").collect())
+    }
+
+    fn suggestions(&self, _: &str, word: &str, _: usize) -> Vec<String> {
+        if word == "wrold" { vec!["world".into(), "would".into()] } else { Vec::new() }
+    }
+
+    fn learn(&self, _: &str, _: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn the_menu_of_a_field_corrects_ignores_and_learns_a_misspelled_word() {
+    let source = r#"
+        state text = ""
+        TextField("Text", text: $text).frame(width: 400, height: 40).padding(top: 0, bottom: 360).id("text").onChange { emit("typed", newValue) }
+    "#;
+    for (row, wanted) in [("world", Some("a world")), ("would", Some("a would")), ("Ignore Spelling", None), ("Learn Spelling", None)] {
+        let mut titles = Vec::new();
+        let (heard, _) = film(source, [400., 400.], |index, page| {
+            match index {
+                0 => {
+                    system::SPELLER.set(loom_bridge::open_speller(Some(std::sync::Arc::new(English))));
+                    page.focus_field("text", false);
+                }
+                1 => "a wrold".chars().for_each(|letter| page.type_character(&letter.to_string())),
+                2 | 4 => press(page, "menu"),
+                3 | 5 => {
+                    let rows = page.with(|page| page.edit_menus().open().map(|menu| menu.rows.iter().map(|row| row.title.clone()).collect::<Vec<_>>())).flatten().unwrap();
+                    if index == 3 {
+                        page.choose_row(rows.iter().position(|title| title == row).unwrap());
+                    }
+                    titles.push(rows);
+                }
+                _ => return false,
+            }
+            true
+        });
+        assert_eq!(titles[0][..5], ["world", "would", "Ignore Spelling", "Learn Spelling", "Undo"]);
+        assert_eq!(titles[1][0], "Undo", "{row}");
+        assert_eq!(heard.last().unwrap(), &format!("typed Text({:?})", wanted.unwrap_or("a wrold")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn selected_text_goes_to_the_field_under_the_middle_button() {
+    let source = r#"
+        state from = "secret words"
+        state to = ""
+        state hidden = "hidden"
+        VStack(spacing: 0) {
+            TextField("From", text: $from).frame(width: 200, height: 40).id("from")
+            TextField("To", text: $to).frame(width: 200, height: 40).id("to").onChange { emit("typed", newValue) }
+            TextField("Hidden", text: $hidden).secure().frame(width: 200, height: 40).id("hidden")
+            Text("shown").frame(width: 200, height: 40).selectable()
+        }
+    "#;
+    let (heard, _) = film(source, [200., 160.], |index, page| {
+        match index {
+            0 => page.focus_field("from", true),
+            1 => press(page, "shift-left"),
+            2 | 5 => press_with(page, MouseButton::Middle, 150., 60.),
+            3 => page.focus_field("hidden", false),
+            4 => press(page, "shift-left"),
+            6 => {
+                hold(page, 2., 140.);
+                mouse_at(page, 198., 140., true);
+                let_go(page, 198., 140.);
+            }
+            7 => press_with(page, MouseButton::Middle, 150., 60.),
+            8 => press_with(page, MouseButton::Middle, 150., 140.),
+            _ => return index < 11,
+        }
+        true
+    });
+    assert_eq!(heard, [
+        r#"typed Text("secret word")"#, r#"typed Text("secret wordsecret word")"#, r#"typed Text("secret wordsecret wordshown")"#,
+    ]);
+}
+
+#[test]
+fn the_back_button_closes_a_menu_and_presses_nothing() {
+    let source = r#"
+        on long() { emit("long") }
+        Rect().onTap { emit("tapped") }
+    "#;
+    let (heard, _) = film(source, [300., 300.], |index, page| {
+        match index {
+            0 | 2 => press_with(page, MouseButton::Navigate(gpui::NavigationDirection::Back), 30., 30.),
+            1 => assert!(page.handle("long", &[])),
+            _ => return index < 4,
+        }
+        true
+    });
+    assert_eq!(heard, ["long", "more 0", "closed"]);
+}
+
+#[test]
+fn a_finger_scrolls_a_list_and_taps_a_row() {
+    let source = r#"
+        ScrollView {
+            VStack(spacing: 0) { for row in range(20) { Rect().frame(width: 200, height: 40).onTap { emit("tapped", row) } } }
+        }.frame(width: 200, height: 200)
+    "#;
+    let touch = |page: &Page, phase, y: f32| {
+        page.input(PlatformInput::Touch(gpui::TouchEvent { id: gpui::TouchId(1), phase, position: at(100., y), ..Default::default() }));
+    };
+    let mut scrolls = Vec::new();
+    let (heard, _) = film(source, [200., 260.], |index, page| {
+        match index {
+            0 => {
+                touch(page, gpui::TouchPhase::Started, 20.);
+                touch(page, gpui::TouchPhase::Ended, 20.);
+            }
+            1 => {
+                scrolls = [[100., 100.], [100., 240.]].map(|at| page.scrolls(at)).to_vec();
+                touch(page, gpui::TouchPhase::Started, 180.);
+            }
+            2 => touch(page, gpui::TouchPhase::Moved, 140.),
+            3 => touch(page, gpui::TouchPhase::Moved, 60.),
+            4 => page.wait(0.5),
+            5 => touch(page, gpui::TouchPhase::Ended, 60.),
+            6 => page.wait(3.),
+            7 => click(page, 100., 20.),
+            _ => return index < 10,
+        }
+        true
+    });
+    assert_eq!(scrolls, [true, false]);
+    assert_eq!(heard[0], "tapped Int(0)");
+    assert_eq!(heard.len(), 2, "{heard:?}");
+    assert_ne!(heard[1], heard[0]);
+}

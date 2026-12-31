@@ -1,5 +1,5 @@
 use super::{LivePage, PageHandle, find, frame::Writer, interaction};
-use loom_runtime::{controls::field::TextEdit, identity::InstanceId};
+use loom_runtime::{controls::{edit_menu::Correction, field::TextEdit}, identity::InstanceId};
 use loom_spelling::{Edited, FieldSpelling, Speller};
 use std::{ops::Range, sync::Arc};
 
@@ -145,6 +145,31 @@ pub fn spell_page(page: u64, speller: u64, revision: usize, waits: bool) -> Opti
     let is_typing = super::program::with_page(page, |page| page.field_edit().is_some_and(|edit| edit.multiline))?;
     let found = check(page, speller, revision, waits, is_typing, None)?;
     Some(Spelled { revision: found.revision, is_pending: found.pending, is_changed: found.changed })
+}
+
+pub struct Misspelled {
+    range: Range<usize>,
+    word: String,
+    search: Arc<crate::spelling::Search>,
+}
+
+impl Misspelled {
+    pub fn correction(&self, most: usize, waits: bool) -> Option<Correction> {
+        let (guesses, _) = if waits { self.search.wait() } else { self.search.get()? };
+        let guesses = guesses.iter().take(most).map(|word| String::from_utf16_lossy(word)).collect();
+        Some(Correction { range: self.range.clone(), word: self.word.clone(), guesses })
+    }
+}
+
+pub fn misspelled(page: u64, speller: u64, revision: usize, waits: bool, at: usize) -> Option<Misspelled> {
+    let found = check(page, speller, revision, waits, true, Some(at))?;
+    let search = crate::text_editor::take_search(found.word.id)?;
+    let range = found.start..found.end;
+    let word = super::program::with_page(page, |page| {
+        let letters = page.field_edit()?.text().encode_utf16().skip(range.start).take(range.len()).collect::<Vec<_>>();
+        String::from_utf16(&letters).ok()
+    })??;
+    Some(Misspelled { range, word, search })
 }
 
 #[cfg(test)]

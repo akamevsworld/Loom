@@ -364,6 +364,12 @@ pub(crate) fn proposal(place: Option<Arc<Place>>, speller: Option<Arc<Speller>>,
     keep(|_| 0, || Some(found))
 }
 
+pub(crate) fn take_search(id: u64) -> Option<Arc<spelling::Search>> {
+    let search = with(id, |found: &Arc<Correction>| found.search.clone());
+    crate::free(id);
+    search
+}
+
 pub fn completed(id: u64, caret: usize, typed: bool, speller: u64) -> Proposal {
     let place = edit(id, |editor| {
         let units = editor.layout.text().units();

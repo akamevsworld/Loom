@@ -1,4 +1,5 @@
 use super::{Input, Page, PictureSource, View, set_own, super::{spelling, window}, running};
+use loom_bridge::Misspelled;
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -14,7 +15,7 @@ pub struct System {
 static HAS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static SPELLER: Cell<u64> = const { Cell::new(0) };
+    pub(super) static SPELLER: Cell<u64> = const { Cell::new(0) };
     static WORDS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -128,6 +129,15 @@ impl Page {
         for (page, _) in &levels {
             page.set("dark", Input::Bool(is_dark));
         }
+        self.changed();
+    }
+
+    pub(super) fn misspelled_at(&self, at: usize) -> Option<Misspelled> {
+        loom_bridge::misspelled(self.0.id, SPELLER.get(), WORDS.get(), self.0.view.get().is_capturing, at)
+    }
+
+    pub(super) fn accept_word(&self, word: &str, keeps: bool) {
+        loom_bridge::accept_word(SPELLER.get(), word, keeps);
         self.changed();
     }
 

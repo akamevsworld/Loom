@@ -60,7 +60,17 @@ impl Page {
     pub(super) fn open_menu_at_caret(&self) {
         let caret = self.0.hands.caret.get();
         if self.0.hands.editor().is_some() {
-            self.open_edits([caret[0], caret[1] + caret[3]]);
+            return self.open_edits([caret[0], caret[1] + caret[3]]);
+        }
+        let middle = with_page(self.0.id, |page| {
+            let focused = page.focused_identity()?;
+            let instance = page.snapshot().ok()?.session.instances().iter().position(|instance| instance.identity == focused)?;
+            let frame = page.visible_frame(instance as u32, None, Some(0.)).ok()??;
+            Some([frame.x + frame.width / 2., frame.y + frame.height / 2.])
+        });
+        if let Some(at) = middle.flatten() {
+            let [x, y] = point(at);
+            self.touch(at, 0, &[Input::Int(control::CONTEXT_MENU), x, y]);
         }
     }
 

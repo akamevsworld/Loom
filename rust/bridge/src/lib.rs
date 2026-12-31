@@ -23,6 +23,7 @@ pub use loom_runtime::{
         Point,
         caret_places::{CaretPlaces, GlyphEdges, Letter},
         paging::Fling,
+        pointer::PressTravel,
         typing::{Row, Rows},
     },
     identity::InstanceId,
@@ -34,6 +35,7 @@ pub use page::{
     with_detached_page, with_page_snapshot, with_painted_page, with_presented_page,
 };
 pub use page::commands;
+pub use page::spelling::{Spelled, spell_page};
 pub use page::program::{
     CallKind, Opening, PageCall, SpokenItem, View, act_on_spoken, ask_page, command_page, input_page, menu_rows, open_page, page_calls, selected_text, set_page_pictures, spoken_items, with_page,
 };
@@ -54,7 +56,7 @@ mod shapes;
 mod spelling;
 pub use audio::open_sounds;
 pub use loom_spelling::{Surroundings, SystemChecker, report as spelling_report};
-pub use spelling::open_speller;
+pub use spelling::{open_speller, settle_speller};
 mod text_editor;
 mod text_morph;
 mod text_tools;

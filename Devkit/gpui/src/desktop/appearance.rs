@@ -14,10 +14,10 @@ use windows::{
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LoomAppearance {
     accent: u32,
-    dark: bool,
-    animations: bool,
+    pub dark: bool,
+    pub animations: bool,
     transparency: bool,
-    known: bool,
+    pub known: bool,
 }
 
 static WATCHED: Mutex<Option<UISettings>> = Mutex::new(None);

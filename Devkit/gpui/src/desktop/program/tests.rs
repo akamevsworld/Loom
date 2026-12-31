@@ -1,5 +1,5 @@
 use super::{super::media::tests::exclusive, *};
-use gpui::{KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Pixels, Point, point, px};
+use gpui::{KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Pixels, Point, point, px};
 use loom_compiler::{Options, libraries::{Libraries, Library}};
 
 type Heard = Rc<RefCell<Vec<String>>>;
@@ -95,7 +95,7 @@ pub(super) fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) ->
     let options = Options { trust: loom_compiler::Trust::App, prelude: None, libraries: &libraries, resolver: None, source_id: None, lints: false, pixels: false };
     let compiled = |source| loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap();
     let bytes = compiled(source);
-    let menu = Some(MenuPage { bytes: compiled(MENU).into(), environment: Rc::new(|| Ok(Environment::new(&[], &[]).unwrap())) });
+    let menu = Some(MenuPage { bytes: compiled(MENU).into(), environment: Rc::new(|_| Ok(Environment::new(&[], &[]).unwrap())) });
     let square = std::env::temp_dir().join(format!("loom-program-{}.png", std::process::id()));
     image::RgbaImage::from_pixel(24, 24, image::Rgba([255, 0, 0, 255])).save(&square).unwrap();
     let path = square.clone();
@@ -169,6 +169,82 @@ fn a_timer_of_a_program_runs_on_the_clock_of_its_picture() {
     });
     assert_eq!(heard, ["later", "fired"]);
     assert_eq!(seen, [0., 0., 0.4]);
+}
+
+fn mouse_at(page: &Page, x: f32, y: f32, held: bool) {
+    let pressed_button = held.then_some(MouseButton::Left);
+    page.input(PlatformInput::MouseMove(MouseMoveEvent { position: at(x, y), pressed_button, modifiers: Modifiers::default() }));
+}
+
+fn hold(page: &Page, x: f32, y: f32) {
+    page.input(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at(x, y), modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+}
+
+fn let_go(page: &Page, x: f32, y: f32) {
+    page.input(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at(x, y), modifiers: Modifiers::default(), click_count: 1 }));
+}
+
+#[test]
+fn a_press_that_moves_three_points_is_a_drag() {
+    for (moved, wanted) in [(32., vec!["tapped"]), (33., vec![])] {
+        let (heard, _) = film(r#"Rect().onTap { emit("tapped") }"#, [100., 60.], |index, page| {
+            match index {
+                0 => hold(page, 30., 20.),
+                1 => mouse_at(page, moved, 20., true),
+                2 => let_go(page, moved, 20.),
+                _ => return false,
+            }
+            true
+        });
+        assert_eq!(heard, wanted, "{moved}");
+    }
+}
+
+#[test]
+fn a_view_that_goes_away_under_a_press_hears_it_before_the_button_is_released() {
+    let source = r#"
+        state shown = true
+        VStack(spacing: 0) {
+            if shown {
+                Rect().frame(height: 40).onHover { over in emit("first", over) }.onPress { if pressed { shown = false } }
+            }
+            Rect().frame(height: 40).onHover { over in emit("second", over) }
+        }
+    "#;
+    let (heard, _) = film(source, [100., 80.], |index, page| {
+        match index {
+            0 => mouse_at(page, 30., 20., false),
+            1 => hold(page, 30., 20.),
+            _ => return index < 4,
+        }
+        true
+    });
+    assert_eq!(heard, ["first Bool(true)", "first Bool(false)", "second Bool(true)"]);
+}
+
+#[test]
+fn a_view_under_a_released_button_lights_up_only_when_the_pointer_moves() {
+    let source = r#"
+        state on = false
+        HStack(spacing: 0) {
+            Rect().fill(.white).frame(width: 60, height: 40).onTap {}
+            Rect().fill(.white).hoverColor(.red).frame(width: 40, height: 40)
+        }
+    "#;
+    let look = |moves: bool| {
+        let (_, picture) = film(source, [100., 40.], |index, page| {
+            match index {
+                0 => hold(page, 30., 20.),
+                1 => mouse_at(page, 80., 20., true),
+                2 => let_go(page, 80., 20.),
+                3 if moves => mouse_at(page, 81., 20., false),
+                _ => return index < 5,
+            }
+            true
+        });
+        *picture.get_pixel(80, 20)
+    };
+    assert_ne!(look(true), look(false));
 }
 
 #[test]
@@ -439,4 +515,30 @@ fn a_menu_stands_at_the_anchor_the_page_names() {
     assert_eq!(color(&picture, [150, 210]), "blue");
     let (_, picture) = play(&[&|page| click(page, 60., 280.)]);
     assert_eq!([[101, 201], [199, 219], [97, 210], [203, 210]].map(|at| color(&picture, at)), ["green", "green", "blue", "blue"]);
+}
+
+#[test]
+fn the_menu_key_opens_the_menu_of_the_focused_element() {
+    let source = r#"
+        VStack(spacing: 0) {
+            Rect().fill(.red).frame(width: 100, height: 40).onTap {}.onMenu { emit("first") }
+            Rect().fill(.blue).frame(width: 100, height: 40).onTap {}.onMenu { emit("second") }
+        }
+    "#;
+    let menu = |tabs: usize| {
+        film(source, [100., 80.], |index, page| {
+            if index as usize <= tabs {
+                press(page, if index as usize == tabs { "menu" } else { "tab" });
+            }
+            index as usize <= tabs
+        }).0
+    };
+    assert_eq!([0, 1, 2].map(menu), [vec![], vec!["first"], vec!["second"]]);
+}
+
+#[test]
+fn a_page_and_its_open_menu_wear_another_theme() {
+    let night = [("blue".to_owned(), [1., 0., 0., 1.]), ("green".to_owned(), [0., 0., 1., 1.])];
+    let (_, picture) = play(&[&right_click, &|page| page.wear(true, &night)]);
+    assert_eq!([[60, 40], [250, 200]].map(|at| color(&picture, at)), ["blue", "red"]);
 }

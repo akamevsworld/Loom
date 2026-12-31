@@ -1,12 +1,11 @@
 use super::{super::{field, window}, Input, Note, Page, running};
 use field::{Edit, LoomHostRect, REPEATED_TEXT};
-use loom_bridge::{Point, commands::{self, control, typing}, with_page};
+use loom_bridge::{Point, PressTravel, commands::{self, control, typing}, with_page};
 use std::cell::{Cell, RefCell};
 
 const NONE: u32 = u32::MAX;
 pub(super) const HELD: u32 = 32;
 const LINE: f64 = 40.;
-const SLOP: f64 = 4.;
 const SHOWN_MOVE: u32 = 6;
 const SHOWN_PRESS: u32 = 7;
 pub(super) const SHIFT: u32 = 1;
@@ -95,6 +94,8 @@ pub(super) struct Hands {
     pub(super) pointer: Cell<Option<[f64; 2]>>,
     pub(super) is_pressed: Cell<bool>,
     turns: Cell<bool>,
+    looked: Cell<Option<[u64; 2]>>,
+    is_stirred: Cell<bool>,
     editor: Cell<Option<Editor>>,
     pub(super) selected: Cell<[u32; 2]>,
     pub(super) caret: Cell<[f64; 4]>,
@@ -281,12 +282,21 @@ impl Page {
             self.turn([0.; 2], 0, &[Input::List(&[Input::Int(control::WHEEL_FRAME)])]);
         }
         self.check_hold();
-        if let Some(at) = hands.pointer.get().filter(|_| !hands.is_pressed.get()) {
+        let stamp = self.read(|page| [page.session.revision(), page.session.evaluations()]);
+        if hands.looked.replace(stamp) != stamp || hands.turns.get() || self.deadline() <= self.0.view.get().now {
+            hands.is_stirred.set(true);
+        }
+        if let Some(at) = hands.pointer.get() {
             let [x, y] = point(at);
             let look = self.ask(&[Input::Text("pointer"), x, y, Input::Bool(false)]).unwrap_or_default();
-            if look.first().is_some_and(|look| look & 1 != 0) {
+            let is_moved = look.first().is_some_and(|look| look & 1 != 0);
+            if hands.is_stirred.get() && is_moved {
                 self.touch(at, 0, &[Input::Int(control::HOVER), x, y, Input::Null, Input::Bool(true)]);
             }
+            if hands.is_pressed.get() {
+                return self.show_field(true);
+            }
+            hands.is_stirred.set(false);
             let cursor = look.get(1..).and_then(|look| Reader(look).count()).filter(|&cursor| cursor != NONE);
             hands.cursor.set(cursor.unwrap_or(0));
         }
@@ -380,7 +390,7 @@ impl Page {
         match (kind, button) {
             (0, 1) if hands.is_pressed.get() => {
                 hands.pointer.set(Some(at));
-                self.touch(at, modifiers, &[Input::Int(control::MOVE_PRESS), x, y, Input::Double(SLOP)]);
+                self.touch(at, modifiers, &[Input::Int(control::MOVE_PRESS), x, y, Input::Double(PressTravel::DRAG_THRESHOLD)]);
                 if hands.editor.get().is_some_and(|editor| editor.typing == Typing::Entry) {
                     self.edit(&[Input::Int(typing::DRAG), x, y, Input::Bool(is_shifted)]);
                 }

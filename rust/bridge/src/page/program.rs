@@ -61,11 +61,13 @@ pub struct View {
     pub reduces_transparency: bool,
     pub blurs: bool,
     pub is_spoken: bool,
+    pub reduces_motion: bool,
 }
 
 impl View {
     pub fn with<T>(&self, work: impl FnOnce(Input<'_>) -> T) -> T {
         const RIGHT_TO_LEFT: i64 = 2;
+        const REDUCES_MOTION: i64 = 4;
         const SPOKEN: i64 = 8;
         const LOOKS_AHEAD: i64 = 16;
         const REDUCES_TRANSPARENCY: i64 = 32;
@@ -79,6 +81,7 @@ impl View {
         let told = [
             (self.is_dark, 1),
             (self.is_right_to_left, RIGHT_TO_LEFT),
+            (self.reduces_motion, REDUCES_MOTION),
             (self.is_spoken, SPOKEN),
             (self.is_capturing, CAPTURES),
             (self.is_active, APP_ACTIVE),

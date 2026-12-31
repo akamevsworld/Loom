@@ -7,8 +7,10 @@ use crate::{
     driver::{loading::Loaded, options::Options},
     files::runtime_trust,
 };
-use loom_runtime::{environment::Environment, host::{NamedBinding, PictureSource, TextStyles}, model::Trust, session::Input};
+use loom_runtime::{display::Rgba, environment::Environment, host::{NamedBinding, PictureSource, TextStyles}, model::Trust, session::Input};
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+
+pub type Palette = Vec<(String, Rgba)>;
 
 pub struct Live {
     pub bytes: &'static [u8],
@@ -22,7 +24,8 @@ pub struct Live {
     pub pictures: PictureSource,
     pub fonts: Option<TextStyles>,
     pub scripts: &'static BTreeMap<String, Value>,
-    pub menu: Rc<dyn Fn() -> Result<Environment<'static>, String>>,
+    pub palettes: Option<Rc<[Palette; 2]>>,
+    pub menu: Rc<dyn Fn(bool) -> Result<Environment<'static>, String>>,
 }
 
 fn lasting<T>(value: T) -> &'static T {
@@ -34,8 +37,24 @@ impl Loaded {
         let Self { file, setup, mut scenario, document, .. } = self;
         let name = options.theme_name(scenario.theme.as_deref());
         let themes = options.theme.clone().or_else(|| nearby(&file, "theme/themes.json"));
-        let theme = themes.map_or_else(|| name.to_owned(), |path| format!("{}:{name}", path.display()));
-        let (palette, theme) = theme::load(&theme, &mut scenario)?;
+        let named = |name: &str| themes.as_ref().map_or_else(|| name.to_owned(), |path| format!("{}:{name}", path.display()));
+        let night = if options.follows_system(scenario.theme.as_deref()) {
+            let mut dark = scenario.clone();
+            theme::load(&named("Night"), &mut dark).ok().map(|loaded| (loaded, dark))
+        } else {
+            None
+        };
+        let day = theme::load(&named(name), &mut scenario);
+        let nights = night.as_ref().map(|((palette, _), _)| palette.clone());
+        let days = day.as_ref().ok().map(|(palette, _)| palette.clone());
+        let (palette, theme) = match night {
+            Some((loaded, dark)) if options.is_dark => {
+                scenario = dark;
+                loaded
+            }
+            _ => day?,
+        };
+        let palettes = days.zip(nights).map(|(day, night)| Rc::new([day, night]));
         let named = Rc::new(Named::beside(&file, options.media.as_deref(), options.icons.as_deref())?);
         let (env, scenario) = (lasting(setup.env), lasting(scenario));
         let libraries = lasting(registry(&file, env)?);
@@ -66,7 +85,11 @@ impl Loaded {
             pictures: Rc::new(move |name| named.find(name)),
             fonts: theme.and_then(|theme| theme.fonts),
             scripts: &scenario.libraries,
-            menu: Rc::new(move || menus::environment(&palette)),
+            menu: Rc::new({
+                let palettes = palettes.clone().unwrap_or_else(|| Rc::new([palette.clone(), palette.clone()]));
+                move |is_dark| menus::environment(&palettes[usize::from(is_dark)])
+            }),
+            palettes,
         })
     }
 }

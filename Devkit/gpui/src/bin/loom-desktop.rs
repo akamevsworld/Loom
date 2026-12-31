@@ -12,14 +12,14 @@ use loom_tools::{
     protocol::Fields,
     runner::{
         answers::{self, Cursors, Reply},
-        live::Live,
+        live::{Live, Palette},
         menus::{self, Menu},
         nearby,
         values::with_inputs,
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
@@ -104,6 +104,12 @@ impl Talk {
         }
     }
 
+    fn keep(&self, file: &Path, place: Place) {
+        if let Err(error) = keep(file, place) {
+            self.note(format!("cannot keep the place of the window: {error}"));
+        }
+    }
+
     fn fail(&self, problem: String) {
         self.problem.borrow_mut().get_or_insert(problem);
     }
@@ -150,6 +156,8 @@ struct Desktop {
     cursors: Cursors,
     update: Vec<(&'static str, Input<'static>)>,
     place: Option<PathBuf>,
+    stands: Rc<Cell<Option<Place>>>,
+    palettes: Option<Rc<[Palette; 2]>>,
 }
 
 impl Desktop {
@@ -267,11 +275,21 @@ impl Program for Desktop {
         }
     }
 
-    fn moved(&mut self, place: Place) {
-        if let Some(file) = &self.place
-            && let Err(error) = keep(file, place)
-        {
-            self.talk.note(format!("cannot keep the place of the window: {error}"));
+    fn moved(&mut self, page: &Page, place: Place) {
+        let Some(file) = self.place.clone() else { return };
+        let (stands, talk) = (self.stands.clone(), self.talk.clone());
+        stands.set(Some(place));
+        page.after(PLACE_DELAY, move |_| {
+            if stands.get() == Some(place) {
+                stands.take();
+                talk.keep(&file, place);
+            }
+        });
+    }
+
+    fn darkened(&mut self, page: &Page, is_dark: bool) {
+        if let Some(palettes) = &self.palettes {
+            page.wear(is_dark, &palettes[usize::from(is_dark)]);
         }
     }
 
@@ -318,6 +336,7 @@ impl Program for Desktop {
     }
 }
 
+const PLACE_DELAY: f64 = 0.3;
 const STATES: [&str; 3] = ["normal", "maximized", "fullScreen"];
 
 fn kept(file: &Path) -> Option<Place> {
@@ -331,8 +350,9 @@ fn kept(file: &Path) -> Option<Place> {
 
 fn keep(file: &Path, Place { state, x, y, width, height }: Place) -> std::io::Result<()> {
     let state = STATES.get(state as usize).unwrap_or(&STATES[0]);
+    let [x, y, width, height] = [x, y, width, height].map(f64::from);
     let draft = file.with_extension(format!("{}.draft", std::process::id()));
-    std::fs::write(&draft, format!(r#"{{"frame":[[{x:?},{y:?}],[{width:?},{height:?}]],"state":"{state}"}}"#))?;
+    std::fs::write(&draft, format!(r#"{{"frame":[[{x},{y}],[{width},{height}]],"state":"{state}"}}"#))?;
     std::fs::rename(draft, file)
 }
 
@@ -449,6 +469,7 @@ fn load(mut options: Options) -> Result<Ready, String> {
     }
     let models = options.models.as_deref().map(read_models).transpose()?.unwrap_or_default();
     let loaded = options.load()?;
+    options.is_dark = options.shot.is_none() && program::system().is_dark;
     loaded.warnings.iter().for_each(|problem| warn(problem));
     let sounds = sounds(&options, &loaded.file)?;
     let mut steps = if options.is_fixture { fixture_steps(&loaded.scenario)? } else { Vec::new() };
@@ -500,7 +521,8 @@ fn run(options: Options) -> Result<(), String> {
         fonts: live.fonts,
         menu: Some(MenuPage { bytes: menus::chrome()?.into(), environment: live.menu }),
     };
-    let desktop = Desktop { opened: None, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone() };
+    let stands = Rc::new(Cell::new(None));
+    let desktop = Desktop { opened: None, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone(), stands: stands.clone(), palettes: live.palettes };
     let Some(shot) = &options.shot else {
         if let Some(place) = place.as_deref().and_then(kept) {
             program::stand(place);
@@ -508,7 +530,11 @@ fn run(options: Options) -> Result<(), String> {
         if let Some(least) = options.least_size {
             program::keep_larger(least.map(|side| side as f32));
         }
-        return program::open(document, &title, size, desktop);
+        let done = program::open(document, &title, size, desktop);
+        if let (Some(file), Some(stood)) = (&place, stands.take()) {
+            talk.keep(file, stood);
+        }
+        return done;
     };
     let mut hands = Hands { steps, played: None, element: options.element.clone(), shown: None, talk: talk.clone() };
     let mut picture = program::picture(document, size, options.scale as f32, desktop, |index, page| hands.step(index as usize, page))?;

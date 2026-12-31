@@ -39,7 +39,7 @@ pub enum MenuAnswer<'a> {
 #[derive(Clone)]
 pub struct MenuPage {
     pub bytes: Rc<[u8]>,
-    pub environment: Rc<dyn Fn() -> Result<Environment<'static>, String>>,
+    pub environment: Rc<dyn Fn(bool) -> Result<Environment<'static>, String>>,
 }
 
 pub struct Anchor<'a> {
@@ -137,7 +137,7 @@ impl Page {
         rows.show(source, &mut |items| {
             let program = Box::new(Listener { owner: Rc::downgrade(&self.0), level: at });
             let state = [("items", items), ("room", Input::Double(room)), ("dark", Input::Bool(view.is_dark))];
-            made = environment().and_then(|environment| {
+            made = environment(view.is_dark).and_then(|environment| {
                 let opening = Opening { bytes: &bytes, trust: Trust::App, state: &state, functions: &[], environment, view, sounds: None, fonts: &[] };
                 Page::begin(opening, Own { background: None, glass: self.0.glass, menu: None, program })
             });

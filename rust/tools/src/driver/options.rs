@@ -80,6 +80,7 @@ pub struct Options {
     pub title: Option<String>,
     pub is_verbose: bool,
     pub is_fixture: bool,
+    pub is_dark: bool,
     pub asks_help: bool,
 }
 
@@ -235,6 +236,10 @@ impl Options {
         self.theme_name.as_deref().or(of_mock).unwrap_or("Day")
     }
 
+    pub fn follows_system(&self, mock: Option<&str>) -> bool {
+        self.shot.is_none() && self.theme_name.is_none() && self.own_theme_name.is_none() && !matches!(mock, Some("dark" | "light"))
+    }
+
     pub fn follow_folder(&mut self) -> Result<(), String> {
         let Some(screen) = self.screen.clone() else { return Ok(()) };
         self.follow_defaults(&screen)?;
@@ -312,6 +317,25 @@ mod tests {
         ] {
             assert_eq!(parse(&[option, value]).unwrap_err(), format!("{option} needs {count} numbers"), "{option} {value}");
         }
+    }
+
+    #[test]
+    fn only_a_window_without_a_chosen_theme_follows_the_system() {
+        let follows = |args: &[&str], mock| parse(args).unwrap().follows_system(mock);
+        assert!(follows(&[], None));
+        assert!(follows(&["--theme", "themes.json"], None));
+        assert!(!follows(&["--theme", "themes.json:Day"], None));
+        assert!(!follows(&["--theme", "Day"], None));
+        assert!(!follows(&["--shot", "page.png"], None));
+        assert!(!follows(&[], Some("dark")) && !follows(&[], Some("light")));
+        let folder = std::env::temp_dir().join(format!("loom-follows-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("desktop.json"), r#"{"screen":{"theme":"Day"}}"#).unwrap();
+        let mut options = Options { screen: Some(folder.join("screen.loom")), ..Options::default() };
+        assert!(options.follows_system(None));
+        options.follow_folder().unwrap();
+        assert!(!options.follows_system(None));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

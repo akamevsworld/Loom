@@ -7792,6 +7792,29 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
     }
 
     #[test]
+    fn a_program_checks_only_a_field_of_many_lines_and_hears_when_words_are_known() {
+        install_field_host();
+        let marks = |lines: &str| {
+            let id = hosted(&format!(r#"
+                state name = ""
+                TextField("Name", text: $name){lines}.frame(width: 200, height: 50)
+            "#));
+            let checker = crate::spelling::given(b"SET UTF-8\n", b"1\nhello\n");
+            type_field(id, Typed::Focus(Some(0), None));
+            type_field(id, Typed::Paste("hello wrold "));
+            let first = crate::spell_page(id, checker.id, 0).unwrap();
+            let revision = crate::settle_speller(checker.id).unwrap();
+            let second = crate::spell_page(id, checker.id, revision).unwrap();
+            assert!(crate::spell_page(id, 0, revision).is_none());
+            assert!(crate::free(checker.id));
+            assert!(crate::free(id));
+            [first.is_waiting, first.is_changed, second.is_waiting, second.is_changed]
+        };
+        assert_eq!(marks(".lineLimit(3)"), [true, false, false, true]);
+        assert_eq!(marks(""), [false; 4]);
+    }
+
+    #[test]
     fn the_spelling_of_a_field_hears_what_is_seen_and_typed_but_never_a_secret() {
         install_field_host();
         let id = open(r#"

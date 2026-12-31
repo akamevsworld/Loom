@@ -3,6 +3,7 @@ mod drops;
 mod input;
 mod menu;
 mod popup;
+mod system;
 #[cfg(feature = "capture")]
 mod steps;
 #[cfg(all(test, feature = "capture"))]
@@ -14,6 +15,7 @@ pub use super::place::LoomWindowPlace as Place;
 pub use loom_bridge::{open_sounds, Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
 pub use loom_render::text::{NamedPicture, PictureSource, TextStyles};
 pub use super::spelling::spell;
+pub use system::{System, system};
 pub use popup::{Anchor, MenuAnswer, MenuPage, MenuRows};
 pub use loom_bridge::menu_levels::Row as MenuRow;
 pub use stage::runtime_render::OwnModels;
@@ -83,7 +85,8 @@ pub enum Note<'a> {
 
 pub trait Program {
     fn opened(&mut self, _page: &Page) {}
-    fn moved(&mut self, _place: Place) {}
+    fn moved(&mut self, _page: &Page, _place: Place) {}
+    fn darkened(&mut self, _page: &Page, _is_dark: bool) {}
     fn note(&mut self, _note: Note<'_>) {}
     fn menu(&mut self, _page: &Page, _answer: MenuAnswer<'_>) {}
     fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]);
@@ -109,6 +112,7 @@ struct Running {
     is_told: Cell<bool>,
     is_changed: Cell<bool>,
     is_secret: Cell<bool>,
+    system_is_dark: Cell<bool>,
     orders: Cell<u64>,
     timers: RefCell<Vec<Timer>>,
     calls: RefCell<VecDeque<PageCall>>,
@@ -147,6 +151,7 @@ struct Shown;
 impl Drop for Shown {
     fn drop(&mut self) {
         RUNNING.take();
+        system::forget();
         set_own(None);
         field::reset();
         drops::forget();
@@ -172,7 +177,7 @@ impl Page {
         let [reduces_transparency, blurs] = self::glass(glass);
         let view = View {
             size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_right_to_left, is_capturing,
-            is_active: true, is_key: true, reduces_transparency, blurs, is_spoken: false,
+            is_active: true, is_key: true, reduces_transparency, blurs, is_spoken: false, reduces_motion: false,
         };
         let fonts = fonts.map(|fonts| stage::runtime_render::page_styles(&fonts)).unwrap_or_default();
         let sounds = (!is_capturing).then_some(sounds);
@@ -194,6 +199,7 @@ impl Page {
             is_told: Cell::new(false),
             is_changed: Cell::new(false),
             is_secret: Cell::new(false),
+            system_is_dark: Cell::new(view.is_dark),
             orders: Cell::new(0),
             timers: RefCell::default(),
             calls: RefCell::default(),
@@ -442,6 +448,9 @@ impl Page {
         self.run_menu();
         self.render();
         self.follow();
+        if !view.is_capturing {
+            self.check_spelling();
+        }
         self.0.is_secret.set(loom_bridge::with_page(self.0.id, |page| page.holds_secret_input()).unwrap_or(true));
         window::loom_host_shield(self.0.is_secret.get());
         if view.is_capturing && self.0.is_secret.get() {
@@ -477,7 +486,7 @@ extern "C" fn moved(place: Place) {
     if let Some(page) = running()
         && let Ok(mut program) = page.0.program.try_borrow_mut()
     {
-        program.moved(place);
+        program.moved(&page, place);
     }
 }
 
@@ -504,6 +513,8 @@ fn hooks() -> window::Hooks {
 pub fn open(document: Document<'_>, title: &str, size: [f32; 2], program: impl Program + 'static) -> Result<(), String> {
     let _shown = Shown;
     let page = Page::start(document, size, 1., false, Box::new(program))?;
+    system::listen();
+    page.follow_system(system::system());
     show(&page);
     super::place::loom_host_on_place(moved);
     if window::run(title.to_owned(), size, hooks()) { Ok(()) } else { Err("the window did not open".into()) }

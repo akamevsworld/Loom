@@ -10,10 +10,10 @@ use loom_runtime::{
     environment::Environment,
     layout::{page::ImageItem, request::ScrollRequest},
     page::LoopPause,
-    host::Effect,
+    host::{Effect, LibraryCall, LibraryHost},
     session::OpenError,
 };
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 type PagePictures = fn(ImageItem<'_>, &Session<'_>) -> Size;
 type PageIcons = fn(&str) -> Option<Size>;
@@ -109,6 +109,41 @@ pub struct Opening<'a> {
     pub environment: Environment<'static>,
     pub view: View,
     pub sounds: Option<Option<u64>>,
+    pub fonts: &'a [(String, f64, f64)],
+}
+
+struct Sounding {
+    host: Arc<dyn LibraryHost>,
+    library: Arc<Library>,
+}
+
+impl LibraryHost for Sounding {
+    fn allows_missing_actions(&self) -> bool {
+        self.host.allows_missing_actions()
+    }
+
+    fn prepare_row(&self, node: u32, row: u64, key: Value, item: Value, values: Values<'_>) -> Result<(), loom_runtime::values::Error> {
+        self.host.prepare_row(node, row, key, item, values)
+    }
+
+    fn resolve(&self, name: &str, args: &[Value], call: &mut LibraryCall<'_, '_>) -> Result<(), loom_runtime::values::Error> {
+        match self.library.sound().filter(|_| name.starts_with("audio.")) {
+            Some(seat) => seat.answer(name, args, call),
+            None => self.host.resolve(name, args, call),
+        }
+    }
+
+    fn standard(&self, name: &str, args: &[Value], call: &mut LibraryCall<'_, '_>) -> Result<(), loom_runtime::values::Error> {
+        self.host.standard(name, args, call)
+    }
+
+    fn perform(&self, name: &str, args: &[Value], values: Values<'_>) -> bool {
+        self.library.sound().is_some_and(|seat| seat.perform(name, args, values)) || self.host.perform(name, args, values)
+    }
+
+    fn builtin(&self, opcode: u8, args: &[Value], call: &mut LibraryCall<'_, '_>) -> Result<(), loom_runtime::values::Error> {
+        self.host.builtin(opcode, args, call)
+    }
 }
 
 extern "C" fn unanswered(_: u64, _: u32, _: u64, _: usize) {}
@@ -126,16 +161,23 @@ fn place(slots: &[String], name: &str) -> Result<SlotId, String> {
 }
 
 pub fn open_page(opening: Opening<'_>) -> Result<(u64, Vec<String>), String> {
-    let Opening { bytes, trust, state, functions, environment, view, sounds } = opening;
+    let Opening { bytes, trust, state, functions, environment, view, sounds, fonts } = opening;
     let slots = slots(bytes, trust)?;
     let initial = state.iter().map(|&(name, value)| Ok((place(&slots, name)?, value))).collect::<Result<Vec<_>, String>>()?;
     let surface = view.with(surface).ok_or("the size of the page is wrong")?;
     let asker = Asker::new(0, unanswered);
     let library = Library::hosted(asker, true).with_drawn_texts(true).with_own_pictures();
-    let library = std::sync::Arc::new(match sounds {
+    let library = Arc::new(match sounds {
         Some(files) => library.with_sound_files(trust, files),
         None => library.with_sound(trust),
     });
+    let rows = fonts.iter().map(|(name, size, weight)| {
+        [Input::Text(name), Input::Double(*size), Input::Double(*weight), Input::Text(""), Input::Bool(false), Input::Text("")]
+    });
+    let fonts = rows.flatten().collect::<Vec<_>>();
+    let none = Input::List(&[]);
+    library.set_fonts(Input::List(&[Input::List(&fonts), none, none, none])).ok_or("the fonts of the theme are wrong")?;
+    let environment = environment.over_library_host(|host| Arc::new(Sounding { host, library: library.clone() }));
     let mut metrics = Measurements {
         hosted: Some(Hosted { library: Some(library.clone()), ..Hosted::new(asker, true) }),
         ..Default::default()

@@ -207,7 +207,7 @@ impl Elements for Opened<'_> {
         self.snapshot.viewport
     }
     fn sites(&self) -> &[Site] {
-        &[]
+        &self.reader.sites
     }
     fn styles(&self) -> Option<&TextStyles> {
         self.reader.fonts.as_ref()
@@ -232,11 +232,12 @@ impl Elements for Opened<'_> {
 pub struct Reader {
     secrets: BTreeSet<usize>,
     fonts: Option<TextStyles>,
+    sites: Vec<Site>,
 }
 
 impl Reader {
-    pub(super) fn new(document: &Document, fonts: Option<&TextStyles>) -> Self {
-        Self { secrets: profile::secret_slots(document), fonts: fonts.cloned() }
+    pub(super) fn new(document: &Document, fonts: Option<&TextStyles>, sites: Vec<Site>) -> Self {
+        Self { secrets: profile::secret_slots(document), fonts: fonts.cloned(), sites }
     }
 
     fn opened<'p>(&'p self, page: &'p mut Page<'_>, host: Option<&'p mut dyn LayoutHost>) -> Result<(Opened<'p>, Vec<Drawn>), String> {

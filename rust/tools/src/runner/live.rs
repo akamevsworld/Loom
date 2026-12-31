@@ -34,8 +34,8 @@ fn lasting<T>(value: T) -> &'static T {
 }
 
 impl Loaded {
-    pub fn open(self, options: &Options, host: &dyn LayoutHost) -> Result<Live, String> {
-        let Self { file, setup, mut scenario, document, missing, .. } = self;
+    pub fn open(self, options: &Options, host: &mut dyn LayoutHost) -> Result<Live, String> {
+        let Self { file, setup, mut scenario, document, sites, missing, .. } = self;
         let name = options.theme_name(scenario.theme.as_deref());
         let themes = options.theme.clone().or_else(|| nearby(&file, "theme/themes.json"));
         let named = |name: &str| themes.as_ref().map_or_else(|| name.to_owned(), |path| format!("{}:{name}", path.display()));
@@ -59,7 +59,8 @@ impl Loaded {
         let worn = palettes.clone().unwrap_or_else(|| Rc::new([palette.clone(), palette.clone()]));
         let named = Rc::new(Named::beside(&file, options.media.as_deref(), options.icons.as_deref())?);
         let fonts = theme.and_then(|theme| theme.fonts);
-        let elements = Reader::new(&document, fonts.as_ref());
+        let elements = Reader::new(&document, fonts.as_ref(), sites);
+        host.set_text_styles(fonts.as_ref());
         let (env, scenario) = (lasting(setup.env), lasting(scenario));
         let libraries = lasting(registry(&file, env)?);
         let page = lasting(prepare(document, libraries, env, Default::default())?);

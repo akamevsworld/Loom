@@ -21,6 +21,7 @@ pub struct Loaded {
     pub setup: Configured,
     pub scenario: Scenario,
     pub document: Document,
+    pub(crate) sites: Vec<runner::Site>,
     pub title: String,
     pub size: [f64; 2],
     pub warnings: Vec<String>,
@@ -42,17 +43,19 @@ impl Options {
         let bytes = files::bytes(&file, 1 << 20, false).map_err(|error| format!("{}: {error}", file.display()))?;
         let source = files::module_text(bytes).map_err(|_| format!("{}: expected UTF-8", file.display()))?;
         let libraries = runner::registry(&file, &setup.env)?;
-        let document = runner::compiled_with_observer(&file, &source, &setup.env, &libraries, false, &|_| {}).map_err(|error| {
+        let compiled = runner::compiled_with_observer(&file, &source, &setup.env, &libraries, self.tree.is_some(), &|_| {}).map_err(|error| {
             let own = file.to_string_lossy();
             let place = error.file.as_deref().unwrap_or(&own);
             format!("{place}:{}:{}: {}", error.line, error.column, error.message)
-        })?.document;
+        })?;
+        let sites = runner::sites(&compiled, |module| module.map_or_else(|| file.display().to_string(), str::to_owned));
+        let document = compiled.document;
         let own_title = Some(&*document.title).filter(|title| !title.is_empty()).map(str::to_owned);
         let stem = || file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let title = self.title.clone().or(own_title).unwrap_or_else(stem);
         let size = self.size.unwrap_or_else(|| self.usual_size(&scenario, &document));
         let libraries = self.overrides.is_some().then(|| libraries.into_owned());
-        let mut loaded = Loaded { file, setup, scenario, document, title, size, warnings: Vec::new(), missing: None };
+        let mut loaded = Loaded { file, setup, scenario, document, sites, title, size, warnings: Vec::new(), missing: None };
         if let Some((folder, libraries)) = self.overrides.as_ref().zip(libraries) {
             loaded.take_changes(folder, &source, &libraries);
         }

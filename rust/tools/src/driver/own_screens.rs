@@ -40,6 +40,7 @@ impl Loaded {
             self.warnings.push(format!("{id}: {name} is not used: {reason}"));
         }
         self.document = document;
+        self.sites.clear();
     }
 }
 

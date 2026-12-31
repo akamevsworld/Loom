@@ -123,7 +123,7 @@ impl Report {
 use crate::check::discovery::test_files;
 
 #[derive(Clone, Default)]
-struct Site {
+pub(crate) struct Site {
     place: Option<Value>,
     components: Vec<Value>,
 }
@@ -425,7 +425,7 @@ pub(crate) fn compiled_with_observer(
     }
 }
 
-fn sites(compiled: &loom_compiler::Compiled, name: impl Fn(Option<&str>) -> String) -> Vec<Site> {
+pub(crate) fn sites(compiled: &loom_compiler::Compiled, name: impl Fn(Option<&str>) -> String) -> Vec<Site> {
     const COMPONENTS: usize = 12;
     let mut sites = vec![Site::default(); compiled.document.nodes.len()];
     let Some(symbols) = &compiled.symbols else {

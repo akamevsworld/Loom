@@ -91,6 +91,37 @@ fn the_tree_shows_the_screen_after_the_last_step() {
 }
 
 #[test]
+fn the_tree_names_the_line_and_the_components_of_each_element() {
+    let room = Room::new("sites");
+    room.write("prelude.loom", "component Name(text) {\n    Text(text)\n}\n");
+    room.write("page.loom", "component Card(text) {\n    Name(text: text)\n}\nVStack {\n    Card(text: \"Ann\")\n}\n");
+    let page = fs::canonicalize(room.path("page.loom")).unwrap().display().to_string();
+    let rows = room.tree(&["--size", "60x40"]);
+    assert_eq!(texts(&rows, "source"), [format!("{page}:4:1"), "prelude:2:5".into()]);
+    assert_eq!(rows[0].field("components"), &Value::Null);
+    let around = [format!("Name@{page}:2:5"), format!("Card@{page}:5:5")];
+    assert_eq!(rows[1].field("components"), &Value::list(around.map(|name| Value::string(&name)).to_vec()));
+}
+
+#[test]
+fn a_page_measures_text_in_the_fonts_of_its_theme() {
+    let room = Room::new("fonts");
+    room.write("themes.json", r#"{"Day":{"isDark":false,"colors":{},"fonts":{"row":[40,"regular"]}}}"#);
+    room.write("page.loom", r#"
+        import text
+        VStack {
+            let sides = [text.measure("Caption", ["style": "row"]), text.measure("Caption", ["size": 40]), text.measure("Caption", ["size": 13])]
+            for side in sides { Text("\(side[0])") }
+        }
+    "#);
+    let rows = room.tree(&["--size", "300x100", "--theme", &room.path("themes.json")]);
+    let sides = texts(&rows, "text");
+    assert_eq!(sides.len(), 3);
+    assert_eq!(sides[0], sides[1]);
+    assert_ne!(sides[0], sides[2]);
+}
+
+#[test]
 fn an_element_that_cannot_be_tapped_says_why() {
     let room = Room::new("tap");
     room.write("page.loom", r#"

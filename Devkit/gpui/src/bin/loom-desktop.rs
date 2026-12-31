@@ -508,8 +508,8 @@ fn load(mut options: Options) -> Result<Ready, String> {
     let mut steps = if options.is_fixture { fixture_steps(&loaded.scenario)? } else { Vec::new() };
     steps.append(&mut options.steps);
     let (title, size) = (loaded.title.clone(), loaded.size);
-    let measurer = DesktopMeasurer::new(options.scale);
-    let mut live = loaded.open(&options, &measurer)?;
+    let mut measurer = DesktopMeasurer::new(options.scale);
+    let mut live = loaded.open(&options, &mut measurer)?;
     if options.is_fixture {
         live.update.clear();
     }

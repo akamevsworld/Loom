@@ -328,7 +328,7 @@ pub(crate) fn run_as(
     Ok(report)
 }
 
-fn nearby(screen: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn nearby(screen: &Path, name: &str) -> Option<PathBuf> {
     screen
         .ancestors()
         .skip(1)
@@ -372,7 +372,7 @@ fn compiled_with(
     compiled_with_observer(file, source, env, libraries, symbols, &|_| {}).map_err(|e| e.to_string())
 }
 
-fn compiled_with_observer(
+pub(crate) fn compiled_with_observer(
     file: &Path,
     source: &str,
     env: &Environment,
@@ -432,7 +432,7 @@ fn sites(compiled: &loom_compiler::Compiled, name: impl Fn(Option<&str>) -> Stri
     sites
 }
 
-fn registry<'a>(
+pub(crate) fn registry<'a>(
     screen: &Path,
     env: &'a Environment,
 ) -> Result<std::borrow::Cow<'a, Libraries>, String> {

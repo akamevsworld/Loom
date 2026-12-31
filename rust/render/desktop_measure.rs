@@ -32,6 +32,7 @@ pub struct DesktopMeasurer {
 impl AccessHost for DesktopMeasurer {}
 
 thread_local! {
+    static PICTURES: RefCell<DesktopMeasurer> = RefCell::new(DesktopMeasurer::new(1.));
     static PAGES: RefCell<(u64, resources::Paragraphs, Theme)> = RefCell::new((0, Default::default(), Theme::standard(false)));
 }
 
@@ -105,6 +106,14 @@ pub(super) fn page_title(title: &str, size: f32, weight: Option<&str>, design: O
         let shape = shape(&laid, text);
         Some(PageText { size, broke: shape.broke, baseline: shape.baseline })
     })
+}
+
+pub(super) fn page_picture(item: ImageItem<'_>, session: &Session<'_>) -> Size {
+    PICTURES.with_borrow_mut(|measurer| measurer.page_image(item, session))
+}
+
+pub(super) fn page_icon(name: &str) -> Option<Size> {
+    PICTURES.with_borrow_mut(|measurer| measurer.icon_size(name))
 }
 
 fn measuring<T>(measure: impl FnOnce(&mut resources::Paragraphs, &mut Theme) -> Option<T>) -> Option<T> {

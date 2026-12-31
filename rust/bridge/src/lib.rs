@@ -33,6 +33,8 @@ pub use page::{
     set_dictionary, set_page_texts, set_text_queries, set_typing_host, window_finger, window_pointer, window_scroll,
     with_detached_page, with_page_snapshot, with_painted_page, with_presented_page,
 };
+pub use page::program::{CallKind, Opening, PageCall, View, ask_page, command_page, input_page, open_page, page_calls, set_page_pictures};
+pub use loom_runtime::{environment::Environment, host::{Kind as FunctionKind, NamedBinding}, model::Trust, page::Snapshot, session::Input};
 mod pixels;
 mod dust;
 mod overlay;

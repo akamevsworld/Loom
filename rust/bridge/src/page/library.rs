@@ -392,6 +392,7 @@ pub(super) struct Library {
     measured: Arc<Mutex<MeasuredLetters>>,
     sound: Option<std::sync::Arc<super::audio::Seat>>,
     draws_texts: bool,
+    has_own_pictures: bool,
 }
 
 pub(super) fn input(w: &mut Writer, v: Input<'_>) -> Option<()> {
@@ -530,6 +531,14 @@ impl Library {
 
     pub(super) fn with_drawn_texts(self, draws_texts: bool) -> Self {
         Self { draws_texts, ..self }
+    }
+
+    pub(super) fn with_own_pictures(self) -> Self {
+        Self { has_own_pictures: true, ..self }
+    }
+
+    pub(super) fn has_own_pictures(&self) -> bool {
+        self.has_own_pictures
     }
 
     pub(super) fn draws_texts(&self) -> bool {

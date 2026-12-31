@@ -551,6 +551,7 @@ fn run(options: Options) -> Result<(), String> {
         sounds,
         fonts: live.fonts,
         menu: Some(MenuPage { bytes: menus::chrome()?.into(), environment: live.menu }),
+        checks_words: !options.is_fixture && (options.shot.is_none() || std::env::var_os("DICPATH").is_some()),
     };
     let stands = Rc::new(Cell::new(None));
     let desktop = Desktop { opened: None, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone(), stands: stands.clone(), palettes: live.palettes };

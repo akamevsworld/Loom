@@ -44,6 +44,17 @@ const MENU: &str = r#"
 "#;
 
 impl Program for Told {
+    fn note(&mut self, note: Note<'_>) {
+        if let Note::Field { text: Some(text), caret, .. } = note
+            && text.starts_with("noted")
+        {
+            let line = format!("{text} {caret:?}");
+            if self.0.borrow().last() != Some(&line) {
+                self.0.borrow_mut().push(line);
+            }
+        }
+    }
+
     fn menu(&mut self, _: &Page, answer: MenuAnswer<'_>) {
         self.0.borrow_mut().push(match answer {
             MenuAnswer::Picked { level, row } => format!("picked {level} {row}"),
@@ -103,7 +114,7 @@ pub(super) fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) ->
     let function = |name, kind| NamedBinding { name, kind, access: Trust::App, min_arguments: 0, max_arguments: 1, replies: &[] };
     let functions = [function("app.fetch", FunctionKind::Async), function("app.room", FunctionKind::Source), function("app.save", FunctionKind::Action)];
     let environment = Environment::new(&[], &[]).unwrap();
-    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: None, glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None, menu };
+    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: None, glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None, menu, checks_words: false };
     let heard = Heard::default();
     let picture = picture(document, size, 1., Told(heard.clone()), step).unwrap();
     std::fs::remove_file(square).unwrap();
@@ -206,9 +217,9 @@ fn a_view_that_goes_away_under_a_press_hears_it_before_the_button_is_released() 
         state shown = true
         VStack(spacing: 0) {
             if shown {
-                Rect().frame(height: 40).onHover { over in emit("first", over) }.onPress { if pressed { shown = false } }
+                Rect().frame(height: 40).onHover { emit("first", hovering) }.onPress { shown = shown && !pressed }
             }
-            Rect().frame(height: 40).onHover { over in emit("second", over) }
+            Rect().frame(height: 40).onHover { emit("second", hovering) }
         }
     "#;
     let (heard, _) = film(source, [100., 80.], |index, page| {
@@ -332,28 +343,11 @@ fn fields_are_measured_with_their_text() {
     "#;
     let mut heights = Vec::new();
     film(source, [200., 300.], |index, page| {
-        heights.push(["about", "tokens"].map(|id| page.visible(id).unwrap()[3]));
+        heights.push(["about", "tokens"].map(|id| page.element_frame(id).unwrap().height));
         index == 0 && page.set("about", Input::Text("one\ntwo\nthree"))
     });
     assert!(heights[1][0] > heights[0][0] * 2., "{heights:?}");
     assert!(heights[0][1] > 40., "{heights:?}");
-}
-
-#[test]
-fn an_element_is_tapped_by_its_name_or_the_reason_is_told() {
-    let source = r#"
-        Rect().fill(.blue).frame(width: 40, height: 40).id("box").onTap { emit("tapped") }
-    "#;
-    let mut seen = Vec::new();
-    let (heard, _) = film(source, [40., 40.], |index, page| {
-        if index == 0 {
-            seen.push((page.visible("box").unwrap(), page.tap("none").unwrap_err()));
-            page.tap("box").unwrap();
-        }
-        index == 0
-    });
-    assert_eq!(seen, [([0., 0., 40., 40.], "cannot tap #none: no element has this id".into())]);
-    assert_eq!(heard, ["tapped"]);
 }
 
 #[test]
@@ -541,4 +535,18 @@ fn a_page_and_its_open_menu_wear_another_theme() {
     let night = [("blue".to_owned(), [1., 0., 0., 1.]), ("green".to_owned(), [0., 0., 1., 1.])];
     let (_, picture) = play(&[&right_click, &|page| page.wear(true, &night)]);
     assert_eq!([[60, 40], [250, 200]].map(|at| color(&picture, at)), ["blue", "red"]);
+}
+
+#[test]
+fn a_field_is_told_once_for_each_edit_with_the_caret_as_it_is_drawn() {
+    let source = r#"TextField("Name").frame(width: 200, height: 40)"#;
+    let (heard, _) = film(source, [200., 40.], |index, page| {
+        match index {
+            0 => click(page, 20., 20.),
+            1 | 2 => page.commit(if index == 1 { "noted" } else { " again" }),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(heard.iter().map(|line| line.split(" [").next().unwrap()).collect::<Vec<_>>(), ["noted", "noted again"]);
 }

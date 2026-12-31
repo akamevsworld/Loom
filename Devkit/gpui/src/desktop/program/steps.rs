@@ -37,21 +37,6 @@ impl Page {
         }
     }
 
-    pub fn visible(&self, id: &str) -> Result<[f64; 4], String> {
-        let frame = with_page(self.0.id, |page| {
-            let instance = page.named_instance(id).ok_or("no element has this id")?;
-            page.visible_frame(instance, None, Some(0.)).ok().flatten().ok_or("it is not visible")
-        });
-        let frame = frame.unwrap_or(Err("the page is closed"))?;
-        Ok([frame.x, frame.y, frame.width, frame.height])
-    }
-
-    pub fn tap(&self, id: &str) -> Result<(), String> {
-        let [x, y, width, height] = self.visible(id).map_err(|reason| format!("cannot tap #{id}: {reason}"))?;
-        self.click([x + width / 2., y + height / 2.], false);
-        Ok(())
-    }
-
     pub fn drop_files(&self, at: [f64; 2], paths: &[String], is_released: bool) {
         let [x, y] = at.map(|side| side as f32);
         if let Some(paths) = field::sanitized_c_box(&paths.join("\n")) {

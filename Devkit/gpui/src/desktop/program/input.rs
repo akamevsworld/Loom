@@ -103,6 +103,7 @@ pub(super) struct Hands {
     session: Cell<u32>,
     cursor: Cell<u32>,
     shown: RefCell<String>,
+    drawn: RefCell<(String, [u32; 4])>,
 }
 
 impl Hands {
@@ -263,7 +264,11 @@ impl Page {
         let [anchor, head, from, to] = places;
         hands.selected.set([anchor.min(head), anchor.max(head)]);
         hands.caret.set(caret);
-        if is_drawn {
+        let is_measured = hands.drawn.borrow().1 == places && hands.drawn.borrow().0 == *shown;
+        if is_drawn && !is_measured {
+            hands.drawn.replace((shown.clone(), places));
+            self.0.is_changed.set(true);
+        } else if is_drawn {
             self.note(Note::Field {
                 session: hands.session.get(),
                 text: (!is_secret).then_some(&*shown),
@@ -299,6 +304,8 @@ impl Page {
             hands.is_stirred.set(false);
             let cursor = look.get(1..).and_then(|look| Reader(look).count()).filter(|&cursor| cursor != NONE);
             hands.cursor.set(cursor.unwrap_or(0));
+        } else {
+            hands.is_stirred.set(false);
         }
         self.show_field(true);
     }

@@ -86,13 +86,19 @@ extern "C" fn attend() {
     }
 }
 
-pub(super) fn listen() {
+pub(super) fn open_speller() {
     SPELLER.set(spelling::loom_host_speller());
+}
+
+pub(super) fn listen() {
     window::loom_host_attend(attend);
 }
 
 pub(super) fn forget() {
-    loom_bridge::loom_bridge_free(SPELLER.take());
+    let speller = SPELLER.take();
+    if speller != 0 {
+        loom_bridge::loom_bridge_free(speller);
+    }
 }
 
 impl Page {
@@ -128,10 +134,17 @@ impl Page {
 
     pub(super) fn check_spelling(&self) {
         let speller = SPELLER.get();
+        if speller == 0 {
+            return;
+        }
         let Some(found) = loom_bridge::spell_page(self.0.id, speller, WORDS.load(Relaxed)) else { return };
-        if found.is_waiting {
+        let settle = move || WORDS.fetch_max(loom_bridge::settle_speller(speller).unwrap_or(0), Relaxed);
+        if found.is_waiting && self.0.view.get().is_capturing {
+            settle();
+            self.0.is_changed.set(true);
+        } else if found.is_waiting {
             thread::spawn(move || {
-                WORDS.fetch_max(loom_bridge::settle_speller(speller).unwrap_or(0), Relaxed);
+                settle();
                 window::loom_host_signal();
             });
         }

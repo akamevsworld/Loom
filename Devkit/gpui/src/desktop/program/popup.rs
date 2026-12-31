@@ -122,7 +122,7 @@ impl Page {
         self.0.popup.borrow().as_ref()?.levels.get(at).cloned()
     }
 
-    fn element_frame(&self, id: &str) -> Option<Frame> {
+    pub(super) fn element_frame(&self, id: &str) -> Option<Frame> {
         with_page(self.0.id, |page| {
             let instance = page.named_instance(id)?;
             page.visible_frame(instance, None, Some(0.)).ok()?

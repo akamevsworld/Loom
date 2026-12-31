@@ -45,6 +45,7 @@ pub struct Document<'a> {
     pub sounds: Option<u64>,
     pub fonts: Option<TextStyles>,
     pub menu: Option<MenuPage>,
+    pub checks_words: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,7 +171,10 @@ pub struct Page(Rc<Running>);
 
 impl Page {
     fn start(document: Document<'_>, size: [f32; 2], scale: f32, is_capturing: bool, program: Box<dyn Program>) -> Result<Self, String> {
-        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds, fonts, menu } = document;
+        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds, fonts, menu, checks_words } = document;
+        if checks_words {
+            system::open_speller();
+        }
         super::text::ensure_system();
         stage::runtime_render::answer_pages();
         set_own(Some(pictures));
@@ -453,9 +457,7 @@ impl Page {
         self.run_menu();
         self.render();
         self.follow();
-        if !view.is_capturing {
-            self.check_spelling();
-        }
+        self.check_spelling();
         if let Ok(mut program) = self.0.program.try_borrow_mut() {
             program.drawn(self);
         }

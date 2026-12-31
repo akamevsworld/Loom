@@ -764,6 +764,10 @@ fn show_rust_page(
     placement
 }
 
+pub(super) fn open_edit_menu(handle: u64, click: loom_bridge::Point, offer: loom_bridge::edit_menu::EditOffer) -> bool {
+    RUST_PAGE.with_borrow_mut(|pages| pages.open_edit_menu(handle, click, offer).is_ok())
+}
+
 #[cfg(feature = "desktop")]
 #[ffi_export]
 pub fn loom_host_page_draw(handle:u64, width:f32, height:f32, scale:f32) -> bool {
@@ -3510,6 +3514,12 @@ fn swipe_sample() -> LoomScrollState {
 #[ffi_export]
 pub fn loom_host_on_scroll_reset(reset: extern "C" fn(bool, bool, LoomScrollState)) {
     SCROLL_RESET.set(Some(reset));
+}
+
+pub(super) fn forget_scrolls() {
+    STEP.take();
+    LIFT.take();
+    SCROLL_RESET.take();
 }
 
 #[ffi_export]

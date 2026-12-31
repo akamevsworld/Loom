@@ -8,9 +8,9 @@ use loom_render::page_font::{self, PageFont};
 use loom_runtime::{
     environment::{Answer, FactHost, FormatBatch, Query, asks_letters},
     host::{LibraryCall, LibraryHost, TextQueries},
-    layout::box_model::Size,
+    layout::{box_model::Size, engine::TextAnswer, page::{ShownText, TextItem, TextPress, TextSpot}},
     model::{Trust, Value},
-    session::{Input, Session},
+    session::{EvaluatedProperty, Input, Session},
     values::{Error, Result, Values},
 };
 use std::{
@@ -23,6 +23,7 @@ use std::{
 
 static LETTERS: OnceLock<TextQueries> = OnceLock::new();
 static TEXTS: OnceLock<(PageTexts, PageTitles)> = OnceLock::new();
+static SPOTS: OnceLock<PageSpots> = OnceLock::new();
 static ARRIVED: RwLock<ArrivedLetters> = RwLock::new(ArrivedLetters {
     letters: VecDeque::new(),
     count: 0,
@@ -229,6 +230,21 @@ pub type PageTitles = fn(&str, f32, Option<&str>, Option<&str>) -> Option<PageTe
 
 pub fn set_page_texts(texts: PageTexts, titles: PageTitles) {
     let _ = TEXTS.set((texts, titles));
+}
+
+pub struct PageSpots {
+    pub shown: fn(&super::Hosted, TextSpot, &Session<'_>) -> Option<ShownText>,
+    pub press: fn(&super::Hosted, TextSpot, &Session<'_>) -> Option<TextPress>,
+    pub field: fn(TextItem<'_>, f64, &Session<'_>, &[EvaluatedProperty]) -> Option<TextAnswer>,
+    pub field_baseline: fn(&Session<'_>, u32, f64) -> Option<f64>,
+}
+
+pub fn set_page_spots(spots: PageSpots) {
+    let _ = SPOTS.set(spots);
+}
+
+pub(super) fn page_spots() -> Option<&'static PageSpots> {
+    SPOTS.get()
 }
 
 pub(super) fn page_texts() -> Option<PageTexts> {

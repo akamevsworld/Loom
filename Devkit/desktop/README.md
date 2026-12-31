@@ -254,7 +254,7 @@ This fills `assets`. The chosen output folder may be a link, but the generated p
 `--overrides folder` shows a screen with the changes in this folder, by the rules in [overrides](../../docs/overrides.md):
 
 ```sh
-swift run LoomDesktop screens/settings.loom --overrides ~/my-loom
+./LoomDesktop screens/settings.loom --overrides ~/my-loom
 ```
 
 `components.loom` changes constants and components of the prelude for every screen, for example `let pageInset = 24`. `<screen>.loom` replaces one screen and must keep its state slots. If a file can't be used, LoomDesktop shows the screen as it is and says why. A screen with `meta sensitive` never changes. The files are read when a screen opens.
@@ -408,11 +408,9 @@ Loom window=0 time=16.606 why=[Redraw] measured=0 arranged=0 recorded=91 replaye
 - `recorded` counts the drawings that were made anew and `replayed` the ones that were taken over from the frame before. `placed` counts the finished drawings that were copied from a page into its window. If a layer turns such copies into one picture, `recorded` can be too low.
 - `painted` counts the drawings that were painted, 0 if finished pictures were only moved. `unchanged` stands there if the frame looked like the one before: its work was for nothing, unless `Cursor` is in the list.
 
-On macOS LoomDesktop draws with the LoomUI of Linux and Windows. `package.sh` chooses it. Set `LOOM_PORTABLE=1` for `swift build`, `swift run` and `swift test` in this folder and use a scratch folder of its own for them, because the package at the root builds LoomUI for Core Animation without it.
+`package.sh` builds the program `LoomDesktop` from the Rust crate in `../gpui`. The Swift package in this folder is the host for apps that show their screens with LoomUI. On macOS it draws with the LoomUI of Linux and Windows. Set `LOOM_PORTABLE=1` for `swift build`, `swift run` and `swift test` in this folder and use a scratch folder of its own for them, because the package at the root builds LoomUI for Core Animation without it.
 
 The Rust crates are optimized together (thin LTO). After a change in Rust that takes about a minute more, and `CARGO_PROFILE_RELEASE_LTO=false ./package.sh` leaves it out. On Linux with glibc 2.36 or newer the program has packed relocations and needs at least that glibc to run.
-
-On Linux x86_64 the package has the host library twice: for every processor, and in `glibc-hwcaps/x86-64-v3` for those with AVX2, which most have since 2013 (Intel) and 2015 (AMD). glibc 2.33 and newer loads the right one by itself, an older one takes the first. The second one takes as long to build as the first, and `LOOM_HOST_AVX2=0 ./package.sh` leaves it out. To try the first one on a processor with AVX2, start the program with `GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2`.
 
 ## Check
 
@@ -438,8 +436,6 @@ In a window of `LoomHostProgram`, `--shot` also waits for pictures that the prog
 `--tap id` clicks the middle of the visible part of the element with this id. If the element is hidden, clipped, outside the window or doesn't respond to taps, LoomDesktop says why and exits with an error, like `tap("id")` in a document test.
 
 `--element id` cuts the picture of `--shot` to the visible part of one element, as it looks after the last step. If it can't be seen, LoomDesktop says why, saves nothing and exits with an error.
-
-`--tree out.json` also saves what the screen consists of after the last step: a list with the kind, id, text, frame, clipping, colors and layout of every element, by the rules of LoomUI's inspector. Hidden elements are in it, and the text of secure fields is not. In a window of `LoomHostProgram` the list also has the elements of its views. It needs `--shot`.
 
 `--mouse-down x,y`, `--mouse-drag x,y` and `--mouse-up x,y` hold the button across steps, so a picture can be taken with a control held.
 

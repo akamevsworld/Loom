@@ -46,6 +46,7 @@ use loom_render::{Frame, clip::RoundedRect, geometry::Edges,
 
 #[path = "desktop_scenes.rs"]
 mod desktop_scenes;
+pub use desktop_scenes::{OwnModels, set_own_models};
 #[path = "desktop_tokens.rs"]
 mod desktop_tokens;
 #[path = "desktop_steps.rs"]

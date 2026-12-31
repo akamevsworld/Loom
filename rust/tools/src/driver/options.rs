@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: LoomDesktop [screen.loom] [--mock file.json] [--prelude prelude.loom] [--scenario name] [--theme file.json[:name]]
                    [--icons folder|set.lvt] [--strings file.strings] [--media file.json] [--models file.json] [--sounds file.json|folder] [--overrides folder] [--size WxH] [--min-size WxH] [--place file.json] [--scale n] [--verbose] [--fixture]
-                   [--shot out.png] [--element id] [--tree out.json] [--click x,y] [--tap id] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
+                   [--shot out.png] [--element id] [--click x,y] [--tap id] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
                    [--key-down name] [--key-up name]
                    [--preedit text[@start,end]] [--commit text] [--drag x,y,path[,path]] [--drop x,y,path[,path]]
                    [--select x,y,x,y,clicks] [--swipe x,y,dx] [--pinch x,y,scale] [--wait seconds] [--glass gpui|flat]
                    [--mouse-down x,y] [--mouse-drag x,y] [--mouse-up x,y]
+       LoomDesktop --spell text
 ";
 
 const LARGEST_OFFSET: f64 = 1_048_576.;
@@ -72,7 +73,7 @@ pub struct Options {
     pub scale: f64,
     pub shot: Option<PathBuf>,
     pub element: Option<String>,
-    pub tree: Option<PathBuf>,
+    pub spell: Option<String>,
     pub steps: Vec<Step>,
     pub glass: Option<Glass>,
     pub background: Option<String>,
@@ -134,10 +135,11 @@ impl Options {
                 }
             }
         }
-        for (name, is_given) in [("--element", options.element.is_some()), ("--tree", options.tree.is_some())] {
-            if is_given && options.shot.is_none() {
-                return Err(format!("{name} needs --shot"));
-            }
+        if options.spell.is_some() && args.iter().filter(|arg| *arg != "--verbose").count() != 2 {
+            return Err("--spell takes one text and no other option".into());
+        }
+        if options.element.is_some() && options.shot.is_none() {
+            return Err("--element needs --shot".into());
         }
         Ok(options)
     }
@@ -163,7 +165,7 @@ impl Options {
             "--scale" => [self.scale] = numbers(value, option)?,
             "--shot" => self.shot = path(),
             "--element" => self.element = Some(text()),
-            "--tree" => self.tree = path(),
+            "--spell" => self.spell = Some(text()),
             "--glass" => {
                 self.glass = Some(match value {
                     "gpui" => Glass::Gpui,
@@ -374,7 +376,11 @@ mod tests {
     #[test]
     fn options_that_cannot_stand_alone_are_refused() {
         assert_eq!(parse(&["--element", "card"]).unwrap_err(), "--element needs --shot");
-        assert_eq!(parse(&["--tree", "tree.json"]).unwrap_err(), "--tree needs --shot");
+        let spell = |args: &[&str]| Options::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(spell(&["--spell", "beleive", "--verbose"]).unwrap().spell.as_deref(), Some("beleive"));
+        for more in [&["--fixture"][..], &["--scale", "2"], &["screen.loom"], &["--spell", "again"]] {
+            assert_eq!(spell(&[&["--spell", "beleive"], more].concat()).unwrap_err(), "--spell takes one text and no other option");
+        }
         assert_eq!(parse(&["--glass", "metal"]).unwrap_err(), "--glass needs gpui or flat");
         assert_eq!(parse(&["--overrides", "/absent/folder"]).unwrap_err(), "--overrides needs a folder");
         assert_eq!(parse(&["other.loom"]).unwrap_err(), format!("one screen only\n{USAGE}"));

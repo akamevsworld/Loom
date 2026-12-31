@@ -23,6 +23,7 @@ pub struct Loaded {
     pub document: Document,
     pub title: String,
     pub size: [f64; 2],
+    pub warnings: Vec<String>,
 }
 
 impl Options {
@@ -49,7 +50,12 @@ impl Options {
         let stem = || file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let title = self.title.clone().or(own_title).unwrap_or_else(stem);
         let size = self.size.unwrap_or_else(|| self.usual_size(&scenario, &document));
-        Ok(Loaded { file, setup, scenario, document, title, size })
+        let libraries = self.overrides.is_some().then(|| libraries.into_owned());
+        let mut loaded = Loaded { file, setup, scenario, document, title, size, warnings: Vec::new() };
+        if let Some((folder, libraries)) = self.overrides.as_ref().zip(libraries) {
+            loaded.take_changes(folder, &source, &libraries);
+        }
+        Ok(loaded)
     }
 
     fn scenario(&self) -> Result<Scenario, String> {
@@ -136,6 +142,42 @@ mod tests {
         assert!(refused(&["absent.loom"]).contains("absent.loom: "));
         fs::remove_dir_all(&folder).unwrap();
     }
+    #[test]
+    fn a_screen_opens_with_the_changes_of_a_folder() {
+        let folder = std::env::temp_dir().join(format!("loom-changes-{}", std::process::id()));
+        let changes = folder.join("changes");
+        fs::create_dir_all(&changes).unwrap();
+        fs::write(folder.join("prelude.loom"), "let gap = 8\ncomponent Card(name) { Text(name).padding(gap) }\n").unwrap();
+        fs::write(folder.join("card.loom"), "state n = 1\nCard(\"Ann\")").unwrap();
+        fs::write(folder.join("secret.loom"), "meta sensitive = true\nCard(\"Ann\")").unwrap();
+        let load = |name: &str| {
+            let args = [folder.join(name), "--overrides".into(), changes.clone()].map(|arg| arg.display().to_string());
+            let loaded = Options::parse(&args).unwrap().load().unwrap();
+            (loaded.document.encoded().unwrap(), loaded.warnings)
+        };
+        let (bundled, warnings) = load("card.loom");
+        let (secret, _) = load("secret.loom");
+        assert_eq!(warnings, [""; 0]);
+        let write = |name: &str, text: &str| fs::write(changes.join(name), text).unwrap();
+        write("components.loom", "let gap = 40");
+        let (wide, warnings) = load("card.loom");
+        assert!(wide != bundled && warnings.is_empty());
+        assert_eq!(load("secret.loom").0, secret);
+        write("components.loom", "let gap = ");
+        let (kept, warnings) = load("card.loom");
+        assert_eq!(kept, bundled);
+        assert!(warnings[0].starts_with("card: components.loom is not used: "), "{warnings:?}");
+        fs::remove_file(changes.join("components.loom")).unwrap();
+        write("card.loom", "state n = 1\nCard(\"Bob\")");
+        let (own, warnings) = load("card.loom");
+        assert!(own != bundled && warnings.is_empty());
+        write("card.loom", "Card(\"Bob\")");
+        assert_eq!(load("card.loom"), (bundled, vec!["card: card.loom is not used: missing state: n".into()]));
+        write("secret.loom", "Card(\"Bob\")");
+        assert_eq!(load("secret.loom"), (secret, vec!["secret is a sensitive screen and can't be changed".into()]));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_fixture_plays_the_actions_of_its_scenario() {
         let scenario = |actions: &str| Scenario {

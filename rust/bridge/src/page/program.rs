@@ -108,6 +108,7 @@ pub struct Opening<'a> {
     pub functions: &'a [NamedBinding<'a, 'static>],
     pub environment: Environment<'static>,
     pub view: View,
+    pub sounds: Option<Option<u64>>,
 }
 
 extern "C" fn unanswered(_: u64, _: u32, _: u64, _: usize) {}
@@ -125,12 +126,16 @@ fn place(slots: &[String], name: &str) -> Result<SlotId, String> {
 }
 
 pub fn open_page(opening: Opening<'_>) -> Result<(u64, Vec<String>), String> {
-    let Opening { bytes, trust, state, functions, environment, view } = opening;
+    let Opening { bytes, trust, state, functions, environment, view, sounds } = opening;
     let slots = slots(bytes, trust)?;
     let initial = state.iter().map(|&(name, value)| Ok((place(&slots, name)?, value))).collect::<Result<Vec<_>, String>>()?;
     let surface = view.with(surface).ok_or("the size of the page is wrong")?;
     let asker = Asker::new(0, unanswered);
-    let library = std::sync::Arc::new(Library::hosted(asker, true).with_sound(trust).with_drawn_texts(true).with_own_pictures());
+    let library = Library::hosted(asker, true).with_drawn_texts(true).with_own_pictures();
+    let library = std::sync::Arc::new(match sounds {
+        Some(files) => library.with_sound_files(trust, files),
+        None => library.with_sound(trust),
+    });
     let mut metrics = Measurements {
         hosted: Some(Hosted { library: Some(library.clone()), ..Hosted::new(asker, true) }),
         ..Default::default()

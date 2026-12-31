@@ -1443,8 +1443,9 @@ impl TextHost for Measurements {
     }
 
     fn field_prompt(&mut self, item: TextItem<'_>, width: f64, session: &loom_runtime::session::Session<'_>, props: &[EvaluatedProperty]) -> Option<TextAnswer> {
+        use loom_runtime::layout::tree::Kind;
         if let Some(host) = &self.hosted
-            && session.instances().get(item.instance as usize)?.kind == loom_runtime::layout::tree::Kind::TextField as u8
+            && let Some(Kind::TextField | Kind::TokenField) = Kind::from_code(session.instances().get(item.instance as usize)?.kind)
         {
             return (host.own_spots()?.field)(item, width, session, props);
         }

@@ -922,7 +922,7 @@ pub(super) fn command(id: u64, handle: &PageHandle, asked: program::Asked<'_>) -
                     if shown.layout.asks_for_more() && shown.session.effects().is_empty() {
                         perform(live, surface, &[], &[], Output::Advance)?;
                     }
-                    if live.display_link && super::interaction::mark_field(live).is_none()
+                    if (live.display_link || live.calls.is_some()) && super::interaction::mark_field(live).is_none()
                         && (live.selection.is_none() || live.mark_selection().is_none()) {
                         live.page.mark_text(None, Vec::new());
                     }

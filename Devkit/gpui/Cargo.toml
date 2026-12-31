@@ -15,6 +15,11 @@ desktop-tools = ["desktop", "dep:loom-tools"]
 name = "loom-tools"
 required-features = ["desktop-tools"]
 
+[[bin]]
+name = "LoomDesktop"
+path = "src/bin/loom-desktop.rs"
+required-features = ["capture", "desktop-tools"]
+
 [[test]]
 name = "screen_check"
 required-features = ["desktop-tools"]

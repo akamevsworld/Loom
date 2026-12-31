@@ -2,6 +2,7 @@
 
 pub(crate) mod audio;
 mod code;
+pub mod commands;
 pub(crate) mod color;
 pub(crate) mod merge;
 pub(crate) mod document;
@@ -44,7 +45,7 @@ pub use interaction::{TypingHost, set_dictionary, set_typing_host};
 pub(crate) mod library;
 pub use library::{
     PageFonts, PageStyle, PageText, PageTexts, letters_arrived, letters_measured, page_fonts,
-    set_page_texts, set_text_queries,
+    PageSpots, set_page_spots, set_page_texts, set_text_queries,
 };
 mod list_moves;
 mod measurements;
@@ -1263,6 +1264,11 @@ impl Measurements {
 }
 
 impl Measurements {
+    fn own_press(&self, spot: &TextSpot, session: &Session<'_>) -> Option<Option<TextPress>> {
+        let host = self.hosted.as_ref()?;
+        Some((host.own_spots()?.press)(host, spot.clone(), session))
+    }
+
     fn covered(&mut self, spot: &TextSpot, session: &Session<'_>) -> bool {
         if spot.uncovered > 0. || spot.spans == Value::Null && !spot.text.contains("||") {
             return false;
@@ -1313,6 +1319,9 @@ impl TextHost for Measurements {
     fn shown_text(&mut self, spot: TextSpot, session: &Session<'_>) -> Option<loom_runtime::layout::page::ShownText> {
         use loom_runtime::layout::page::{ShownLetter, ShownText};
         let host = self.hosted.as_mut()?;
+        if let Some(spots) = host.own_spots() {
+            return (spots.shown)(host, spot, session);
+        }
         let area = spot.inner;
         host.reset_scratch();
         for side in [area.x, area.y, area.width, area.height] {
@@ -1354,6 +1363,10 @@ impl TextHost for Measurements {
     fn text_press(&mut self, spot: TextSpot, session: &Session<'_>) -> Option<TextPress> {
         if let Some(hit) = &self.pointer_hit && hit.instance == spot.instance {
             return hit.press.clone();
+        }
+        if let Some(press) = self.own_press(&spot, session) {
+            self.text_link(spot, session);
+            return press;
         }
         if self.covered(&spot, session) {
             return Some(TextPress::Hidden);
@@ -1415,8 +1428,10 @@ impl TextHost for Measurements {
     }
 
     fn field_prompt(&mut self, item: TextItem<'_>, width: f64, session: &loom_runtime::session::Session<'_>, props: &[EvaluatedProperty]) -> Option<TextAnswer> {
-        if self.hosted.is_some() && session.instances().get(item.instance as usize)?.kind == loom_runtime::layout::tree::Kind::TextField as u8 {
-            return None;
+        if let Some(host) = &self.hosted
+            && session.instances().get(item.instance as usize)?.kind == loom_runtime::layout::tree::Kind::TextField as u8
+        {
+            return (host.own_spots()?.field)(item, width, session, props);
         }
         Some(self.styled_text(item, width, session.values(), props))
     }
@@ -1484,6 +1499,9 @@ impl TextHost for Measurements {
     }
 
     fn field_baseline(&mut self, session: &Session<'_>, instance: u32, height: f64) -> Option<f64> {
+        if let Some(spots) = self.hosted.as_ref()?.own_spots() {
+            return (spots.field_baseline)(session, instance, height);
+        }
         Some(self.hosted.as_mut()?.control_metric(host::BASELINE, instance, height, session)?.height)
     }
 
@@ -2638,20 +2656,20 @@ fn event<'a>(
     batches: &mut impl Iterator<Item = &'a [ListOp<'a>]>,
 ) -> Option<Event<'a>> {
     Some(match list(value)? {
-        &[Input::Int(0), id, v] => Event::Set(SlotId(integer(id)?), v),
-        &[Input::Int(1), name, args] => Event::Handler(text(name)?, list(args)?),
-        &[Input::Int(2), time] => Event::Clock(number(time)?),
+        &[Input::Int(commands::SET), id, v] => Event::Set(SlotId(integer(id)?), v),
+        &[Input::Int(commands::HANDLE), name, args] => Event::Handler(text(name)?, list(args)?),
+        &[Input::Int(commands::TICK), time] => Event::Clock(number(time)?),
         &[Input::Int(3), instance, property, args] => Event::ActivateWith {
             instance: integer(instance)?,
             property: integer(property)?,
             arguments: list(args)?,
         },
-        &[Input::Int(4), id, generation, value] => Event::Source {
+        &[Input::Int(commands::SOURCE), id, generation, value] => Event::Source {
             slot: SlotId(integer(id)?),
             generation: integer(generation)?,
             value,
         },
-        &[Input::Int(5), request, branch, Input::Bool(success), value] => Event::Reply {
+        &[Input::Int(commands::ANSWER), request, branch, Input::Bool(success), value] => Event::Reply {
             request: integer(request)?,
             branch: integer(branch)?,
             answer: if success { Ok(value) } else { Err(value) },

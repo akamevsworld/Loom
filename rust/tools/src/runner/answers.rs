@@ -1,6 +1,6 @@
 use super::deliveries::{self, Script};
 use crate::{Value, protocol::Fields};
-use loom_compiler::libraries::FunctionKind;
+pub use loom_compiler::libraries::FunctionKind;
 use loom_runtime::display::Theme;
 use std::collections::BTreeMap;
 

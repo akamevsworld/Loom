@@ -1,9 +1,14 @@
+mod drops;
 mod input;
+mod menu;
+#[cfg(feature = "capture")]
+mod steps;
 #[cfg(all(test, feature = "capture"))]
 mod tests;
 
-use super::{field, media::named_pictures::set_own, stage, window};
-use loom_bridge::{CallKind, Opening, PageCall, View};
+use super::{field, media::named_pictures::set_own, pinch, stage, window};
+use loom_bridge::{CallKind, Opening, PageCall, View, commands::{self, typing}, Sign};
+pub use super::place::LoomWindowPlace as Place;
 pub use loom_bridge::{Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
 pub use loom_render::text::{NamedPicture, PictureSource};
 use std::{
@@ -20,6 +25,9 @@ pub struct Document<'a> {
     pub bytes: &'a [u8],
     pub trust: Trust,
     pub is_dark: bool,
+    pub is_right_to_left: bool,
+    pub background: &'a str,
+    pub glass: Option<Glass>,
     pub state: &'a [(&'a str, Input<'a>)],
     pub functions: &'a [NamedBinding<'a, 'static>],
     pub environment: Environment<'static>,
@@ -27,9 +35,45 @@ pub struct Document<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Glass {
+    Gpui,
+    Flat,
+}
+
+fn glass(chosen: Option<Glass>) -> [bool; 2] {
+    let named = std::env::var("LOOM_GLASS").ok().and_then(|name| match &*name {
+        "gpui" => Some(Glass::Gpui),
+        "flat" => Some(Glass::Flat),
+        _ => None,
+    });
+    let wanted = chosen.or(named);
+    let is_chosen = wanted.map_or_else(|| std::env::var("GPUI_RENDERER").is_ok_and(|name| name == "wgpu"), |glass| glass == Glass::Gpui);
+    let reduces = super::glass::loom_renderer_is_software() && !is_chosen;
+    [reduces, wanted != Some(Glass::Flat) && !reduces]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Call(CallKind);
 
+impl Call {
+    pub fn kind(&self) -> FunctionKind {
+        match self.0 {
+            CallKind::Source { .. } => FunctionKind::Source,
+            CallKind::Async { .. } => FunctionKind::Async,
+            _ => FunctionKind::Action,
+        }
+    }
+}
+
+pub enum Note<'a> {
+    Copied(&'a str),
+    Field { session: u32, text: Option<&'a str>, selection: [u32; 2], marked: Option<[u32; 2]>, undo: u32, caret: [f64; 4] },
+}
+
 pub trait Program {
+    fn opened(&mut self, _page: &Page) {}
+    fn moved(&mut self, _place: Place) {}
+    fn note(&mut self, _note: Note<'_>) {}
     fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]);
     fn call(&mut self, page: &Page, call: Call, name: &str, args: &[Input<'_>]);
 }
@@ -45,6 +89,8 @@ struct Timer {
 struct Running {
     id: u64,
     slots: Vec<String>,
+    background: String,
+    glass: Option<Glass>,
     view: Cell<View>,
     ahead: Cell<f64>,
     is_open: Cell<bool>,
@@ -80,23 +126,36 @@ impl Drop for Shown {
         RUNNING.take();
         set_own(None);
         field::reset();
+        drops::forget();
+        window::forget_scrolls();
+        pinch::forget();
     }
 }
+
+#[cfg(feature = "capture")]
+pub use steps::Mouse;
+pub use loom_strings::characters;
 
 #[derive(Clone)]
 pub struct Page(Rc<Running>);
 
 impl Page {
     fn start(document: Document<'_>, size: [f32; 2], scale: f32, is_capturing: bool, program: Box<dyn Program>) -> Result<Self, String> {
-        let Document { bytes, trust, is_dark, state, functions, environment, pictures } = document;
+        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures } = document;
         super::text::ensure_system();
         stage::runtime_render::answer_pages();
         set_own(Some(pictures));
-        let view = View { size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_capturing };
+        let [reduces_transparency, blurs] = self::glass(glass);
+        let view = View {
+            size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_right_to_left, is_capturing,
+            is_active: true, is_key: true, reduces_transparency, blurs,
+        };
         let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view })?;
         let page = Self(Rc::new(Running {
             id,
             slots,
+            background: background.to_owned(),
+            glass,
             view: Cell::new(view),
             ahead: Cell::new(0.),
             is_open: Cell::new(true),
@@ -133,7 +192,7 @@ impl Page {
     }
 
     fn tick(&self) {
-        self.send(&[Input::Int(2), Input::Int(0)]);
+        self.send(&[Input::Int(commands::TICK), Input::Int(0)]);
     }
 
     fn change(&self, event: &[Input<'_>]) -> bool {
@@ -147,6 +206,12 @@ impl Page {
         window::loom_host_redraw();
         window::loom_host_signal();
         self.tell();
+    }
+
+    fn note(&self, note: Note<'_>) {
+        if let Ok(mut program) = self.0.program.try_borrow_mut() {
+            program.note(note);
+        }
     }
 
     fn tell(&self) {
@@ -168,12 +233,12 @@ impl Page {
     pub fn answer(&self, call: Call, value: Result<Input<'_>, Input<'_>>) -> bool {
         match (call.0, value) {
             (CallKind::Source { slot, generation }, Ok(value)) => {
-                self.change(&[Input::Int(4), Input::Int(slot.into()), Input::Int(generation as i64), value])
+                self.change(&[Input::Int(commands::SOURCE), Input::Int(slot.into()), Input::Int(generation as i64), value])
             }
             (CallKind::Async { request, branch }, value) => {
                 let is_success = value.is_ok();
                 let value = value.unwrap_or_else(|reason| reason);
-                self.change(&[Input::Int(5), Input::Int(request as i64), Input::Int(branch.into()), Input::Bool(is_success), value])
+                self.change(&[Input::Int(commands::ANSWER), Input::Int(request as i64), Input::Int(branch.into()), Input::Bool(is_success), value])
             }
             _ => false,
         }
@@ -181,11 +246,11 @@ impl Page {
 
     pub fn set(&self, slot: &str, value: Input<'_>) -> bool {
         let Some(at) = self.0.slots.iter().position(|name| name == slot) else { return false };
-        self.change(&[Input::Int(0), Input::Int(at as i64), value])
+        self.change(&[Input::Int(commands::SET), Input::Int(at as i64), value])
     }
 
     pub fn handle(&self, name: &str, args: &[Input<'_>]) -> bool {
-        self.read(|page| page.session.has_handler(name)) == Some(true) && self.change(&[Input::Int(1), Input::Text(name), Input::List(args)])
+        self.read(|page| page.session.has_handler(name)) == Some(true) && self.change(&[Input::Int(commands::HANDLE), Input::Text(name), Input::List(args)])
     }
 
     pub fn after(&self, seconds: f64, work: impl FnOnce(&Page) + 'static) {
@@ -210,6 +275,19 @@ impl Page {
 
     pub fn read<T>(&self, work: impl FnOnce(Snapshot<'_, 'static>) -> T) -> Option<T> {
         self.0.is_open.get().then(|| loom_bridge::with_page_snapshot(self.0.id, work))?
+    }
+
+    pub fn focus_field(&self, id: &str, selects_all: bool) {
+        self.type_row(&[Input::Int(typing::FOCUS), Input::Text(id), Input::Int(selects_all.into())]);
+    }
+
+    pub fn end_typing(&self) {
+        self.type_row(&[Input::Int(typing::FOCUS), Input::Null]);
+    }
+
+    pub fn shake(&self, id: &str, is_whole: bool) {
+        loom_bridge::with_page(self.0.id, |page| page.point_out(id, Sign::Shake { whole: is_whole, start: None }));
+        self.changed();
     }
 
     pub fn close(&self) {
@@ -266,26 +344,30 @@ impl Page {
         let Some(wanted) = self.ask(&[Input::Text("loadMore")]) else { return };
         let mut wanted = input::Reader(&wanted);
         while let Some(id) = wanted.text() {
-            self.change(&[Input::Int(1), Input::Text("loadMore"), Input::List(&[Input::Text(&id)])]);
+            self.change(&[Input::Int(commands::HANDLE), Input::Text("loadMore"), Input::List(&[Input::Text(&id)])]);
         }
     }
 
     fn frame(&self, size: [f32; 2], scale: f32, time: f64) {
         let view = self.0.view.get();
-        self.0.view.set(View { size: size.map(f64::from), scale: scale.into(), ..view });
+        let [is_active, is_key] = if view.is_capturing { [true; 2] } else { [window::loom_host_active(), window::is_key_window()] };
+        let [reduces_transparency, blurs] = glass(self.0.glass);
+        let [width, height] = size.map(f64::from);
+        self.0.view.set(View { size: [width, height], scale: scale.into(), is_active, is_key, reduces_transparency, blurs, ..view });
+        self.resize_menu(size);
         let now = if view.is_capturing { 0. } else { time } + self.0.ahead.get();
         self.run_timers(now);
         self.move_clock(now);
         self.render();
         self.follow();
-        let Some(background) = self.read(|page| loom_render::runtime::packed(page.layout.theme.token("background"), 1.)) else { return };
+        let Some(background) = self.read(|page| loom_render::runtime::packed(page.layout.theme.token(&self.0.background), 1.)) else { return };
         let now = self.0.view.get().now;
         window::loom_host_page_begin_at(now, false, false, 0, true, false);
-        stage::loom_cursor(self.0.hands.cursor());
+        stage::loom_cursor(self.0.hands.cursor(), self.0.hands.is_pressed.get());
         window::loom_host_page_place(
             self.0.id, size[0], size[1], scale, 0., 0., 1., 1., false, background, c"".into(), 0., 0., 0, 0, 0, None,
         );
-        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline(), f64::min);
+        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline().min(self.hold()), f64::min);
         if !view.is_capturing {
             window::loom_host_wake((soonest - now).max(0.));
         }
@@ -301,6 +383,30 @@ extern "C" fn frame(width: f32, height: f32, scale: f32, time: f64) {
     }
 }
 
+extern "C" fn moved(place: Place) {
+    if let Some(page) = running()
+        && let Ok(mut program) = page.0.program.try_borrow_mut()
+    {
+        program.moved(place);
+    }
+}
+
+pub fn stand(place: Place) {
+    super::place::loom_host_place_window(super::stay::MAIN, place);
+}
+
+pub fn keep_larger([least_width, least_height]: [f32; 2]) {
+    super::wm::loom_host_limit_window(super::stay::MAIN, super::wm::LoomHostLimits { least_width, least_height, ..Default::default() });
+}
+
+fn show(page: &Page) {
+    RUNNING.set(Some(page.clone()));
+    page.0.is_told.set(true);
+    page.0.program.borrow_mut().opened(page);
+    page.0.is_told.set(false);
+    page.tell();
+}
+
 fn hooks() -> window::Hooks {
     window::Hooks { frame, input: Some(input::hooks()) }
 }
@@ -308,8 +414,8 @@ fn hooks() -> window::Hooks {
 pub fn open(document: Document<'_>, title: &str, size: [f32; 2], program: impl Program + 'static) -> Result<(), String> {
     let _shown = Shown;
     let page = Page::start(document, size, 1., false, Box::new(program))?;
-    RUNNING.set(Some(page.clone()));
-    page.tell();
+    show(&page);
+    super::place::loom_host_on_place(moved);
     if window::run(title.to_owned(), size, hooks()) { Ok(()) } else { Err("the window did not open".into()) }
 }
 
@@ -323,8 +429,7 @@ pub fn picture(
 ) -> Result<image::RgbaImage, String> {
     let _shown = Shown;
     let page = Page::start(document, size, scale, true, Box::new(program))?;
-    RUNNING.set(Some(page.clone()));
-    page.tell();
+    show(&page);
     let image = window::capture(size, scale, hooks(), |index| page.0.is_open.get() && step(index, &page));
     image.map_err(|error| format!("{error:#}"))?.ok_or_else(|| "the picture is empty".into())
 }

@@ -8,7 +8,7 @@ use loom_runtime::{
     binary::{DecodeProfile, StateSlot, read_state_table},
     display::HostWallpaper,
     environment::Environment,
-    layout::page::ImageItem,
+    layout::{page::ImageItem, request::ScrollRequest},
     page::LoopPause,
     host::Effect,
     session::OpenError,
@@ -52,18 +52,36 @@ pub struct View {
     pub scale: f64,
     pub now: f64,
     pub is_dark: bool,
+    pub is_right_to_left: bool,
     pub is_capturing: bool,
+    pub is_active: bool,
+    pub is_key: bool,
+    pub reduces_transparency: bool,
+    pub blurs: bool,
 }
 
 impl View {
     pub fn with<T>(&self, work: impl FnOnce(Input<'_>) -> T) -> T {
+        const RIGHT_TO_LEFT: i64 = 2;
         const LOOKS_AHEAD: i64 = 16;
+        const REDUCES_TRANSPARENCY: i64 = 32;
+        const NOT_KEY: i64 = 64;
         const APP_ACTIVE: i64 = 512;
         const RENDERS_FRAMES: i64 = 4096;
+        const NO_BLUR: i64 = 1 << 16;
         const CAPTURES: i64 = 1 << 18;
         const DRAWS_EFFECTS: i64 = 1 << 22;
-        const SHOWN: i64 = LOOKS_AHEAD | APP_ACTIVE | RENDERS_FRAMES | DRAWS_EFFECTS;
-        let flags = SHOWN | i64::from(self.is_dark) | if self.is_capturing { CAPTURES } else { 0 };
+        const SHOWN: i64 = LOOKS_AHEAD | RENDERS_FRAMES | DRAWS_EFFECTS;
+        let told = [
+            (self.is_dark, 1),
+            (self.is_right_to_left, RIGHT_TO_LEFT),
+            (self.is_capturing, CAPTURES),
+            (self.is_active, APP_ACTIVE),
+            (!self.is_key, NOT_KEY),
+            (self.reduces_transparency, REDUCES_TRANSPARENCY),
+            (!self.blurs, NO_BLUR),
+        ];
+        let flags = told.iter().filter(|(is_on, _)| *is_on).fold(SHOWN, |flags, (_, flag)| flags | flag);
         let [width, height] = self.size.map(Input::Double);
         work(Input::List(&[
             width,
@@ -160,10 +178,18 @@ pub(super) fn hear(live: &mut LivePage) {
     let session = live.page.session();
     let (values, document) = (session.values(), session.document());
     let function = |id: u32| document.constants.string(*document.functions.get(id as usize)?);
+    let mut scrolls = Vec::new();
     calls.extend(session.effects().iter().filter_map(|effect| {
         let (kind, name, args) = match effect {
             Effect::Emit { name, args, .. } => (CallKind::Event, values.string(*name).ok()?, args),
-            Effect::Action { function: id, args, .. } => (CallKind::Action, function(*id)?, args),
+            Effect::Action { function: id, args, .. } => {
+                let name = function(*id)?;
+                if name.starts_with("scroll.") {
+                    scrolls.extend(ScrollRequest::read(values, name, args).ok()?);
+                    return None;
+                }
+                (CallKind::Action, name, args)
+            }
             Effect::Subscribe { slot, function: id, args, generation, .. } => {
                 (CallKind::Source { slot: slot.0.into(), generation: *generation }, function(*id)?, args)
             }
@@ -176,6 +202,9 @@ pub(super) fn hear(live: &mut LivePage) {
         arguments.args(values, args)?;
         Some(PageCall { kind, name: name.to_owned(), arguments: arguments.0 })
     }));
+    for scroll in scrolls {
+        live.page.request_scroll_after(scroll, None);
+    }
 }
 
 pub fn page_calls(id: u64) -> Vec<PageCall> {
@@ -205,8 +234,26 @@ pub fn ask_page(id: u64, question: &[Input<'_>]) -> Option<Vec<u8>> {
     told(reply(id, |guard, reason| queries::answer(id, guard.as_mut()?, question, reason)))
 }
 
+fn with_live<T>(id: u64, work: impl FnOnce(&mut LivePage) -> Option<T>) -> Option<T> {
+    let handle = find::<PageHandle>(id)?;
+    let mut guard = handle.try_lock().ok()?;
+    work(guard.as_mut()?)
+}
+
+pub fn with_page<T>(id: u64, work: impl FnOnce(&mut Page<'static>) -> T) -> Option<T> {
+    with_live(id, |live| Some(work(&mut live.page)))
+}
+
+pub fn selected_text(id: u64) -> Option<String> {
+    with_live(id, |live| live.selected_string().map(str::to_owned))
+}
+
 impl Hosted {
     pub(super) fn has_own_pictures(&self) -> bool {
         self.library.as_ref().is_some_and(|library: &std::sync::Arc<library::Library>| library.has_own_pictures())
+    }
+
+    pub(super) fn own_spots(&self) -> Option<&'static PageSpots> {
+        library::page_spots().filter(|_| self.has_own_pictures())
     }
 }

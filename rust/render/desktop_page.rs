@@ -1436,6 +1436,11 @@ impl DesktopPages {
         }
     }
 
+    pub(crate) fn open_edit_menu(&mut self, handle: u64, click: Point, offer: EditOffer) -> Result<(), Error> {
+        let root = &mut self.page(handle)?.root;
+        loom_bridge::with_page(handle, |page| root.open_edit_menu(page, click, offer)).ok_or(Error::Index)?
+    }
+
     fn page(&mut self, handle: u64) -> Result<&mut DesktopPage, Error> {
         self.last = None;
         let index = match self.pages.iter().position(|p| p.0 == handle) {

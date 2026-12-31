@@ -201,7 +201,7 @@ impl Named {
         Some(NamedPicture::Vector(vector, look))
     }
 
-    fn find(&self, name: &str) -> Option<NamedPicture> {
+    pub fn find(&self, name: &str) -> Option<NamedPicture> {
         if let Some(found) = self.found.borrow().get(name) {
             return found.clone();
         }

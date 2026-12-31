@@ -3766,6 +3766,12 @@ impl<'doc> Page<'doc> {
         Ok(EditOffer { commands: commands.into_iter().map(offered).collect(), correction })
     }
 
+    pub fn copy_offer(&self) -> EditOffer {
+        use crate::controls::edit_menu::{EditCommand, OfferedCommand};
+        let title = EditCommand::Copy.title(|key| self.session.translated_text(key));
+        EditOffer { commands: vec![OfferedCommand { command: EditCommand::Copy, title, enabled: true }], correction: None }
+    }
+
     pub fn offered_edits(&mut self) -> Result<Option<[bool; 7]>> {
         use crate::controls::edit_menu::EditCommand;
         let Some(field) = self.focused_identity() else { return Ok(None) };

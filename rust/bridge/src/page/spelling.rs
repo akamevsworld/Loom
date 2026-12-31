@@ -136,15 +136,15 @@ pub(crate) fn check(page: u64, speller: u64, revision: usize, waits: bool, focus
 }
 
 pub struct Spelled {
-    pub is_waiting: bool,
+    pub revision: usize,
     pub is_pending: bool,
     pub is_changed: bool,
 }
 
-pub fn spell_page(page: u64, speller: u64, revision: usize) -> Option<Spelled> {
+pub fn spell_page(page: u64, speller: u64, revision: usize, waits: bool) -> Option<Spelled> {
     let is_typing = super::program::with_page(page, |page| page.field_edit().is_some_and(|edit| edit.multiline))?;
-    let Progress { waiting, pending, changed, .. } = check(page, speller, revision, false, is_typing, None)?;
-    Some(Spelled { is_waiting: waiting, is_pending: pending, is_changed: changed })
+    let found = check(page, speller, revision, waits, is_typing, None)?;
+    Some(Spelled { revision: found.revision, is_pending: found.pending, is_changed: found.changed })
 }
 
 #[cfg(test)]

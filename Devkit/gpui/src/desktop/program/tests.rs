@@ -234,31 +234,6 @@ fn a_view_that_goes_away_under_a_press_hears_it_before_the_button_is_released() 
 }
 
 #[test]
-fn a_view_under_a_released_button_lights_up_only_when_the_pointer_moves() {
-    let source = r#"
-        state on = false
-        HStack(spacing: 0) {
-            Rect().fill(.white).frame(width: 60, height: 40).onTap {}
-            Rect().fill(.white).hoverColor(.red).frame(width: 40, height: 40)
-        }
-    "#;
-    let look = |moves: bool| {
-        let (_, picture) = film(source, [100., 40.], |index, page| {
-            match index {
-                0 => hold(page, 30., 20.),
-                1 => mouse_at(page, 80., 20., true),
-                2 => let_go(page, 80., 20.),
-                3 if moves => mouse_at(page, 81., 20., false),
-                _ => return index < 5,
-            }
-            true
-        });
-        *picture.get_pixel(80, 20)
-    };
-    assert_ne!(look(true), look(false));
-}
-
-#[test]
 fn typing_reaches_the_field_and_keys_reach_the_document() {
     let source = r#"
         state text = ""

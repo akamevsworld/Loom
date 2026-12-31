@@ -288,7 +288,7 @@ impl Page {
         }
         self.check_hold();
         let stamp = self.read(|page| [page.session.revision(), page.session.evaluations()]);
-        if hands.looked.replace(stamp) != stamp || hands.turns.get() || self.deadline() <= self.0.view.get().now {
+        if hands.looked.replace(stamp).is_some_and(|looked| Some(looked) != stamp) || hands.turns.get() || self.deadline() <= self.0.view.get().now {
             hands.is_stirred.set(true);
         }
         if let Some(at) = hands.pointer.get() {

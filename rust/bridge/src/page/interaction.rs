@@ -7802,16 +7802,20 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
             let checker = crate::spelling::given(b"SET UTF-8\n", b"1\nhello\n");
             type_field(id, Typed::Focus(Some(0), None));
             type_field(id, Typed::Paste("hello wrold "));
-            let first = crate::spell_page(id, checker.id, 0).unwrap();
-            let revision = crate::settle_speller(checker.id).unwrap();
-            let second = crate::spell_page(id, checker.id, revision).unwrap();
-            assert!(crate::spell_page(id, 0, revision).is_none());
+            let mut found = vec![crate::spell_page(id, checker.id, 0, false).unwrap()];
+            while found[found.len() - 1].is_pending {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                found.push(crate::spell_page(id, checker.id, found[found.len() - 1].revision, false).unwrap());
+            }
+            assert!(crate::spell_page(id, 0, 0, false).is_none());
+            type_field(id, Typed::Paste("wrold "));
+            let at_once = crate::spell_page(id, checker.id, found[found.len() - 1].revision, true).unwrap();
             assert!(crate::free(checker.id));
             assert!(crate::free(id));
-            [first.is_waiting, first.is_changed, second.is_waiting, second.is_changed]
+            [found.iter().any(|found| found.is_changed), at_once.is_changed]
         };
-        assert_eq!(marks(".lineLimit(3)"), [true, false, false, true]);
-        assert_eq!(marks(""), [false; 4]);
+        assert_eq!(marks(".lineLimit(3)"), [true; 2]);
+        assert_eq!(marks(""), [false; 2]);
     }
 
     #[test]

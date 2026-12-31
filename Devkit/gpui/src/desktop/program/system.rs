@@ -1,8 +1,7 @@
 use super::{Input, Page, View, super::{spelling, window}, running};
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-    thread,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -12,11 +11,10 @@ pub struct System {
 }
 
 static HAS_CHANGED: AtomicBool = AtomicBool::new(false);
-static WORDS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static SPELLER: Cell<u64> = const { Cell::new(0) };
-    static KNOWN_WORDS: Cell<usize> = const { Cell::new(0) };
+    static WORDS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(target_os = "linux")]
@@ -81,9 +79,6 @@ extern "C" fn attend() {
     if HAS_CHANGED.swap(false, Relaxed) {
         page.follow_system(desk::state());
     }
-    if KNOWN_WORDS.replace(WORDS.load(Relaxed)) != WORDS.load(Relaxed) {
-        window::loom_host_redraw();
-    }
 }
 
 pub(super) fn open_speller() {
@@ -137,19 +132,13 @@ impl Page {
         if speller == 0 {
             return;
         }
-        let Some(found) = loom_bridge::spell_page(self.0.id, speller, WORDS.load(Relaxed)) else { return };
-        let settle = move || WORDS.fetch_max(loom_bridge::settle_speller(speller).unwrap_or(0), Relaxed);
-        if found.is_waiting && self.0.view.get().is_capturing {
-            settle();
+        let Some(found) = loom_bridge::spell_page(self.0.id, speller, WORDS.get(), self.0.view.get().is_capturing) else { return };
+        WORDS.set(found.revision);
+        if found.is_changed {
             self.0.is_changed.set(true);
-        } else if found.is_waiting {
-            thread::spawn(move || {
-                settle();
-                window::loom_host_signal();
-            });
         }
-        if found.is_changed || found.is_pending {
-            self.0.is_changed.set(true);
+        if found.is_pending {
+            window::loom_host_wake(1. / 60.);
         }
     }
 }

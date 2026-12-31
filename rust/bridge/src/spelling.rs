@@ -89,11 +89,6 @@ pub fn open_speller(system: Option<Arc<dyn SystemChecker>>) -> u64 {
     keep(|_| 0, || Some(Speller::new(Surroundings::current(), system))).id
 }
 
-pub fn settle_speller(speller: u64) -> Option<usize> {
-    let speller = find::<Speller>(speller)?;
-    Some(inspect(&speller, &[], &Turn::whole(&[]), true).revision)
-}
-
 #[cfg(test)]
 pub(crate) fn given(affixes: &[u8], words: &[u8]) -> LoomBridgeAnswer {
     keep(|_| 0, || Some(Speller::of(Script::Latin, loom_spelling::Dictionary::read(affixes, words)?)))

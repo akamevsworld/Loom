@@ -162,7 +162,7 @@ fn on_page<T>(
         PICTURES.with_borrow_mut(|measurer| measurer.pictures.answer_inline(rows, measurer.scale))
     };
     measuring(|paragraphs, theme| at_spot(spot, session, |request| {
-        let laid = desktop_rows::lay(paragraphs, Flow::Page(host), request, theme, None, pictures, |_, _| Err(super::Error::Resource)).ok()?;
+        let laid = desktop_rows::lay(paragraphs, Flow::Page(Some(host)), request, theme, None, pictures, |_, _| Err(super::Error::Resource)).ok()?;
         read(&laid, request).ok()
     }))
 }

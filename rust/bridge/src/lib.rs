@@ -56,7 +56,7 @@ mod shapes;
 mod spelling;
 pub use audio::open_sounds;
 pub use loom_spelling::{Surroundings, SystemChecker, report as spelling_report};
-pub use spelling::{open_speller, settle_speller};
+pub use spelling::open_speller;
 mod text_editor;
 mod text_morph;
 mod text_tools;

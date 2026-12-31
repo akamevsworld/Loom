@@ -1,4 +1,4 @@
-use super::{Input, Page, View, super::{spelling, window}, running};
+use super::{Input, Page, PictureSource, View, set_own, super::{spelling, window}, running};
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -113,7 +113,8 @@ impl Page {
         self.tell();
     }
 
-    pub fn wear(&self, is_dark: bool, palette: &[(String, [f64; 4])]) {
+    pub fn wear(&self, is_dark: bool, palette: &[(String, [f64; 4])], pictures: PictureSource) {
+        set_own(Some(pictures));
         let colors = palette.iter().map(|(name, color)| (&**name, color.map(Input::Double))).collect::<Vec<_>>();
         let colors = colors.iter().map(|(name, color)| (*name, Input::List(color))).collect::<Vec<_>>();
         let levels = self.levels();

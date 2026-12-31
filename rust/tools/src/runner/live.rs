@@ -21,7 +21,7 @@ pub struct Live {
     pub update: Vec<(&'static str, Input<'static>)>,
     pub functions: Vec<NamedBinding<'static, 'static>>,
     pub environment: Environment<'static>,
-    pub pictures: PictureSource,
+    pub pictures: Rc<dyn Fn(bool) -> PictureSource>,
     pub fonts: Option<TextStyles>,
     pub scripts: &'static BTreeMap<String, Value>,
     pub palettes: Option<Rc<[Palette; 2]>>,
@@ -86,7 +86,7 @@ impl Loaded {
                 None
             });
         }
-        let pictures = named.source()(&Theme::standard(is_dark).with_palette(&palette.into_iter().collect()));
+        let tints = worn.clone();
         Ok(Live {
             bytes: &page.bytes,
             trust: runtime_trust(page.trust),
@@ -96,12 +96,16 @@ impl Loaded {
             update,
             functions: called.bindings(),
             environment,
-            pictures: Rc::new(move |name| {
-                let found = pictures(name);
-                if let (None, Some(missing)) = (&found, missing) {
-                    missing("image", name);
-                }
-                found
+            pictures: Rc::new(move |is_dark| {
+                let palette = tints[usize::from(is_dark)].iter().cloned().collect();
+                let pictures = named.source()(&Theme::standard(is_dark).with_palette(&palette));
+                Rc::new(move |name| {
+                    let found = pictures(name);
+                    if let (None, Some(missing)) = (&found, missing) {
+                        missing("image", name);
+                    }
+                    found
+                })
             }),
             fonts,
             scripts: &scenario.libraries,

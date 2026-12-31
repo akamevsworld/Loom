@@ -153,7 +153,8 @@ fn handler(value: &Value) -> Option<String> {
 
 struct Desktop {
     opened: Option<Opened>,
-    pictures: PictureSource,
+    pictures: Rc<dyn Fn(bool) -> PictureSource>,
+    own: PictureSource,
     talk: Rc<Talk>,
     scripts: &'static BTreeMap<String, Value>,
     cursors: Cursors,
@@ -169,7 +170,7 @@ impl Desktop {
         let (items, options) = if is_awaited { (args.first(), None) } else { (args.get(1), args.get(3)) };
         let options = options.unwrap_or(&Value::Null);
         self.finish(page, None)?;
-        let menu = Menu::read(items.and_then(Value::as_list).unwrap_or_default(), &|name| (self.pictures)(name).is_some());
+        let menu = Menu::read(items.and_then(Value::as_list).unwrap_or_default(), &|name| (self.own)(name).is_some());
         menu.notes.iter().for_each(|note| self.talk.note(note.clone()));
         let menu = Rc::new(menu);
         let hovered = args.get(2).and_then(handler).filter(|_| !is_awaited);
@@ -192,7 +193,7 @@ impl Desktop {
 
     fn update_menu(&mut self, page: &Page, args: &[Value]) {
         let (Some(opened), Some(items)) = (&mut self.opened, args.first().and_then(Value::as_list)) else { return };
-        let menu = Rc::new(opened.menu.updated(items, &|name| (self.pictures)(name).is_some()));
+        let menu = Rc::new(opened.menu.updated(items, &|name| (self.own)(name).is_some()));
         opened.menu = menu.clone();
         page.update_menu(Rc::new(Rows(menu)));
     }
@@ -292,7 +293,8 @@ impl Program for Desktop {
 
     fn darkened(&mut self, page: &Page, is_dark: bool) {
         if let Some(palettes) = &self.palettes {
-            page.wear(is_dark, &palettes[usize::from(is_dark)]);
+            self.own = (self.pictures)(is_dark);
+            page.wear(is_dark, &palettes[usize::from(is_dark)], self.own.clone());
         }
     }
 
@@ -533,6 +535,7 @@ fn run(options: Options) -> Result<(), String> {
     let size = size.map(|side| side as f32);
     let talk = Rc::new(Talk { is_verbose: options.is_verbose, ..Talk::default() });
     let place = options.place.clone().filter(|_| !options.has_own_size);
+    let own = (live.pictures)(live.is_dark);
     let document = Document {
         bytes: live.bytes,
         trust: live.trust,
@@ -546,7 +549,7 @@ fn run(options: Options) -> Result<(), String> {
         state: &live.state,
         functions: &live.functions,
         environment: live.environment,
-        pictures: live.pictures.clone(),
+        pictures: own.clone(),
         models,
         sounds,
         fonts: live.fonts,
@@ -554,7 +557,7 @@ fn run(options: Options) -> Result<(), String> {
         checks_words: !options.is_fixture && (options.shot.is_none() || std::env::var_os("DICPATH").is_some()),
     };
     let stands = Rc::new(Cell::new(None));
-    let desktop = Desktop { opened: None, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone(), stands: stands.clone(), palettes: live.palettes };
+    let desktop = Desktop { opened: None, own, pictures: live.pictures, talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone(), stands: stands.clone(), palettes: live.palettes };
     let Some(shot) = &options.shot else {
         if let Some(place) = place.as_deref().and_then(kept) {
             program::stand(place);

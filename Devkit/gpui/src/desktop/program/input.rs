@@ -25,6 +25,8 @@ const PHASE_ENDED: i64 = 8;
 const CONSUMED: u8 = 1;
 const COPIED: u8 = 2;
 const RETURNED: u8 = 16;
+const HOVER_CHANGED: u8 = 1;
+const HOVERED_VIEW_LEFT: u8 = 4;
 
 pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
@@ -95,7 +97,6 @@ pub(super) struct Hands {
     pub(super) is_pressed: Cell<bool>,
     turns: Cell<bool>,
     looked: Cell<Option<[u64; 2]>>,
-    is_stirred: Cell<bool>,
     editor: Cell<Option<Editor>>,
     pub(super) selected: Cell<[u32; 2]>,
     pub(super) caret: Cell<[f64; 4]>,
@@ -283,29 +284,25 @@ impl Page {
 
     pub(super) fn follow(&self) {
         let hands = &self.0.hands;
-        if hands.turns.get() {
+        let is_turning = hands.turns.get();
+        if is_turning {
             self.turn([0.; 2], 0, &[Input::List(&[Input::Int(control::WHEEL_FRAME)])]);
         }
         self.check_hold();
         let stamp = self.read(|page| [page.session.revision(), page.session.evaluations()]);
-        if hands.looked.replace(stamp).is_some_and(|looked| Some(looked) != stamp) || hands.turns.get() || self.deadline() <= self.0.view.get().now {
-            hands.is_stirred.set(true);
-        }
+        let is_stirred = hands.looked.replace(stamp).is_some_and(|looked| Some(looked) != stamp) || is_turning || self.deadline() <= self.0.view.get().now;
         if let Some(at) = hands.pointer.get() {
             let [x, y] = point(at);
             let look = self.ask(&[Input::Text("pointer"), x, y, Input::Bool(false)]).unwrap_or_default();
-            let is_moved = look.first().is_some_and(|look| look & 1 != 0);
-            if hands.is_stirred.get() && is_moved {
+            let is_due = if hands.is_pressed.get() { HOVERED_VIEW_LEFT } else { HOVER_CHANGED };
+            if is_stirred && look.first().is_some_and(|look| look & is_due != 0) {
                 self.touch(at, 0, &[Input::Int(control::HOVER), x, y, Input::Null, Input::Bool(true)]);
             }
             if hands.is_pressed.get() {
                 return self.show_field(true);
             }
-            hands.is_stirred.set(false);
             let cursor = look.get(1..).and_then(|look| Reader(look).count()).filter(|&cursor| cursor != NONE);
             hands.cursor.set(cursor.unwrap_or(0));
-        } else {
-            hands.is_stirred.set(false);
         }
         self.show_field(true);
     }

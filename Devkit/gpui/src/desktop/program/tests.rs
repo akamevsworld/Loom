@@ -508,8 +508,27 @@ fn the_menu_key_opens_the_menu_of_the_focused_element() {
 #[test]
 fn a_page_and_its_open_menu_wear_another_theme() {
     let night = [("blue".to_owned(), [1., 0., 0., 1.]), ("green".to_owned(), [0., 0., 1., 1.])];
-    let (_, picture) = play(&[&right_click, &|page| page.wear(true, &night)]);
+    let (_, picture) = play(&[&right_click, &|page| page.wear(true, &night, Rc::new(|_| None))]);
     assert_eq!([[60, 40], [250, 200]].map(|at| color(&picture, at)), ["blue", "red"]);
+}
+
+#[test]
+fn a_page_with_another_theme_draws_the_pictures_of_that_theme() {
+    let green = std::env::temp_dir().join(format!("loom-program-green-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(24, 24, image::Rgba([0, 255, 0, 255])).save(&green).unwrap();
+    let look = |changes: bool| {
+        let (_, picture) = film(r#"Image("square").frame(width: 24, height: 24)"#, [24., 24.], |index, page| {
+            if index == 1 && changes {
+                let path = green.clone();
+                page.wear(true, &[], Rc::new(move |_| Some(NamedPicture::File { path: path.clone(), scale: 1. })));
+            }
+            index < 3
+        });
+        color(&picture, [12, 12])
+    };
+    let looks = [look(false), look(true)];
+    std::fs::remove_file(green).unwrap();
+    assert_eq!(looks, ["red", "green"]);
 }
 
 #[test]

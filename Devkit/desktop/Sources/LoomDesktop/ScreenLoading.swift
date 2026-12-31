@@ -12,7 +12,7 @@ private final class ScreenOrigin {
 
     init(_ options: Options, _ cache: Screen.Cache?, _ scenario: Scenario, _ mock: Mock) throws {
         (self.options, self.cache, self.mock) = (options, cache, mock)
-        self.scenario = options.watch ? scenario : nil
+        self.scenario = nil
         steps = options.isFixture ? try scenario.steps() : []
     }
 }
@@ -111,7 +111,7 @@ extension Screen {
 
     convenience init(_ options: Options, state extra: [String: Value] = [:], host: ScreenLibraries? = nil, fixture: Fixture? = nil, cache: Cache? = nil) throws {
         guard let screenURL = options.screen else { throw Failure(Options.usage) }
-        let cache = cache ?? (options.watch ? Cache() : nil)
+        let cache = cache
         let prelude = try Prelude.cached(options.prelude, refresh: cache != nil)
         let scenario = try fixture?.scenario ?? Scenario(options.mock, name: options.scenario)
         let theme = try Self.palette(options, mockTheme: scenario.theme)

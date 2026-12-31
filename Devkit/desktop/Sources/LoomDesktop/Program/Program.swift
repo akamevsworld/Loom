@@ -101,7 +101,6 @@ public enum LoomDesktopProgram {
             }
             if options.shot != nil { Desktop.beginShot() }
             let screen = try Desktop.start(with: Screen(options))
-            if options.watch { Desktop.follow(screen) }
             let finished = try Desktop.run(screen, options)
             exit(finished ? 0 : 1)
         } catch is Options.HelpRequested {

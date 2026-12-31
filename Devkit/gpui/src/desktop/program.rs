@@ -89,6 +89,7 @@ pub trait Program {
     fn darkened(&mut self, _page: &Page, _is_dark: bool) {}
     fn note(&mut self, _note: Note<'_>) {}
     fn menu(&mut self, _page: &Page, _answer: MenuAnswer<'_>) {}
+    fn drawn(&mut self, _page: &Page) {}
     fn event(&mut self, page: &Page, name: &str, args: &[Input<'_>]);
     fn call(&mut self, page: &Page, call: Call, name: &str, args: &[Input<'_>]);
 }
@@ -342,6 +343,10 @@ impl Page {
         self.0.is_open.get().then(|| loom_bridge::with_page_snapshot(self.0.id, work))?
     }
 
+    pub fn with<T>(&self, work: impl FnOnce(&mut loom_bridge::Page<'static>) -> T) -> Option<T> {
+        loom_bridge::with_page(self.0.id, work)
+    }
+
     pub fn focus_field(&self, id: &str, selects_all: bool) {
         self.type_row(&[Input::Int(typing::FOCUS), Input::Text(id), Input::Int(selects_all.into())]);
     }
@@ -450,6 +455,9 @@ impl Page {
         self.follow();
         if !view.is_capturing {
             self.check_spelling();
+        }
+        if let Ok(mut program) = self.0.program.try_borrow_mut() {
+            program.drawn(self);
         }
         self.0.is_secret.set(loom_bridge::with_page(self.0.id, |page| page.holds_secret_input()).unwrap_or(true));
         window::loom_host_shield(self.0.is_secret.get());

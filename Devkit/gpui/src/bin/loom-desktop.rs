@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use loom_gpui::runtime_render::DesktopMeasurer;
 use loom_gpui::program::{self, Anchor, Call, Document, FunctionKind, Glass, Input, MenuAnswer, MenuPage, MenuRow, MenuRows, Mouse, Note, OwnModels, Page, PictureSource, Place, Program};
 use loom_tools::{
     Record, Value,
@@ -12,6 +13,7 @@ use loom_tools::{
     protocol::Fields,
     runner::{
         answers::{self, Cursors, Reply},
+        elements::Reader,
         live::{Live, Palette},
         menus::{self, Menu},
         nearby,
@@ -20,11 +22,12 @@ use loom_tools::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
+    sync::Mutex,
 };
 
 const MOST_STEPS: usize = 1 << 16;
@@ -307,6 +310,12 @@ impl Program for Desktop {
         }
     }
 
+    fn drawn(&mut self, page: &Page) {
+        if self.talk.is_verbose {
+            page.read(|page| page.layout.theme.missing_colors().for_each(|name| missing("color", name)));
+        }
+    }
+
     fn event(&mut self, _: &Page, name: &str, args: &[Input<'_>]) {
         let args = args.iter().map(|arg| value(arg).text()).collect::<Vec<_>>();
         self.talk.note(format!("event {name}({})", args.join(", ")));
@@ -361,7 +370,14 @@ struct Hands {
     played: Option<f64>,
     element: Option<String>,
     shown: Option<Result<[f64; 4], String>>,
+    elements: Reader,
+    measurer: Option<DesktopMeasurer>,
+    tree: Option<String>,
     talk: Rc<Talk>,
+}
+
+fn found<T>(answer: Option<Result<T, String>>) -> Result<T, String> {
+    answer.unwrap_or_else(|| Err("the page is closed".into()))
 }
 
 impl Hands {
@@ -374,7 +390,10 @@ impl Hands {
         match &self.steps[index] {
             Step::Click(at) => page.click(*at, false),
             Step::Menu(at) => page.click(*at, true),
-            Step::Tap(id) => page.tap(id)?,
+            Step::Tap(id) => {
+                let at = found(page.with(|page| self.elements.tap_point(page, id))).map_err(|reason| format!("cannot tap #{id}: {reason}"))?;
+                page.click(at, false);
+            }
             Step::Select { from, to, clicks } => {
                 for (mouse, at) in [(Mouse::Moved, from), (Mouse::Pressed, from), (Mouse::Dragged, to), (Mouse::Released, to)] {
                     page.mouse(mouse, *at, false, *clicks);
@@ -427,7 +446,13 @@ impl Hands {
 
     fn step(&mut self, index: usize, page: &Page) -> bool {
         if index >= self.steps.len() {
-            self.shown = self.element.as_deref().map(|id| page.visible(id));
+            self.shown = self.element.as_deref().map(|id| found(page.with(|page| self.elements.visible(page, id))).map(|frame| [frame.x, frame.y, frame.width, frame.height]));
+            if let Some(measurer) = &mut self.measurer {
+                match found(page.with(|page| self.elements.tree(page, measurer))) {
+                    Ok(tree) => self.tree = Some(tree),
+                    Err(problem) => self.talk.fail(problem),
+                }
+            }
             return index > 0 && index == self.steps.len();
         }
         if let Err(problem) = self.perform(index, page) {
@@ -453,14 +478,19 @@ struct Ready {
 }
 
 fn sounds(options: &Options, file: &Path) -> Result<Option<u64>, String> {
-    if options.shot.is_some() {
-        return Ok(None);
-    }
     if let Some(path) = &options.sounds {
-        return program::open_sounds(path, false, true).map(Some);
+        return program::open_sounds(path, false, options.shot.is_none()).map(Some);
     }
-    let found = nearby(file, "sounds/sounds.json").map(|path| program::open_sounds(&path, true, true));
+    let found = nearby(file, "sounds/sounds.json").map(|path| program::open_sounds(&path, true, options.shot.is_none()));
     Ok(found.and_then(|files| files.map_err(|problem| warn(&problem)).ok()))
+}
+
+fn missing(kind: &str, name: &str) {
+    static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let text = format!("missing {kind}: {name}");
+    if SEEN.lock().is_ok_and(|mut seen| seen.insert(text.clone())) {
+        warn(&text);
+    }
 }
 
 fn load(mut options: Options) -> Result<Ready, String> {
@@ -468,14 +498,15 @@ fn load(mut options: Options) -> Result<Ready, String> {
         options.screen = usual_screen();
     }
     let models = options.models.as_deref().map(read_models).transpose()?.unwrap_or_default();
-    let loaded = options.load()?;
+    let mut loaded = options.load()?;
+    loaded.missing = options.is_verbose.then_some(missing);
     options.is_dark = options.shot.is_none() && program::system().is_dark;
     loaded.warnings.iter().for_each(|problem| warn(problem));
     let sounds = sounds(&options, &loaded.file)?;
     let mut steps = if options.is_fixture { fixture_steps(&loaded.scenario)? } else { Vec::new() };
     steps.append(&mut options.steps);
     let (title, size) = (loaded.title.clone(), loaded.size);
-    let measurer = loom_gpui::runtime_render::DesktopMeasurer::new(options.scale);
+    let measurer = DesktopMeasurer::new(options.scale);
     let mut live = loaded.open(&options, &measurer)?;
     if options.is_fixture {
         live.update.clear();
@@ -536,17 +567,20 @@ fn run(options: Options) -> Result<(), String> {
         }
         return done;
     };
-    let mut hands = Hands { steps, played: None, element: options.element.clone(), shown: None, talk: talk.clone() };
+    let mut hands = Hands { steps, played: None, element: options.element.clone(), shown: None, elements: live.elements, measurer: options.tree.as_ref().map(|_| DesktopMeasurer::new(options.scale)), tree: None, talk: talk.clone() };
     let mut picture = program::picture(document, size, options.scale as f32, desktop, |index, page| hands.step(index as usize, page))?;
     if let Some(problem) = talk.problem.take() {
         return Err(problem);
+    }
+    if let (Some(file), Some(tree)) = (&options.tree, hands.tree.take()) {
+        std::fs::write(file, tree).map_err(|error| format!("{}: {error}", file.display()))?;
     }
     if let (Some(id), Some(shown)) = (&options.element, hands.shown.take()) {
         let problem = |reason: &str| format!("cannot save a picture of #{id}: {reason}");
         let [x, y, width, height] = cut(shown.map_err(|reason| problem(&reason))?, options.scale, picture.dimensions()).ok_or_else(|| problem("it has no visible pixels"))?;
         picture = image::imageops::crop_imm(&picture, x, y, width, height).to_image();
     }
-    picture.save_with_format(shot, image::ImageFormat::Png).map_err(|error| format!("{}: {error}", shot.display()))
+    picture.save(shot).map_err(|error| format!("{}: {error}", shot.display()))
 }
 
 fn main() -> ExitCode {

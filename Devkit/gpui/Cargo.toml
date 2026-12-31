@@ -24,6 +24,10 @@ required-features = ["capture", "desktop-tools"]
 name = "screen_check"
 required-features = ["desktop-tools"]
 
+[[test]]
+name = "desktop_program"
+required-features = ["capture", "desktop-tools"]
+
 [dependencies]
 loom-bridge = { path = "../../rust/bridge", optional = true, features = ["page-tests"] }
 loom-strings = { path = "../../rust/strings", optional = true }

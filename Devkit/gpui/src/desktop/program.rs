@@ -22,13 +22,14 @@ use std::{
 const ROUNDS: usize = 8;
 const MOST_CALLS: usize = 4096;
 const SHORTEST: f64 = 0.001;
+const TOGGLED: u32 = 2;
 
 pub struct Document<'a> {
     pub bytes: &'a [u8],
     pub trust: Trust,
     pub is_dark: bool,
     pub is_right_to_left: bool,
-    pub background: &'a str,
+    pub background: Option<&'a str>,
     pub glass: Option<Glass>,
     pub state: &'a [(&'a str, Input<'a>)],
     pub functions: &'a [NamedBinding<'a, 'static>],
@@ -94,7 +95,7 @@ struct Timer {
 struct Running {
     id: u64,
     slots: Vec<String>,
-    background: String,
+    background: Option<String>,
     glass: Option<Glass>,
     view: Cell<View>,
     ahead: Cell<f64>,
@@ -163,7 +164,7 @@ impl Page {
         let page = Self(Rc::new(Running {
             id,
             slots,
-            background: background.to_owned(),
+            background: background.map(str::to_owned),
             glass,
             view: Cell::new(view),
             ahead: Cell::new(0.),
@@ -233,11 +234,34 @@ impl Page {
             let Some(call) = next else { break };
             let mut program = self.0.program.borrow_mut();
             call.with(|args| match call.kind {
+                CallKind::Event if self.takes(&call.name, args) => (),
                 CallKind::Event => program.event(self, &call.name, args),
                 kind => program.call(self, Call(kind), &call.name, args),
             });
         }
         self.0.is_told.set(false);
+    }
+
+    fn takes(&self, event: &str, args: &[Input<'_>]) -> bool {
+        if self.read(|page| page.session.trust()) != Some(Trust::App) {
+            return false;
+        }
+        match (event, args) {
+            ("fullScreen", [] | [Input::Bool(_), ..]) => {
+                let wanted = if let [Input::Bool(wanted), ..] = args { u32::from(*wanted) } else { TOGGLED };
+                if !self.0.view.get().is_capturing {
+                    super::place::loom_host_full_screen(wanted);
+                }
+                true
+            }
+            ("dragFiles", args) => {
+                let paths = args.iter().flat_map(|arg| if let Input::List(paths) = arg { paths } else { std::slice::from_ref(arg) });
+                let paths = paths.filter_map(|path| if let Input::Text(path) = path { Some(*path) } else { None });
+                let files = paths.filter(|path| std::path::Path::new(path).exists()).filter_map(field::sanitized_c_box);
+                files.fold(false, |is_dragged, file| super::drag_out::loom_host_drag_file(file.as_ref()) || is_dragged)
+            }
+            _ => false,
+        }
     }
 
     pub fn answer(&self, call: Call, value: Result<Input<'_>, Input<'_>>) -> bool {
@@ -359,7 +383,15 @@ impl Page {
     }
 
     fn background(&self) -> Option<[f64; 4]> {
-        self.read(|page| page.layout.theme.token(&self.0.background))
+        self.read(|page| {
+            let theme = &page.layout.theme;
+            let chosen = self.0.background.as_deref().or_else(|| page.session.meta_text("background"));
+            let color = chosen.filter(|&name| name != "clear").and_then(|name| theme.resolve_color(name));
+            let base = theme.token("background");
+            let [red, green, blue, opacity] = color.unwrap_or(base);
+            let over = |part: f64, under: f64| under + (part - under) * opacity;
+            [over(red, base[0]), over(green, base[1]), over(blue, base[2]), base[3]]
+        })
     }
 
     fn frame(&self, size: [f32; 2], scale: f32, time: f64) {

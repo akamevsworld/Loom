@@ -380,6 +380,7 @@ fn run(options: Options) -> Result<(), String> {
         pictures: live.pictures,
         models,
         sounds,
+        fonts: live.fonts,
     };
     let desktop = Desktop { talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone() };
     let Some(shot) = &options.shot else {

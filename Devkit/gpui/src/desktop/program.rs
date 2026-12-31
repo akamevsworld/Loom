@@ -10,7 +10,7 @@ use super::{field, media::named_pictures::set_own, pinch, stage, window};
 use loom_bridge::{CallKind, Opening, PageCall, View, commands::{self, typing}, Sign};
 pub use super::place::LoomWindowPlace as Place;
 pub use loom_bridge::{open_sounds, Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
-pub use loom_render::text::{NamedPicture, PictureSource};
+pub use loom_render::text::{NamedPicture, PictureSource, TextStyles};
 pub use super::spelling::spell;
 pub use stage::runtime_render::OwnModels;
 use std::{
@@ -36,6 +36,7 @@ pub struct Document<'a> {
     pub pictures: PictureSource,
     pub models: OwnModels,
     pub sounds: Option<u64>,
+    pub fonts: Option<TextStyles>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,7 +147,7 @@ pub struct Page(Rc<Running>);
 
 impl Page {
     fn start(document: Document<'_>, size: [f32; 2], scale: f32, is_capturing: bool, program: Box<dyn Program>) -> Result<Self, String> {
-        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds } = document;
+        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds, fonts } = document;
         super::text::ensure_system();
         stage::runtime_render::answer_pages();
         set_own(Some(pictures));
@@ -156,7 +157,9 @@ impl Page {
             size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_right_to_left, is_capturing,
             is_active: true, is_key: true, reduces_transparency, blurs,
         };
-        let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view, sounds: (!is_capturing).then_some(sounds) })?;
+        let fonts = fonts.map(|fonts| stage::runtime_render::page_styles(&fonts)).unwrap_or_default();
+        let sounds = (!is_capturing).then_some(sounds);
+        let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view, sounds, fonts: &fonts })?;
         let page = Self(Rc::new(Running {
             id,
             slots,

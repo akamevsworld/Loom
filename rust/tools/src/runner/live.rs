@@ -44,7 +44,8 @@ impl Loaded {
         let called = Called::new(page, scenario, &mut values, true, false);
         let inputs = lasting_inputs(&values)?;
         let functions = page.host_functions.as_ref();
-        let mocks = Mocks::new(called.scripts(inputs), None, host.text_queries(), host.image_dimensions(), is_dark, functions);
+        let scripts = called.scripts(inputs).filter(|(name, _)| !name.starts_with("audio.") || scenario.libraries.contains_key(*name));
+        let mocks = Mocks::new(scripts, None, host.text_queries(), host.image_dimensions(), is_dark, functions).live();
         let strings = scenario.strings.iter().filter_map(|(key, text)| Some((key.as_str(), text.as_str()?)));
         let strings = strings.collect::<Vec<_>>();
         let counted = Arc::new(strings.iter().map(|&(key, text)| (key.into(), text.into())).collect());

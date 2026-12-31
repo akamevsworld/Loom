@@ -6,7 +6,7 @@ use super::{
     module_overrides::Compiler,
 };
 use loom_compiler::{Document, Options, Prelude, Trust, libraries::Libraries};
-use super::checks::{LibraryCheck, ScreenContract, Sensitivity};
+use super::checks::{LibraryCheck, ScreenContract, Sensitivity, sensitive_functions};
 use std::collections::BTreeMap;
 
 /// `LoomCompilation.document` over `loom_compiler::compile`, with the standard libraries.
@@ -14,6 +14,19 @@ pub struct LoomCompiler {
     pub libraries: Libraries,
     /// The functions a screen change may not call (the compiler keeps no such mark).
     pub sensitive: BTreeMap<String, Sensitivity>,
+}
+
+impl LoomCompiler {
+    pub fn refusing_sensitive(mut libraries: Libraries) -> Self {
+        let sensitive = sensitive_functions(&libraries);
+        for mut library in libraries.all().cloned().collect::<Vec<_>>() {
+            for function in &mut library.functions {
+                function.refusal = sensitive.get(&function.name).map(|kind| kind.refusal(&function.name));
+            }
+            libraries.declare(library);
+        }
+        Self { libraries, sensitive }
+    }
 }
 
 impl Default for LoomCompiler {

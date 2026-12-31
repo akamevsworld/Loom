@@ -179,6 +179,46 @@ mod tests {
     }
 
     #[test]
+    fn a_change_calls_the_app_but_nothing_sensitive() {
+        let folder = std::env::temp_dir().join(format!("loom-sensitive-{}", std::process::id()));
+        let write = |name: &str, text: &str| {
+            let file = folder.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write("app/prelude.loom", "let pageInset = 20\ncomponent Title(text) { Text(text).font(size: 14) }");
+        write("app/TelegramLibraries.json", r#"[{"name":"card","summary":"","functions":[{"name":"open","summary":"","kind":"action","access":"app"},
+            {"name":"send","summary":"","kind":"action","access":"app","sensitive":"money"}]},
+            {"name":"auth","summary":"","sensitive":"signIn","functions":[{"name":"leave","summary":"","kind":"action","access":"app"}]}]"#);
+        write("card.loom", "import card\nimport auth\nTitle(text: \"own\").onTap { card.open() }");
+        write("mine/card.loom", "import card\nText(\"mine\").onTap { card.open() }");
+        let load = || {
+            let of = |name: &str| folder.join(name).display().to_string();
+            let args = [of("card.loom"), "--prelude".into(), of("app/prelude.loom"), "--overrides".into(), of("mine")];
+            let loaded = Options::parse(&args).unwrap().load().unwrap();
+            (loaded.document.encoded().unwrap(), loaded.warnings)
+        };
+        let (mine, warnings) = load();
+        assert_eq!(warnings, [""; 0]);
+        fs::remove_file(folder.join("mine/card.loom")).unwrap();
+        let (own, _) = load();
+        assert_ne!(own, mine);
+        let money = "card.send moves money (payments, Stars, TON or gifts), so a screen change can't use it";
+        let leaves = "auth.leave signs in or out, so a screen change can't use it";
+        for (library, call, reason) in [("card", "card.send()", money), ("auth", "auth.leave()", leaves)] {
+            write("mine/card.loom", &format!("import {library}\nText(\"mine\").onTap {{ {call} }}"));
+            assert_eq!(load(), (own.clone(), vec![format!("card: card.loom is not used: 2:22: {reason}")]));
+            fs::remove_file(folder.join("mine/card.loom")).unwrap();
+            write("mine/components.loom", &format!("import {library}\ncomponent Title(text) {{ Text(text).onTap {{ {call} }} }}"));
+            let (kept, warnings) = load();
+            assert_eq!(kept, own);
+            assert!(matches!(&warnings[..], [one] if one.starts_with("card: components.loom is not used: ") && one.ends_with(reason)), "{warnings:?}");
+            fs::remove_file(folder.join("mine/components.loom")).unwrap();
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_fixture_plays_the_actions_of_its_scenario() {
         let scenario = |actions: &str| Scenario {
             actions: crate::json::parse(actions).unwrap().as_list().unwrap().to_vec(),

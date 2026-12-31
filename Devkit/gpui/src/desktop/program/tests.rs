@@ -57,7 +57,7 @@ fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) -> bool) -> (
     let function = |name, kind| NamedBinding { name, kind, access: Trust::App, min_arguments: 0, max_arguments: 1, replies: &[] };
     let functions = [function("app.fetch", FunctionKind::Async), function("app.room", FunctionKind::Source), function("app.save", FunctionKind::Action)];
     let environment = Environment::new(&[], &[]).unwrap();
-    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: "background", glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None };
+    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: None, glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None, fonts: None };
     let heard = Heard::default();
     let picture = picture(document, size, 1., Told(heard.clone()), step).unwrap();
     std::fs::remove_file(square).unwrap();
@@ -254,4 +254,71 @@ fn a_picture_leaves_out_a_page_that_holds_a_secret() {
     assert_eq!(colors(&[&secret]), 1);
     assert_eq!(colors(&[&secret, &letter, &name]), 1);
     assert!(colors(&[&secret, &name]) > 1);
+}
+
+#[test]
+fn letters_without_a_field_are_not_keys_of_the_page_and_held_keys_are_named_as_documented() {
+    let source = r#"
+        on key(name, modifiers) { emit("key", name, modifiers) }
+        Rect().fill(.blue).frame(width: 40, height: 40)
+    "#;
+    let (heard, _) = film(source, [40., 40.], |index, page| {
+        if index == 0 {
+            ["a", "7", "enter", "ctrl-k", "ctrl-shift-left", "alt-down"].into_iter().for_each(|key| press(page, key));
+        }
+        index == 0
+    });
+    let known = [r#"key Text("return") List([])"#, r#"key Text("k") List([Text("ctrl")])"#, r#"key Text("left") List([Text("shift"), Text("ctrl")])"#, r#"key Text("down") List([Text("option")])"#];
+    assert_eq!(heard, known);
+}
+
+#[test]
+fn the_background_is_a_color_of_the_program_or_of_the_page() {
+    let corner = |source: &str| film(source, [20., 20.], |_, _| false).1.get_pixel(1, 1).0;
+    let page = |color: &str| format!("meta background = \"{color}\"\nRect().fill(.clear).frame(width: 4, height: 4)");
+    let usual = corner("Rect().fill(.clear).frame(width: 4, height: 4)");
+    assert_eq!(corner(&page("#ff8800")), [255, 136, 0, 255]);
+    assert_eq!([corner(&page("clear")), corner(&page("nothing like it")), corner(&page("background"))], [usual; 3]);
+    assert_ne!(corner(&page("accent")), usual);
+    let halves = corner(&page("#ff8800@0.5"));
+    assert!((0..3).all(|part| (f64::from(halves[part]) - (f64::from(usual[part]) + f64::from([255, 136, 0][part])) / 2.).abs() <= 1.), "{halves:?} {usual:?}");
+}
+
+#[test]
+fn return_that_nothing_takes_goes_to_the_handler_the_page_names() {
+    let source = r#"
+        meta returnKey = "submit"
+        state text = ""
+        on submit() { emit("submitted", text) }
+        TextField("Name", text: $text).frame(width: 200, height: 40)
+    "#;
+    let (heard, _) = film(source, [200., 80.], |index, page| {
+        match index {
+            0 => press(page, "enter"),
+            1 => click(page, 20., 20.),
+            2 => ["h", "enter"].into_iter().for_each(|key| press(page, key)),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(heard, [r#"submitted Text("")"#, r#"submitted Text("h")"#]);
+}
+
+#[test]
+fn a_page_that_declines_focus_keeps_the_keys_to_itself() {
+    let source = r#"
+        meta acceptsFocus = false
+        state text = ""
+        on key(name) { emit("key", name) }
+        TextField("Name", text: $text).frame(width: 200, height: 40).onChange { emit("typed", newValue) }
+    "#;
+    let (heard, _) = film(source, [200., 80.], |index, page| {
+        match index {
+            0 => click(page, 20., 20.),
+            1 => ["h", "enter"].into_iter().for_each(|key| press(page, key)),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(heard, [r#"key Text("return")"#]);
 }

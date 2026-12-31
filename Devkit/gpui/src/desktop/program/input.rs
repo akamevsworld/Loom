@@ -11,8 +11,11 @@ pub(super) const SHIFT: u32 = 1;
 pub(super) const CONTROL: u32 = 2;
 const OPTION: u32 = 4;
 pub(super) const COMMAND: u32 = 16;
-const MODIFIERS: [(u32, u32, &str); 4] =
-    [(SHIFT, 1 << 17, "shift"), (CONTROL, 1 << 18, "control"), (OPTION, 1 << 19, "option"), (COMMAND, 1 << 20, "command")];
+const PLATFORM: u32 = 8;
+const MODIFIERS: [(u32, u32); 4] = [(SHIFT, 1 << 17), (CONTROL, 1 << 18), (OPTION, 1 << 19), (COMMAND, 1 << 20)];
+const NAMES: [(u32, &str); 4] = [(SHIFT, "shift"), (PLATFORM, "cmd"), (OPTION, "option"), (CONTROL, "ctrl")];
+
+const LISTED: [&str; 8] = ["left", "right", "up", "down", "home", "end", "escape", "space"];
 
 const PHASE_NONE: i64 = 0;
 const PHASE_CHANGED: i64 = 4;
@@ -20,6 +23,7 @@ const PHASE_ENDED: i64 = 8;
 
 const CONSUMED: u8 = 1;
 const COPIED: u8 = 2;
+const RETURNED: u8 = 16;
 
 pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
@@ -105,8 +109,13 @@ impl Hands {
 }
 
 pub(super) fn flags(modifiers: u32) -> i64 {
-    let named = MODIFIERS.iter().filter(|(mask, ..)| modifiers & mask != 0);
-    named.fold(i64::from(modifiers & 0x1f), |flags, (_, flag, _)| flags | i64::from(*flag))
+    let named = MODIFIERS.iter().filter(|(mask, _)| modifiers & mask != 0);
+    named.fold(i64::from(modifiers & 0x1f), |flags, (_, flag)| flags | i64::from(*flag))
+}
+
+fn is_shortcut(name: &str, modifiers: u32) -> bool {
+    let is_held = modifiers & (CONTROL | OPTION | PLATFORM | COMMAND) == CONTROL | COMMAND;
+    is_held && matches!(name.as_bytes(), [letter] if letter.is_ascii_alphanumeric())
 }
 
 pub(super) fn documented(name: &str) -> &str {
@@ -149,6 +158,9 @@ impl Page {
         let Some(reply) = self.give([0.; 2], 0, Some(editor), &[Input::List(event)]) else { return false };
         if reply[4] & COPIED != 0 && let Some(text) = Reader(&reply[5..]).text() {
             self.copy(&text);
+        }
+        if reply[4] & RETURNED != 0 {
+            self.take_return();
         }
         self.publish();
         reply[4] & CONSUMED != 0
@@ -354,6 +366,7 @@ impl Page {
                 hands.is_pressed.set(true);
                 self.touch(at, modifiers, &[Input::Int(control::PRESS), x, y, Input::Int(clicks.into())]);
                 match self.closed_search(at) {
+                    _ if self.read(|page| page.session.declines_focus()) == Some(true) => (),
                     Some(field) => self.type_row(&[Input::Int(typing::FOCUS), Input::Int(field as i64), Input::Int(0)]),
                     None => self.focus(Input::Null, at, clicks, is_shifted),
                 }
@@ -375,23 +388,41 @@ impl Page {
         }
     }
 
-    fn play_key(&self, name: &str, modifiers: u32) -> bool {
-        let answer = self.ask(&[Input::Text("gameKey"), Input::Text(documented(name)), Input::Int(modifiers.into())]);
-        answer.is_some_and(|answer| Reader(&answer).flag() == Some(true))
+    fn play_key(&self, name: &str, modifiers: u32) -> Option<bool> {
+        let name = Input::Text(name);
+        let answer = self.ask(&[Input::Text("gameKey"), name, Input::Int(modifiers.into())])?;
+        let mut answer = Reader(&answer);
+        let is_taken = answer.flag()?;
+        if is_taken {
+            self.changed();
+        }
+        if answer.flag() != Some(true) {
+            return Some(is_taken);
+        }
+        if self.hand_over(&[name, Input::Bool(true)]) || is_taken {
+            return Some(true);
+        }
+        self.ask(&[Input::Text("gameKey"), name, Input::Bool(false)]);
+        Some(false)
     }
 
     fn offer(&self, name: &str, modifiers: u32) -> bool {
-        if self.play_key(name, modifiers) {
-            return true;
-        }
+        let name = documented(name);
+        self.play_key(name, modifiers).unwrap_or_else(|| self.route(name, modifiers))
+    }
+
+    fn route(&self, name: &str, modifiers: u32) -> bool {
+        let held = NAMES.iter().filter(|(mask, _)| modifiers & mask != 0).map(|(_, name)| Input::Text(name));
+        let held = held.collect::<Vec<_>>();
+        self.hand_over(&[Input::Text(name), Input::List(&held), Input::Bool(modifiers & HELD != 0)])
+    }
+
+    fn hand_over(&self, args: &[Input<'_>]) -> bool {
         if self.read(|page| page.session.has_handler("key")) != Some(true) {
             return false;
         }
-        let held = MODIFIERS.iter().filter(|(mask, ..)| modifiers & mask != 0).map(|(.., name)| Input::Text(name));
-        let held = held.collect::<Vec<_>>();
         let earlier = self.0.calls.borrow().len();
-        let args = [Input::Text(documented(name)), Input::List(&held), Input::Bool(modifiers & HELD != 0)];
-        let is_done = self.send(&[Input::Int(commands::HANDLE), Input::Text("key"), Input::List(&args)]);
+        let is_done = self.send(&[Input::Int(commands::HANDLE), Input::Text("key"), Input::List(args)]);
         let is_passed = {
             let mut calls = self.0.calls.borrow_mut();
             let passed = (earlier..calls.len()).find(|&at| calls[at].name == "ui.pass");
@@ -406,13 +437,16 @@ impl Page {
             return self.press_menu_key(name);
         }
         let letter = if name.len() == 1 { Input::Text(name) } else { Input::Null };
-        let keys = MODIFIERS.iter().filter(|(mask, ..)| modifiers & mask != 0).fold(0, |keys, (_, flag, _)| keys | i64::from(*flag));
+        let keys = MODIFIERS.iter().filter(|(mask, _)| modifiers & mask != 0).fold(0, |keys, (_, flag)| keys | i64::from(*flag));
         let editor = self.0.hands.editor.get();
         if name == "menu" {
             return self.open_menu_at_caret();
         }
         if editor.is_none() && name == "c" && modifiers & (CONTROL | COMMAND) != 0 && let Some(text) = loom_bridge::selected_text(self.0.id) {
             return self.copy(&text);
+        }
+        if is_shortcut(name, modifiers) && !(editor.is_some() && matches!(name, "a" | "c" | "x" | "z")) && self.route(name, modifiers) {
+            return;
         }
         if editor.is_some_and(|editor| name != "tab" || editor.typing == Typing::Code)
             && (self.edit(&[Input::Int(typing::KEY), Input::Text(name), letter, Input::Int(keys)]) || name != "tab")
@@ -430,7 +464,10 @@ impl Page {
         }
         let press = [Input::Int(control::KEY), Input::Text(name), Input::Bool(modifiers & HELD != 0)];
         let is_taken = self.ask(&[Input::Text("focusRoute"), Input::Null, Input::Text(name)]).is_some_and(|answer| answer.first() == Some(&1));
-        if !is_taken && self.offer(name, modifiers) {
+        if !is_taken && (documented(name) != name || LISTED.contains(&name)) && self.offer(name, modifiers) {
+            return;
+        }
+        if name == "enter" && !is_taken && self.take_return() {
             return;
         }
         if name == "escape" && !is_taken {
@@ -439,6 +476,11 @@ impl Page {
             self.touch([0.; 2], modifiers, &press);
         }
         self.publish();
+    }
+
+    fn take_return(&self) -> bool {
+        let handler = self.read(|page| page.session.meta_text("returnKey").map(str::to_owned)).flatten();
+        handler.is_some_and(|handler| self.handle(&handler, &[]))
     }
 
     fn has_pass(&self) -> bool {
@@ -456,8 +498,7 @@ impl Page {
         if self.0.hands.editor.get().is_none() {
             if edit.kind == 0 || edit.kind == REPEATED_TEXT {
                 let repeats = if edit.kind == 0 { 0 } else { HELD };
-                let is_upper = edit.text.chars().all(char::is_uppercase);
-                self.offer(&edit.text.to_lowercase(), repeats | u32::from(is_upper));
+                self.play_key(&edit.text.to_lowercase(), repeats);
             }
             return;
         }

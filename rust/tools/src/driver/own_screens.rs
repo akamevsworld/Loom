@@ -7,7 +7,7 @@ impl Loaded {
     pub(super) fn take_changes(&mut self, folder: &Path, source: &str, libraries: &Libraries) {
         let id = self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let prelude = self.setup.prelude.as_ref().map(|(_, text)| text.as_str());
-        let compiler = LoomCompiler { libraries: libraries.clone(), ..LoomCompiler::default() };
+        let compiler = LoomCompiler::refusing_sensitive(libraries.clone());
         let mut resolver = ScreenResolver::new(Some(folder.to_owned()), prelude, None, false, compiler);
         resolver.grants_app_access = true;
         let (own, file) = (id.clone(), self.file.clone());

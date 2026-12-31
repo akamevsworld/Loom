@@ -1,3 +1,4 @@
+pub mod options;
 mod prelude;
 
 use crate::{arguments::Arguments, check_command, runner::Fonts};

@@ -24,6 +24,7 @@ pub struct Loaded {
     pub title: String,
     pub size: [f64; 2],
     pub warnings: Vec<String>,
+    pub missing: Option<fn(&str, &str)>,
 }
 
 impl Options {
@@ -51,7 +52,7 @@ impl Options {
         let title = self.title.clone().or(own_title).unwrap_or_else(stem);
         let size = self.size.unwrap_or_else(|| self.usual_size(&scenario, &document));
         let libraries = self.overrides.is_some().then(|| libraries.into_owned());
-        let mut loaded = Loaded { file, setup, scenario, document, title, size, warnings: Vec::new() };
+        let mut loaded = Loaded { file, setup, scenario, document, title, size, warnings: Vec::new(), missing: None };
         if let Some((folder, libraries)) = self.overrides.as_ref().zip(libraries) {
             loaded.take_changes(folder, &source, &libraries);
         }

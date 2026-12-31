@@ -86,9 +86,13 @@ fn color(name: &str) -> Option<String> {
 }
 
 fn themed(name: &str) -> Option<Icon> {
-    let mut parts = name.split(':').filter(|part| !part.is_empty());
-    let file = parts.next().filter(|kind| *kind == "theme").and_then(|_| parts.next())?;
-    let tint = parts.next().map(|tint| parts.next().map_or_else(|| tint.to_owned(), |alpha| format!("{tint}@{alpha}")));
+    let parts = name.split(':').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let (file, tint) = match parts[..] {
+        ["symbol", symbol, _, tint, ..] => (format!("symbol.{symbol}"), Some(if tint == "gray" { "secondary" } else { tint }.to_owned())),
+        ["theme", file, tint, alpha, ..] => (file.to_owned(), Some(format!("{tint}@{alpha}"))),
+        ["theme", file, ref tint @ ..] => (file.to_owned(), tint.first().map(|tint| tint.to_string())),
+        _ => return None,
+    };
     Some(Icon { file: format!("{file}.svg"), tint: tint.as_deref().and_then(color), ..Icon::default() })
 }
 
@@ -159,7 +163,7 @@ impl Named {
             Some(path) if path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("lvt")) => {
                 Icons::Set(profile::icon_table(path).map_err(|error| format!("{}: {error}", path.display()))?)
             }
-            Some(path) => Icons::Folder(path.canonicalize().map_err(|error| format!("{}: {error}", path.display()))?, index(path)?),
+            Some(path) => Icons::Folder(path.canonicalize().unwrap_or_else(|_| path.to_owned()), index(path)?),
         };
         Ok(named)
     }

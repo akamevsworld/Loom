@@ -1,5 +1,5 @@
 use super::{
-    drive::theme, mocks::Mocks, nearby, prepare, registry, screen_check::Named,
+    drive::theme, elements::Reader, mocks::Mocks, nearby, prepare, registry, screen_check::Named,
     surroundings::{Called, environment}, values::lasting_inputs, viewport::LayoutHost,
 };
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     driver::{loading::Loaded, options::Options},
     files::runtime_trust,
 };
-use loom_runtime::{environment::Environment, host::{NamedBinding, PictureSource, TextStyles}, model::Trust, session::Input};
+use loom_runtime::{display::Theme, environment::Environment, host::{NamedBinding, PictureSource, TextStyles}, model::Trust, session::Input};
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 pub struct Live {
@@ -22,6 +22,7 @@ pub struct Live {
     pub pictures: PictureSource,
     pub fonts: Option<TextStyles>,
     pub scripts: &'static BTreeMap<String, Value>,
+    pub elements: Reader,
 }
 
 fn lasting<T>(value: T) -> &'static T {
@@ -30,12 +31,14 @@ fn lasting<T>(value: T) -> &'static T {
 
 impl Loaded {
     pub fn open(self, options: &Options, host: &dyn LayoutHost) -> Result<Live, String> {
-        let Self { file, setup, mut scenario, document, .. } = self;
+        let Self { file, setup, mut scenario, document, missing, .. } = self;
         let name = options.theme_name(scenario.theme.as_deref());
         let themes = options.theme.clone().or_else(|| nearby(&file, "theme/themes.json"));
         let theme = themes.map_or_else(|| name.to_owned(), |path| format!("{}:{name}", path.display()));
         let (palette, theme) = theme::load(&theme, &mut scenario)?;
         let named = Rc::new(Named::beside(&file, options.media.as_deref(), options.icons.as_deref())?);
+        let fonts = theme.and_then(|theme| theme.fonts);
+        let elements = Reader::new(&document, fonts.as_ref());
         let (env, scenario) = (lasting(setup.env), lasting(scenario));
         let libraries = lasting(registry(&file, env)?);
         let page = lasting(prepare(document, libraries, env, Default::default())?);
@@ -53,6 +56,16 @@ impl Loaded {
         let names = scenario.state.keys().chain(scenario.update.keys()).map(String::as_str);
         let mut state = names.zip(inputs.iter().copied()).collect::<Vec<_>>();
         let update = state.split_off(scenario.state.len());
+        let mut environment = environment(page, &strings, Some(&counted), lasting(mocks), symbols, Some(&palette))?;
+        if let Some(missing) = missing {
+            environment = environment.with_translation_lookup(move |key| {
+                if key.contains('.') {
+                    missing("string", key);
+                }
+                None
+            });
+        }
+        let pictures = named.source()(&Theme::standard(is_dark).with_palette(&palette.into_iter().collect()));
         Ok(Live {
             bytes: &page.bytes,
             trust: runtime_trust(page.trust),
@@ -61,10 +74,17 @@ impl Loaded {
             state,
             update,
             functions: called.bindings(),
-            environment: environment(page, &strings, Some(&counted), lasting(mocks), symbols, Some(&palette))?,
-            pictures: Rc::new(move |name| named.find(name)),
-            fonts: theme.and_then(|theme| theme.fonts),
+            environment,
+            pictures: Rc::new(move |name| {
+                let found = pictures(name);
+                if let (None, Some(missing)) = (&found, missing) {
+                    missing("image", name);
+                }
+                found
+            }),
+            fonts,
             scripts: &scenario.libraries,
+            elements,
         })
     }
 }

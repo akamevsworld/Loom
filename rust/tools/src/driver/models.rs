@@ -61,6 +61,11 @@ mod tests {
         assert_eq!(read(r#"{"hero.glb":"wrong.tgm3"}"#).unwrap_err(), "--models expected a LoomModelPayload for hero.glb");
         assert!(read(r#"{"hero.glb":"absent.tgm3"}"#).unwrap_err().starts_with("--models expected a nonempty file of at most "));
         assert_eq!(read(r#"{"":"hero.tgm3"}"#).unwrap_err(), "--models requires names of 1 to 200 bytes");
+        let long = |length: usize| read(&format!(r#"{{"{}":"hero.tgm3"}}"#, "a".repeat(length)));
+        assert!(long(1).is_ok() && long(200).is_ok());
+        assert_eq!(long(201).unwrap_err(), "--models requires names of 1 to 200 bytes");
+        fs::File::create(folder.join("large.tgm3")).unwrap().set_len((128 << 20) + 1).unwrap();
+        assert!(read(r#"{"hero.glb":"large.tgm3"}"#).unwrap_err().starts_with("--models expected a nonempty file of at most 134217728 bytes at "));
         let many = (0..65).map(|n| format!(r#""{n}":"hero.tgm3""#)).collect::<Vec<_>>().join(",");
         assert_eq!(read(&format!("{{{many}}}")).unwrap_err(), "--models accepts at most 64 models");
         assert!(read("[]").is_err());

@@ -2835,6 +2835,10 @@ impl<'doc> Page<'doc> {
         self.interaction.as_ref().and_then(|state| state.view.inspected_frame_in(instance, container)).ok_or(Error::PageFault)
     }
 
+    pub fn answers(&self, instance: u32) -> bool {
+        self.interaction.as_ref().is_some_and(|state| state.view.answers(instance))
+    }
+
     pub fn resting_frame_in(&mut self, instance: u32, container: Option<u32>) -> Result<Frame> {
         self.sync_controls()?;
         let view = &mut self.interaction.as_mut().ok_or(Error::PageFault)?.view;

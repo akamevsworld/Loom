@@ -1,3 +1,4 @@
+use super::elements::{Elements, NO_TAPS};
 use super::{
     Prepared, answers,
     deliveries::{self, Queue},
@@ -41,7 +42,7 @@ use loom_runtime::{
     layout::tree::Kind as LayoutKind,
     letters::letter_has_one_spelling,
     model::{Frame, SlotId, Trust},
-    session::{EvaluatedProperty, Event, Input, Session},
+    session::{Event, Input, Session},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -222,6 +223,43 @@ fn unanswered(names: &mut Vec<String>, name: &str) {
         .any(|kind| standard_libraries().function_of_kind(name, kind).is_some());
     if !standard && !names.iter().any(|known| known == name) {
         names.push(name.to_owned());
+    }
+}
+
+impl Elements for Screen<'_> {
+    fn runtime(&self) -> &Session<'_> {
+        &self.runtime
+    }
+    fn page(&self) -> &loom_runtime::layout::page::PageLayout {
+        &self.viewport.page
+    }
+    fn size(&self) -> loom_runtime::layout::box_model::Size {
+        self.viewport.size
+    }
+    fn sites(&self) -> &[super::Site] {
+        self.sites
+    }
+    fn styles(&self) -> Option<&TextStyles> {
+        self.styles
+    }
+    fn focused(&self) -> Option<usize> {
+        self.keyboard.as_ref()?.controls.focus.map(|i| i as usize)
+    }
+    fn is_active(&self, index: usize) -> bool {
+        self.active == Some(self.runtime.instances()[index].identity)
+    }
+    fn redactor(&self) -> super::run::Redactor {
+        super::run::Redactor {
+            typed: !self.private_edits.is_empty(),
+            ..super::run::Redactor::from_slots(
+                self.runtime.values(),
+                self.runtime.state(),
+                self.secret_slots().into_iter(),
+            )
+        }
+    }
+    fn lines(&self, index: usize, text: &str, width: f64) -> Option<(f64, usize)> {
+        self.viewport.lines(&self.runtime, index, text, width)
     }
 }
 
@@ -625,30 +663,6 @@ impl Screen<'_> {
         };
         journal.fault(message);
         Ok(())
-    }
-    fn secret_slots(&self) -> BTreeSet<usize> {
-        let mut slots = super::profile::secret_slots(self.doc);
-        slots.extend(&self.private_edits);
-        for i in 0..self.runtime.instances().len() {
-            if self.flag(i, PropKey::Secure)
-                && let Some(slot) = [PropKey::Binding, PropKey::Text]
-                    .iter()
-                    .find_map(|&key| self.prop(i, key)?.binding)
-            {
-                slots.insert(slot.0 as usize);
-            }
-        }
-        slots
-    }
-    pub(super) fn redactor(&self) -> super::run::Redactor {
-        super::run::Redactor {
-            typed: !self.private_edits.is_empty(),
-            ..super::run::Redactor::from_slots(
-                self.runtime.values(),
-                self.runtime.state(),
-                self.secret_slots().into_iter(),
-            )
-        }
     }
     pub(super) fn redacted_state(&self) -> Result<crate::Record, String> {
         let secrets = self.secret_slots();
@@ -1079,12 +1093,6 @@ impl Screen<'_> {
             self.updated()?;
         }
     }
-    pub(super) fn focused(&self) -> Option<usize> {
-        self.keyboard.as_ref()?.controls.focus.map(|i| i as usize)
-    }
-    pub(super) fn is_active(&self, index: usize) -> bool {
-        self.active == Some(self.runtime.instances()[index].identity)
-    }
     fn held_focus(&self) -> Option<(usize, InstanceId)> {
         let index = self.focused()?;
         Some((index, self.runtime.instances().get(index)?.identity))
@@ -1320,7 +1328,7 @@ impl Screen<'_> {
                 Ok(())
             } else {
                 Err(format!(
-                    "cannot tap #{id}: it does not respond to taps; give it .onTap {{ … }}, or tap the Button, Toggle or other control itself{}",
+                    "cannot tap #{id}: {NO_TAPS}{}",
                     self.duplicates(id)
                 ))
             };
@@ -1347,6 +1355,12 @@ impl Screen<'_> {
             .map_err(reason)?;
         page.place_panels(&self.runtime);
         Ok(())
+    }
+    fn secret_slots(&self) -> BTreeSet<usize> {
+        let mut slots = super::profile::secret_slots(self.doc);
+        slots.extend(&self.private_edits);
+        slots.append(&mut self.secure_slots());
+        slots
     }
     pub(super) fn drawn(&mut self) -> Result<Vec<Drawn>, String> {
         self.sync_control_page()?;
@@ -1740,33 +1754,6 @@ impl Screen<'_> {
         })
     }
 
-    pub fn prop(&self, index: usize, key: PropKey) -> Option<&EvaluatedProperty> {
-        super::steps::property(&self.runtime, index, key)
-    }
-    pub fn fonts(&self, index: usize) -> impl Iterator<Item = (PropKey, Value)> + '_ {
-        const KEYS: [PropKey; 8] = [
-            PropKey::Font,
-            PropKey::FontSize,
-            PropKey::FontWeight,
-            PropKey::FontDesign,
-            PropKey::Monospaced,
-            PropKey::FontFeatures,
-            PropKey::LineHeight,
-            PropKey::LineHeightPoints,
-        ];
-        self.runtime.instances()[index]
-            .properties
-            .slice(self.runtime.properties())
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                let key = KEYS.into_iter().find(|k| *k as u16 == p.key)?;
-                Some((key, export(self.runtime.values(), p.value).ok()?))
-            })
-    }
-    pub fn property(&self, index: usize, key: PropKey) -> Option<Value> {
-        export(self.runtime.values(), self.prop(index, key)?.value).ok()
-    }
     pub fn index(&self, id: &str) -> Option<usize> {
         let mut lookup = self.lookup.borrow_mut();
         lookup.update(self);
@@ -1776,16 +1763,6 @@ impl Screen<'_> {
         let mut lookup = self.lookup.borrow_mut();
         lookup.update(self);
         lookup.duplicates(self, id)
-    }
-    pub fn text(&self, index: usize) -> String {
-        self.viewport
-            .page
-            .content(&self.runtime, index as u32)
-            .map(|(text, _)| text)
-            .unwrap_or_default()
-    }
-    pub fn parent(&self, index: usize) -> Option<usize> {
-        self.runtime.instances()[index].parent.map(|i| i as usize)
     }
     pub(super) fn reorder(&self, i: usize) -> Option<(usize, u32)> {
         let (owner, row) = self.rows().reorderable_row(i)?;
@@ -1799,25 +1776,6 @@ impl Screen<'_> {
             return Ok(());
         };
         self.step(&[Event::Move { instance, from, to: index as u32 }])
-    }
-    pub(super) fn control_value(&self, i: usize) -> Value {
-        self.property(i, PropKey::Binding)
-            .or_else(|| self.property(i, PropKey::Value))
-            .unwrap_or_default()
-    }
-    pub fn flag(&self, index: usize, key: PropKey) -> bool {
-        self.prop(index, key)
-            .is_some_and(|p| self.runtime.values().truth(p.value).unwrap_or(false))
-    }
-    pub fn hidden(&self, index: usize) -> bool {
-        self.flag(index, PropKey::Hidden)
-            || self
-                .prop(index, PropKey::Opacity)
-                .and_then(|prop| self.runtime.values().double(prop.value))
-                .is_some_and(|v| v.is_finite() && v <= 0.)
-    }
-    pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
-        std::iter::successors(Some(index), |i| self.parent(*i))
     }
     pub(super) fn transformed_reach(
         &mut self,

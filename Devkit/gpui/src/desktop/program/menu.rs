@@ -115,6 +115,12 @@ impl Page {
         self.menus(|menus| menus.resize(Size { width: width.into(), height: height.into() }));
     }
 
+    pub(super) fn choose_row(&self, row: usize) {
+        let choice = self.menus(|menus| menus.choose(row));
+        self.changed();
+        self.choose(choice.flatten());
+    }
+
     fn choose(&self, choice: Option<EditChoice>) {
         const EDITS: u32 = CONTROL | COMMAND;
         let Some(EditChoice { command, .. }) = choice else { return };

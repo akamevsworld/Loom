@@ -1383,6 +1383,9 @@ impl TextHost for Measurements {
     }
 
     fn link_frames(&mut self, spot: TextSpot, links: &[TextLink], session: &Session<'_>) -> Vec<Option<loom_runtime::model::Frame>> {
+        if let Some(host) = &self.hosted && let Some(spots) = host.own_spots() {
+            return (spots.links)(host, spot, session, links).unwrap_or_else(|| vec![None; links.len()]);
+        }
         let asker = self.hosted.as_ref().map(|host| &host.asker);
         let mut shown = Spoken(false, asker, None, None).hosted_links(session, spot.instance, spot.inner).into_iter().peekable();
         links.iter().map(|link| {
@@ -3361,19 +3364,29 @@ pub(crate) fn accessibility_in(id: u64, reads_sensitive: bool, area: loom_runtim
 fn read_access(id: u64, reads_sensitive: bool, area: loom_runtime::model::Frame, scoped: bool, recited: &[u32]) -> LoomBridgeAnswer {
     reply(id, |guard, _| {
         let live = guard.as_mut()?;
-        let page = &mut live.page;
-        page.ensure_display().ok()?;
-        let asker = live.metrics.hosted.as_ref().map(|host| host.asker);
-        let recited = recital(recited)?;
-        live.recited = recited.map_or_else(Vec::new, |(_, listed)| listed.to_vec());
-        let (nodes, rows) = page.told_nodes(&Spoken(reads_sensitive, asker.as_ref(), recited, None), area, &mut live.metrics, None).ok()??;
-        let snapshot = page.snapshot().ok()?;
-        let reading = (snapshot.revision, snapshot.session.revision(), reads_sensitive);
-        live.told_runs.clear();
-        let bytes = frame::told(&rows, &nodes, snapshot, scoped, &mut live.told_runs)?;
-        live.told = Some(reading);
-        Some(bytes)
+        read_nodes(live, reads_sensitive, area, recited, |rows, nodes, snapshot, runs| frame::told(rows, nodes, snapshot, scoped, runs))
     })
+}
+
+fn read_nodes<T>(
+    live: &mut LivePage,
+    reads_sensitive: bool,
+    area: loom_runtime::model::Frame,
+    recited: &[u32],
+    write: impl FnOnce(&[loom_runtime::access::Told], &[loom_runtime::access::AccessNode], loom_runtime::page::Snapshot<'_, '_>, &mut Vec<(u32, loom_text_tools::FieldTextRuns)>) -> Option<T>,
+) -> Option<T> {
+    let page = &mut live.page;
+    page.ensure_display().ok()?;
+    let asker = live.metrics.hosted.as_ref().map(|host| host.asker);
+    let recited = recital(recited)?;
+    live.recited = recited.map_or_else(Vec::new, |(_, listed)| listed.to_vec());
+    let (nodes, rows) = page.told_nodes(&Spoken(reads_sensitive, asker.as_ref(), recited, None), area, &mut live.metrics, None).ok()??;
+    let snapshot = page.snapshot().ok()?;
+    let reading = (snapshot.revision, snapshot.session.revision(), reads_sensitive);
+    live.told_runs.clear();
+    let written = write(&rows, &nodes, snapshot, &mut live.told_runs)?;
+    live.told = Some(reading);
+    Some(written)
 }
 
 #[cfg(test)]

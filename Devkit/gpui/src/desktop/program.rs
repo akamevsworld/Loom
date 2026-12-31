@@ -1,3 +1,4 @@
+mod access;
 mod drops;
 mod input;
 mod menu;
@@ -108,6 +109,7 @@ struct Running {
     calls: RefCell<VecDeque<PageCall>>,
     program: RefCell<Box<dyn Program>>,
     hands: input::Hands,
+    described: RefCell<access::Described>,
 }
 
 impl Drop for Running {
@@ -156,7 +158,7 @@ impl Page {
         let [reduces_transparency, blurs] = self::glass(glass);
         let view = View {
             size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_right_to_left, is_capturing,
-            is_active: true, is_key: true, reduces_transparency, blurs,
+            is_active: true, is_key: true, reduces_transparency, blurs, is_spoken: false,
         };
         let fonts = fonts.map(|fonts| stage::runtime_render::page_styles(&fonts)).unwrap_or_default();
         let sounds = (!is_capturing).then_some(sounds);
@@ -177,6 +179,7 @@ impl Page {
             calls: RefCell::default(),
             program: RefCell::new(program),
             hands: input::Hands::default(),
+            described: RefCell::default(),
         }));
         page.tick();
         page.command(&[Input::Text("projectChanges"), Input::List(&[])]);
@@ -389,6 +392,7 @@ impl Page {
             let color = chosen.filter(|&name| name != "clear").and_then(|name| theme.resolve_color(name));
             let base = theme.token("background");
             let [red, green, blue, opacity] = color.unwrap_or(base);
+            let opacity = (opacity * 255.).round() / 255.;
             let over = |part: f64, under: f64| under + (part - under) * opacity;
             [over(red, base[0]), over(green, base[1]), over(blue, base[2]), base[3]]
         })
@@ -399,7 +403,7 @@ impl Page {
         let [is_active, is_key] = if view.is_capturing { [true; 2] } else { [window::loom_host_active(), window::is_key_window()] };
         let [reduces_transparency, blurs] = glass(self.0.glass);
         let [width, height] = size.map(f64::from);
-        self.0.view.set(View { size: [width, height], scale: scale.into(), is_active, is_key, reduces_transparency, blurs, ..view });
+        self.0.view.set(View { size: [width, height], scale: scale.into(), is_active, is_key, reduces_transparency, blurs, is_spoken: view.is_spoken || super::access::loom_access_active(), ..view });
         self.resize_menu(size);
         let now = if view.is_capturing { 0. } else { time } + self.0.ahead.get();
         self.run_timers(now);
@@ -419,7 +423,7 @@ impl Page {
         window::loom_host_page_place(
             self.0.id, size[0], size[1], scale, 0., 0., 1., 1., false, background, c"".into(), 0., 0., 0, 0, 0, None,
         );
-        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline().min(self.hold()), f64::min);
+        let soonest = self.0.timers.borrow().iter().map(|timer| timer.at).fold(self.deadline().min(self.hold()).min(self.describe()), f64::min);
         if !view.is_capturing {
             window::loom_host_wake((soonest - now).max(0.));
         }

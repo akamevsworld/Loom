@@ -5,8 +5,10 @@ use super::{
     *,
 };
 use loom_runtime::{
+    access::{Role, Told},
     binary::{DecodeProfile, StateSlot, read_state_table},
     display::HostWallpaper,
+    controls::field_speech::FieldSpeech,
     environment::Environment,
     layout::{page::ImageItem, request::ScrollRequest},
     page::LoopPause,
@@ -58,11 +60,13 @@ pub struct View {
     pub is_key: bool,
     pub reduces_transparency: bool,
     pub blurs: bool,
+    pub is_spoken: bool,
 }
 
 impl View {
     pub fn with<T>(&self, work: impl FnOnce(Input<'_>) -> T) -> T {
         const RIGHT_TO_LEFT: i64 = 2;
+        const SPOKEN: i64 = 8;
         const LOOKS_AHEAD: i64 = 16;
         const REDUCES_TRANSPARENCY: i64 = 32;
         const NOT_KEY: i64 = 64;
@@ -75,6 +79,7 @@ impl View {
         let told = [
             (self.is_dark, 1),
             (self.is_right_to_left, RIGHT_TO_LEFT),
+            (self.is_spoken, SPOKEN),
             (self.is_capturing, CAPTURES),
             (self.is_active, APP_ACTIVE),
             (!self.is_key, NOT_KEY),
@@ -289,6 +294,37 @@ fn with_live<T>(id: u64, work: impl FnOnce(&mut LivePage) -> Option<T>) -> Optio
 
 pub fn with_page<T>(id: u64, work: impl FnOnce(&mut Page<'static>) -> T) -> Option<T> {
     with_live(id, |live| Some(work(&mut live.page)))
+}
+
+pub struct SpokenItem {
+    pub identity: u64,
+    pub told: Told,
+    pub text: Option<FieldSpeech>,
+}
+
+pub fn spoken_items(id: u64, reads_sensitive: bool, area: loom_runtime::model::Frame) -> Option<(u64, Vec<SpokenItem>)> {
+    with_live(id, |live| {
+        read_nodes(live, reads_sensitive, area, &[], |rows, nodes, snapshot, runs| {
+            let mut fields = nodes.iter().filter(|node| node.role == Role::TextField);
+            let items = rows.iter().map(|told| {
+                let text = if frame::offers_text(told, snapshot.session) {
+                    let speech = interaction::field_speech(&snapshot, fields.find(|node| node.instance == told.instance)?)?;
+                    runs.push((told.instance, speech.runs.clone()));
+                    Some(speech)
+                } else {
+                    None
+                };
+                let identity = snapshot.session.instances().get(told.instance as usize)?.identity.0;
+                Some(SpokenItem { identity, told: told.clone(), text })
+            });
+            Some((snapshot.revision, items.collect::<Option<_>>()?))
+        })
+    })
+}
+
+pub fn act_on_spoken(id: u64, revision: u64, part: u32, request: &[Input<'_>]) -> bool {
+    const TOLD: u32 = 14;
+    told(interaction::act_on_page(id, revision, part, TOLD, Some(Asked::Tree(Input::List(request))))).is_some()
 }
 
 pub fn selected_text(id: u64) -> Option<String> {

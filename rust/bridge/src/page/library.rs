@@ -6,6 +6,8 @@ use super::{
 };
 use loom_render::page_font::{self, PageFont};
 use loom_runtime::{
+    access::TextLink,
+    model::Frame,
     environment::{Answer, FactHost, FormatBatch, Query, asks_letters},
     host::{LibraryCall, LibraryHost, TextQueries},
     layout::{box_model::Size, engine::TextAnswer, page::{ShownText, TextItem, TextPress, TextSpot}},
@@ -235,6 +237,7 @@ pub fn set_page_texts(texts: PageTexts, titles: PageTitles) {
 pub struct PageSpots {
     pub shown: fn(&super::Hosted, TextSpot, &Session<'_>) -> Option<ShownText>,
     pub press: fn(&super::Hosted, TextSpot, &Session<'_>) -> Option<TextPress>,
+    pub links: fn(&super::Hosted, TextSpot, &Session<'_>, &[TextLink]) -> Option<Vec<Option<Frame>>>,
     pub field: fn(TextItem<'_>, f64, &Session<'_>, &[EvaluatedProperty]) -> Option<TextAnswer>,
     pub field_baseline: fn(&Session<'_>, u32, f64) -> Option<f64>,
 }

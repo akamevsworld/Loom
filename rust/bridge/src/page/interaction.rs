@@ -1263,7 +1263,7 @@ pub(super) fn receive(id: u64, asked: Asked<'_>) -> super::LoomBridgeAnswer {
     })
 }
 
-fn field_speech(snapshot: &loom_runtime::page::Snapshot<'_, '_>, node: &loom_runtime::access::AccessNode) -> Option<loom_runtime::controls::field_speech::FieldSpeech> {
+pub(super) fn field_speech(snapshot: &loom_runtime::page::Snapshot<'_, '_>, node: &loom_runtime::access::AccessNode) -> Option<loom_runtime::controls::field_speech::FieldSpeech> {
     use loom_runtime::controls::field_speech::FieldSpeech;
     let field = loom_runtime::access::spoken_field(snapshot.session, snapshot.layout, node).ok()??;
     let identity = snapshot.session.instances().get(node.instance as usize)?.identity;
@@ -1545,6 +1545,10 @@ pub(crate) fn accessibility_action(
     action: u32,
     data: Option<&[u8]>,
 ) -> super::LoomBridgeAnswer {
+    act_on_page(id, revision, row, action, data.map(Asked::Packet))
+}
+
+pub(super) fn act_on_page(id: u64, revision: u64, row: u32, action: u32, data: Option<Asked<'_>>) -> super::LoomBridgeAnswer {
     use loom_runtime::page::AccessAction;
     super::reply(id, |guard, reason| {
         let live = guard.as_mut()?;
@@ -1555,7 +1559,7 @@ pub(crate) fn accessibility_action(
         }
         if matches!(action, 14..=16) {
             let before = live.page.snapshot().ok()?.session.revision();
-            let (series, unchanged, sensitive) = packet(data?, |root| {
+            let (series, unchanged, sensitive) = data?.read(|root| {
                 let args = list(root)?;
                 let [_, Input::Bool(sensitive), ..] = args else { return None };
                 let mut series = SpokenSeries::requested(live, action, row, args);
@@ -1585,7 +1589,7 @@ pub(crate) fn accessibility_action(
             })?;
             if live.metrics.missing { return None; }
             track_editor(live);
-            let unanswered = live.page.take_unhandled_link();
+            let unanswered = if live.calls.is_none() { live.page.take_unhandled_link() } else { None };
             let snap = live.page.snapshot().ok()?;
             super::selection::check(&mut live.selection, &snap, &live.metrics);
             let mut out = frame::Writer(super::state::outcome(live, before, frame::Writer(Vec::new()))?);
@@ -1599,7 +1603,7 @@ pub(crate) fn accessibility_action(
             live.spoken_step = next.map(|series| SpokenStep { read: revision, reached: snap.revision, session: snap.session.revision(), series, sensitive });
             return Some(out.0);
         }
-        let (action, tap) = packet(data?, |root| match (action, list(root)?) {
+        let (action, tap) = data?.read(|root| match (action, list(root)?) {
             (0..=2, &[x, y, wx, wy]) => {
                 let action = match action {
                     0 => AccessAction::Press,

@@ -5,6 +5,7 @@ mod needless_drawing;
 mod rows_jump;
 mod set;
 
+use crate::runner::elements::Elements;
 use super::{
     Prepared, Screen, compiled,
     drive::{self, theme},

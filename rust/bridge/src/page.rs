@@ -1468,7 +1468,7 @@ impl TextHost for Measurements {
     }
 
     fn page_image_uses_session(&self) -> bool {
-        self.hosted.is_some()
+        self.hosted.as_ref().is_some_and(|hosted| !hosted.has_own_pictures())
     }
 
     fn wants_prepare_texts(&self) -> bool {

@@ -1186,6 +1186,47 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_plays_a_sound_file_of_the_page() {
+        use crate::{FunctionKind, Input, Opening, Trust, View, commands::control, input_page, open_page};
+        let folder = TestFolder::new();
+        folder.write("a.wav", &wave(8192, 0.2));
+        let sounds = open_sounds(&folder.write("sounds.json", br#"{"ding":"a.wav"}"#), false, false).unwrap();
+        let speaker = speaker_tests::offline();
+        let source = "import audio\nRect().frame(width: 100, height: 100).onTap { audio.play(\"ding\") }";
+        let libraries = loom_compiler::libraries::Libraries::standard();
+        let options = loom_compiler::Options { trust: loom_compiler::Trust::App, prelude: None, libraries: &libraries, resolver: None, source_id: None, lints: false, pixels: false };
+        let bytes = loom_compiler::compile(source, &options).unwrap().document.encoded().unwrap();
+        let view = View {
+            size: [100.; 2], scale: 1., now: 0., is_dark: false, is_right_to_left: false, is_capturing: false,
+            is_active: true, is_key: true, reduces_transparency: true, blurs: false, is_spoken: false,
+        };
+        let action = |name| crate::NamedBinding { name, kind: FunctionKind::Action, access: Trust::Untrusted, min_arguments: 1, max_arguments: 4, replies: &[] };
+        struct Silent;
+        impl loom_runtime::host::LibraryHost for Silent {
+            fn resolve(&self, _: &str, _: &[loom_runtime::model::Value], _: &mut loom_runtime::host::LibraryCall<'_, '_>) -> Result<(), loom_runtime::values::Error> {
+                Ok(())
+            }
+        }
+        let environment = crate::Environment::new(&[], &[]).unwrap().with_library_host(Arc::new(Silent));
+        let (page, _) = open_page(Opening { bytes: &bytes, trust: Trust::App, state: &[], functions: &[action("audio.play")], environment, view, sounds: Some(Some(sounds)), fonts: &[] }).unwrap();
+        let touch = |row: &[Input<'_>]| {
+            let place = [Input::Double(50.), Input::Double(50.), Input::Int(0), Input::Bool(true)];
+            view.with(|settings| input_page(page, &[settings, Input::List(&[]), Input::List(&place), Input::List(&[Input::List(row)])])).unwrap();
+        };
+        let at = Input::Double(50.);
+        touch(&[Input::Int(control::PRESS), at, at, Input::Int(1)]);
+        assert_eq!(loudest(&speaker_tests::listen(&speaker, 0.05)), 0.);
+        touch(&[Input::Int(control::RELEASE), at, at, Input::Null, Input::Bool(false), Input::Int(1)]);
+        assert!(crate::page_calls(page).is_empty());
+        let since = std::time::Instant::now();
+        while loudest(&speaker_tests::listen(&speaker, 0.05)) <= 0.2 {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(free(page) && free(sounds));
+    }
+
+    #[test]
     fn opened_sounds_answer_until_they_are_freed() {
         let folder = TestFolder::new();
         folder.write("ping.wav", &wave(8192, 0.2));

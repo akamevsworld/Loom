@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: LoomDesktop [screen.loom] [--mock file.json] [--prelude prelude.loom] [--scenario name] [--theme file.json[:name]]
                    [--icons folder|set.lvt] [--strings file.strings] [--media file.json] [--models file.json] [--sounds file.json|folder] [--overrides folder] [--size WxH] [--min-size WxH] [--place file.json] [--scale n] [--verbose] [--fixture]
-                   [--shot out.png] [--element id] [--click x,y] [--tap id] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
+                   [--shot out.png] [--element id] [--tree out.json] [--click x,y] [--tap id] [--menu x,y] [--hover x,y] [--scroll x,y,dx,dy] [--type text] [--key name]
                    [--key-down name] [--key-up name]
                    [--preedit text[@start,end]] [--commit text] [--drag x,y,path[,path]] [--drop x,y,path[,path]]
                    [--select x,y,x,y,clicks] [--swipe x,y,dx] [--pinch x,y,scale] [--wait seconds] [--glass gpui|flat]
@@ -73,6 +73,7 @@ pub struct Options {
     pub scale: f64,
     pub shot: Option<PathBuf>,
     pub element: Option<String>,
+    pub tree: Option<PathBuf>,
     pub spell: Option<String>,
     pub steps: Vec<Step>,
     pub glass: Option<Glass>,
@@ -142,6 +143,9 @@ impl Options {
         if options.element.is_some() && options.shot.is_none() {
             return Err("--element needs --shot".into());
         }
+        if options.tree.is_some() && options.shot.is_none() {
+            return Err("--tree needs --shot".into());
+        }
         Ok(options)
     }
 
@@ -163,9 +167,10 @@ impl Options {
             "--size" => (self.size, self.has_own_size) = (Some(numbers(value, option)?), true),
             "--min-size" => self.least_size = Some(numbers(value, option)?),
             "--place" => self.place = path(),
-            "--scale" => [self.scale] = numbers(value, option)?,
+            "--scale" => self.scale = numbers::<1>(value, option)?[0].clamp(1., 4.),
             "--shot" => self.shot = path(),
             "--element" => self.element = Some(text()),
+            "--tree" => self.tree = path(),
             "--spell" => self.spell = Some(text()),
             "--glass" => {
                 self.glass = Some(match value {
@@ -344,6 +349,7 @@ mod tests {
         assert_eq!((options.size, options.least_size), (Some([420., 400.]), Some([300., 200.])));
         assert_eq!(options.place.as_deref(), Some(Path::new("/tmp/place.json")));
         assert_eq!(options.scale, 1.5);
+        assert_eq!(["0", "9"].map(|scale| parse(&["--scale", scale]).unwrap().scale), [1., 4.]);
         assert_eq!(options.steps, [Step::Scroll([200., 500., 0., -200.])]);
         let options = parse(&["--select", "-20,3x40,50,2", "--pinch", "15x20,1.25"]).unwrap();
         let select = Step::Select { from: [-20., 3.], to: [40., 50.], clicks: 2 };
@@ -400,16 +406,35 @@ mod tests {
     #[test]
     fn options_that_cannot_stand_alone_are_refused() {
         assert_eq!(parse(&["--element", "card"]).unwrap_err(), "--element needs --shot");
+        assert_eq!(parse(&["--tree", "tree.json"]).unwrap_err(), "--tree needs --shot");
+        assert_eq!(parse(&["--tree", "tree.json", "--shot", "shot.png"]).unwrap().tree, Some("tree.json".into()));
         let spell = |args: &[&str]| Options::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
         assert_eq!(spell(&["--spell", "beleive", "--verbose"]).unwrap().spell.as_deref(), Some("beleive"));
         for more in [&["--fixture"][..], &["--scale", "2"], &["screen.loom"], &["--spell", "again"]] {
             assert_eq!(spell(&[&["--spell", "beleive"], more].concat()).unwrap_err(), "--spell takes one text and no other option");
         }
+        assert_eq!(spell(&["--spell"]).unwrap_err(), format!("--spell needs a value\n{USAGE}"));
         assert_eq!(parse(&["--glass", "metal"]).unwrap_err(), "--glass needs gpui or flat");
         assert_eq!(parse(&["--overrides", "/absent/folder"]).unwrap_err(), "--overrides needs a folder");
         assert_eq!(parse(&["other.loom"]).unwrap_err(), format!("one screen only\n{USAGE}"));
         assert_eq!(parse(&["--size"]).unwrap_err(), format!("--size needs a value\n{USAGE}"));
         assert_eq!(parse(&["--colour", "red"]).unwrap_err(), format!("unknown option --colour\n{USAGE}"));
+    }
+
+    #[test]
+    fn headless_commands_belong_to_the_compiler() {
+        let commands = [
+            &["--test", "sample.loom"][..], &["sample.loom", "--inspect"], &["sample.loom", "--validate"], &["sample.loom", "--budget"],
+            &["sample.loom", "--record"], &["sample.loom", "--journal", "log.json"], &["sample.loom", "--profile"],
+            &["--contract-test", "sample.loom"], &["sample.loom", "--drive"], &["sample.loom", "--query", "kind=text"],
+            &["sample.loom", "--previews", "[]"], &["sample.loom", "--data", "none"],
+        ];
+        for args in commands {
+            let command = args.iter().find(|arg| arg.starts_with("--")).unwrap();
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            assert!(Options::parse(&args).is_err(), "{command}");
+            assert!(!USAGE.contains(command), "{command}");
+        }
     }
 
     #[test]

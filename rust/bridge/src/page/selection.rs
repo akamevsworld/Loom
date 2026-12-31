@@ -375,6 +375,11 @@ impl LivePage {
         Some((self.selection.as_ref().filter(|s| !s.range.is_empty())?, snap))
     }
 
+    pub(super) fn selected_string(&mut self) -> Option<String> {
+        let (selection, _) = self.selected()?;
+        selection.spot.text.get(selection.range.clone()).map(str::to_owned)
+    }
+
     pub(super) fn selection_copy(&mut self, args: &[Input<'_>]) -> Option<Vec<u8>> {
         let (s, snap) = self.selected()?;
         let mut w = Writer(Vec::new());

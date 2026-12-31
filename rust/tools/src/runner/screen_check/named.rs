@@ -101,7 +101,7 @@ enum Icons {
 }
 
 impl Named {
-    pub(in crate::runner) fn beside(screen: &Path, media: Option<&str>, icons: Option<&str>) -> Result<Self, String> {
+    pub(in crate::runner) fn beside(screen: &Path, media: Option<&Path>, icons: Option<&Path>) -> Result<Self, String> {
         let (media, icons) = Self::paths_beside(screen, media, icons);
         Self::load(media.as_deref(), icons.as_deref())
     }
@@ -135,9 +135,9 @@ impl Named {
         self.preview_inputs.as_ref().map_or_else(Vec::new, |paths| paths.borrow().iter().cloned().collect())
     }
 
-    fn paths_beside(screen: &Path, media: Option<&str>, icons: Option<&str>) -> (Option<PathBuf>, Option<PathBuf>) {
-        let media = media.map(PathBuf::from).or_else(|| nearby(screen, "media/media.json"));
-        let icons = icons.map(PathBuf::from).or_else(|| {
+    fn paths_beside(screen: &Path, media: Option<&Path>, icons: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+        let media = media.map(Path::to_owned).or_else(|| nearby(screen, "media/media.json"));
+        let icons = icons.map(Path::to_owned).or_else(|| {
             let folders = screen.ancestors().skip(1).take(4).flat_map(|folder| [folder.join("icons"), folder.join("assets/icons")]);
             folders.into_iter().find(|folder| folder.is_dir()).or_else(|| nearby(screen, "icons.lvt"))
         });

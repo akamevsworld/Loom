@@ -729,7 +729,7 @@ impl<'a> Desktop<'a> {
             None
         };
         let get = |name| parsed.values.get(name).copied();
-        let named = Rc::new(screen_check::Named::beside(file, get("--media"), get("--icons"))?);
+        let named = Rc::new(screen_check::Named::beside(file, get("--media").map(Path::new), get("--icons").map(Path::new))?);
         Ok(Self {
             data: get("--data"),
             scale: scale(parsed)?,

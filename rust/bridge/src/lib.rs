@@ -35,11 +35,11 @@ pub use page::{
 };
 pub use page::commands;
 pub use page::program::{
-    CallKind, Opening, PageCall, View, ask_page, command_page, input_page, open_page, page_calls, selected_text, set_page_pictures, with_page,
+    CallKind, Opening, PageCall, SpokenItem, View, act_on_spoken, ask_page, command_page, input_page, open_page, page_calls, selected_text, set_page_pictures, spoken_items, with_page,
 };
-pub use loom_runtime::controls::{edit_menu, keyboard::{self, KeyChord}, menu::UnicodeMenuText};
+pub use loom_runtime::controls::{edit_menu, field_speech, keyboard::{self, KeyChord}, menu::UnicodeMenuText};
 pub use loom_runtime::{
-    display::Sign, environment::Environment, host::{Kind as FunctionKind, NamedBinding, TextStyles}, layout::{box_model::Size, tree::Kind as ElementKind}, model::Trust,
+    access::{Allowed, spoken_word}, display::Sign, environment::Environment, host::{Kind as FunctionKind, NamedBinding, TextStyles}, layout::{box_model::Size, tree::Kind as ElementKind}, model::{Frame, Trust},
     page::{Page, Snapshot}, session::Input,
 };
 mod pixels;

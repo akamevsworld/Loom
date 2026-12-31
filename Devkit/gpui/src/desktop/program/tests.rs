@@ -39,7 +39,7 @@ impl Program for Told {
     }
 }
 
-fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) -> bool) -> (Vec<String>, image::RgbaImage) {
+pub(super) fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) -> bool) -> (Vec<String>, image::RgbaImage) {
     let _guard = exclusive();
     let mut libraries = Libraries::standard();
     let app = r#"{"name": "app", "functions": [

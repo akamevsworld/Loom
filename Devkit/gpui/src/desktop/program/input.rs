@@ -145,8 +145,16 @@ impl Page {
             })
         })?;
         self.collect();
+        self.open_link();
         self.changed();
         reply.filter(|reply| reply.len() > 4)
+    }
+
+    pub(super) fn open_link(&self) {
+        let link = with_page(self.0.id, |page| page.take_unhandled_link()).flatten();
+        if !self.0.view.get().is_capturing && let Some(link) = link.as_deref().and_then(field::sanitized_c_box) {
+            window::loom_host_open_url(link.as_ref());
+        }
     }
 
     pub(super) fn touch(&self, at: [f64; 2], modifiers: u32, row: &[Input<'_>]) -> bool {
@@ -590,5 +598,6 @@ pub(super) fn hooks() -> window::Input {
     window::loom_host_on_scroll_reset(reset_scroll);
     super::super::pinch::loom_host_on_pinch(pinch);
     super::drops::listen();
+    super::access::listen();
     window::Input { mouse, scroll, key }
 }

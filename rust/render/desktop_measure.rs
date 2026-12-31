@@ -176,6 +176,10 @@ pub(super) fn page_press(host: &loom_bridge::Hosted, spot: TextSpot, session: &S
     on_page(host, spot, session, |laid, request| laid.press_at(request, at))?
 }
 
+pub(super) fn page_links(host: &loom_bridge::Hosted, spot: TextSpot, session: &Session<'_>, links: &[TextLink]) -> Option<Vec<Option<Frame>>> {
+    on_page(host, spot, session, |laid, request| laid.link_frames(request, links))
+}
+
 pub(super) fn page_field(item: TextItem<'_>, width: f64, session: &Session<'_>, props: &[EvaluatedProperty]) -> Option<TextAnswer> {
     PICTURES.with_borrow_mut(|measurer| measurer.field_prompt(item, width, session, props))
 }

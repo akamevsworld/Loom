@@ -44,7 +44,7 @@ use loom_runtime::{
     session::{EvaluatedProperty, Event, Input, Session},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     sync::{
         Arc,
@@ -198,6 +198,7 @@ pub(super) struct Screen<'a> {
     pub sites: &'a [super::Site],
     functions: &'a super::Functions,
     strings: Vec<(&'a str, &'a str)>,
+    own_strings: Arc<HashMap<String, String>>,
     translations: &'a Arc<Translations>,
     pub viewport: Viewport<'a>,
     pub doc: &'a Document,
@@ -377,7 +378,9 @@ impl Screen<'_> {
                 .symbols()
                 .map(|draws| move |name: &str| draws(name, dark));
             let environment = Environment::new(&strings, &[]).map_err(reason)?;
-            let environment = super::strings::translated(environment, &strings, &p.translations)
+            let own_strings = strings.iter().map(|&(key, text)| (key.into(), text.into()));
+            let own_strings = Arc::new(own_strings.collect());
+            let environment = super::strings::translated(environment, &own_strings, &p.translations)
                 .with_millisecond_clock()
                 .with_test_clock_order()
                 .with_pure_host(&mocks)
@@ -425,6 +428,7 @@ impl Screen<'_> {
                 sites: &p.sites,
                 functions: &p.functions,
                 strings,
+                own_strings,
                 translations: &p.translations,
                 viewport: Viewport::new(doc, scenario, host, surface.scale, theme),
                 doc,
@@ -1991,7 +1995,7 @@ impl Resolver for ScreenResolver<'_, '_> {
         let screen = self.0.borrow();
         let environment = Environment::new(&screen.strings, &[]).map_err(reason)?;
         let environment =
-            super::strings::translated(environment, &screen.strings, screen.translations);
+            super::strings::translated(environment, &screen.own_strings, screen.translations);
         super::values::compute_in(code, environment)
     }
     fn document_function(&self, name: &str) -> bool {

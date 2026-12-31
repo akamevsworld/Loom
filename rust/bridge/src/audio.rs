@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{LoomBridgeAnswer, REFUSED_ANSWER, bytes, find, keep};
+use crate::{find, keep};
 use loom_audio_payload::{Error, Limits, decode_file};
 use loom_wire_bytes::json::Scanner;
 use std::{
@@ -21,6 +21,7 @@ const MANIFEST_LIMIT: usize = 1 << 20;
 const FILE_LIMIT: usize = 32 << 20;
 const DEFAULT_MOST_BYTES: usize = 128 << 20;
 const LATE_SECONDS: f64 = 0.35;
+const ADVICE: &str = ", --sounds can name its file";
 const SCOPE_PREFIX: &str = "loom-sound-files:";
 const EXTENSIONS: [&str; 11] = [
     "wav", "caf", "m4a", "aac", "flac", "mp3", "ogg", "oga", "aiff", "aif", "aifc",
@@ -28,7 +29,6 @@ const EXTENSIONS: [&str; 11] = [
 
 static UNKNOWN: LazyLock<Arc<Mutex<HashSet<String>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(HashSet::new())));
-static UNUSABLE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 type Warn = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -121,47 +121,21 @@ impl Drop for KeptSoundFiles {
     }
 }
 
-pub fn open(
-    path: &[u8],
-    is_found: bool,
-    starts: bool,
-    most_bytes: usize,
-    advice: &[u8],
-) -> LoomBridgeAnswer {
-    let Ok(path_str) = std::str::from_utf8(path) else {
-        return REFUSED_ANSWER;
-    };
-    let advice_str = std::str::from_utf8(advice).unwrap_or_default();
-    let limit = if most_bytes == 0 {
-        DEFAULT_MOST_BYTES
-    } else {
-        most_bytes
-    };
-    match SoundFiles::new(
-        Path::new(path_str),
-        is_found,
-        limit,
-        advice_str,
-        Reporter::standard(),
-    ) {
-        Ok(files) => {
-            let files = Arc::new(files);
-            if starts {
-                files.prepare();
-            }
-            keep(|_| 0, || Some(KeptSoundFiles(files)))
-        }
-        Err(reason) if is_found => {
-            let mut unusable = UNUSABLE.lock().unwrap_or_else(PoisonError::into_inner);
-            if unusable.insert(path_str.to_owned()) {
-                drop(unusable);
-                bytes(|| Some(format!("no own sounds: {reason}").into_bytes()))
-            } else {
-                REFUSED_ANSWER
-            }
-        }
-        Err(reason) => bytes(|| Some(reason.into_bytes())),
+pub fn open_sounds(path: &Path, is_found: bool, starts: bool) -> Result<u64, String> {
+    let files = SoundFiles::new(path, is_found, DEFAULT_MOST_BYTES, ADVICE, Reporter::standard());
+    let files = Arc::new(files.map_err(|reason| if is_found { format!("no own sounds: {reason}") } else { reason })?);
+    if starts {
+        files.prepare();
     }
+    Ok(keep(|_| 0, || Some(KeptSoundFiles(files))).id)
+}
+
+pub(crate) fn scope(files: u64) -> String {
+    format!("{SCOPE_PREFIX}{files}")
+}
+
+pub(crate) fn report_unknown(name: &str) {
+    Reporter::standard().report_unknown(name, ADVICE);
 }
 
 pub(crate) fn request(scope: &str, name: &str, ticket: u64) -> bool {
@@ -1212,35 +1186,24 @@ mod tests {
     }
 
     #[test]
-    fn ffi_open_validates_and_frees_sound_bank() {
+    fn opened_sounds_answer_until_they_are_freed() {
         let folder = TestFolder::new();
         folder.write("ping.wav", &wave(8192, 0.2));
-        let path = folder.0.to_string_lossy().into_owned();
-        let opened = open(path.as_bytes(), false, false, 0, b"");
-        assert_eq!((opened.state, opened.length), (DONE, 0));
-        assert_ne!(opened.id, 0);
-        let scope = format!("{SCOPE_PREFIX}{}", opened.id);
+        let opened = open_sounds(&folder.0, false, false).unwrap();
+        let scope = scope(opened);
         let speaker = speaker_tests::offline();
         let room = speaker.open();
         let ticket = speaker
             .request(room, Some(&scope), "ping", Limits::STANDARD)
             .unwrap();
         assert!(request(&scope, "ping", ticket));
-        assert!(free(opened.id));
+        assert!(free(opened));
         assert!(!request(&scope, "ping", 0));
         speaker.close(room);
 
-        let absent = folder.path("nope.json").to_string_lossy().into_owned();
-        let failed = open(absent.as_bytes(), false, false, 0, b"");
-        assert_eq!(failed.state, DONE);
-        assert!(failed.length > 0);
-        assert!(free(failed.id));
-
-        let bad_found = open(absent.as_bytes(), true, false, 0, b"");
-        assert_eq!(bad_found.state, DONE);
-        assert!(bad_found.length > 0);
-        assert!(free(bad_found.id));
-        let repeat = open(absent.as_bytes(), true, false, 0, b"");
-        assert_eq!(repeat.state, REFUSED);
+        let absent = folder.path("nope.json");
+        let failed = open_sounds(&absent, false, false).unwrap_err();
+        assert!(!failed.is_empty());
+        assert_eq!(open_sounds(&absent, true, false).unwrap_err(), format!("no own sounds: {failed}"));
     }
 }

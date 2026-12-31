@@ -88,7 +88,7 @@ pub(crate) use desktop_page::{DesktopPages, Placing, Split, answer_pages};
 #[cfg(all(test, feature = "capture"))]
 use desktop_page::DesktopPage;
 #[cfg(any(feature = "capture", feature = "desktop-tools"))]
-pub use desktop_page::{DesktopMeasurer, NativePage};
+pub use desktop_page::{DesktopMeasurer, NativePage, OwnModels, set_own_models};
 
 pub(super) use desktop_page::desktop_edit_menu::HostedMenu;
 

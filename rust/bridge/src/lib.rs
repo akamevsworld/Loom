@@ -48,6 +48,7 @@ mod split;
 mod shader;
 mod shapes;
 mod spelling;
+pub use audio::open_sounds;
 pub use loom_spelling::{Surroundings, SystemChecker, report as spelling_report};
 pub use spelling::open_speller;
 mod text_editor;

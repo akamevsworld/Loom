@@ -545,6 +545,11 @@ impl Library {
         Self { sound, ..self }
     }
 
+    pub(super) fn with_sound_files(self, trust: Trust, files: Option<u64>) -> Self {
+        let seat = self.asker.map(|asker| super::audio::Seat::new(asker, trust).with_files(files));
+        Self { sound: seat.map(std::sync::Arc::new), ..self }
+    }
+
     pub(super) fn with_drawn_texts(self, draws_texts: bool) -> Self {
         Self { draws_texts, ..self }
     }

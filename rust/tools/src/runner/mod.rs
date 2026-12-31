@@ -331,7 +331,7 @@ pub(crate) fn run_as(
     Ok(report)
 }
 
-pub(crate) fn nearby(screen: &Path, name: &str) -> Option<PathBuf> {
+pub fn nearby(screen: &Path, name: &str) -> Option<PathBuf> {
     screen
         .ancestors()
         .skip(1)

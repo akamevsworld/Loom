@@ -57,7 +57,7 @@ fn film(source: &str, size: [f32; 2], step: impl FnMut(u32, &Page) -> bool) -> (
     let function = |name, kind| NamedBinding { name, kind, access: Trust::App, min_arguments: 0, max_arguments: 1, replies: &[] };
     let functions = [function("app.fetch", FunctionKind::Async), function("app.room", FunctionKind::Source), function("app.save", FunctionKind::Action)];
     let environment = Environment::new(&[], &[]).unwrap();
-    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: "background", glass: None, state: &[], functions: &functions, environment, pictures };
+    let document = Document { bytes: &bytes, trust: Trust::App, is_dark: false, is_right_to_left: false, background: "background", glass: None, state: &[], functions: &functions, environment, pictures, models: Vec::new(), sounds: None };
     let heard = Heard::default();
     let picture = picture(document, size, 1., Told(heard.clone()), step).unwrap();
     std::fs::remove_file(square).unwrap();
@@ -173,4 +173,85 @@ fn a_program_answers_the_functions_of_a_page() {
     assert_eq!(rooms, ["Int(0)", "Int(4)", "Int(4)"]);
     let known = ["call app.room", "call app.save Int(4)", "call app.fetch Int(1)", "good Int(7)", "call app.fetch Int(2)", r#"bad Text("no network")"#];
     assert_eq!(heard, known);
+}
+
+#[test]
+fn a_click_opens_a_search_field_and_tab_leaves_it() {
+    let source = r#"
+        state query = ""
+        state name = ""
+        VStack(spacing: 0) {
+            SearchField("Search", text: $query).id("find").frame(width: 200, height: 40).onChange { emit("query", newValue) }
+            TextField("Name", text: $name).frame(width: 200, height: 40).onChange { emit("name", newValue) }
+        }
+    "#;
+    let (heard, _) = film(source, [200., 80.], |index, page| {
+        match index {
+            0 => click(page, 100., 20.),
+            1 => press(page, "a"),
+            2 => press(page, "tab"),
+            3 => press(page, "b"),
+            _ => return false,
+        }
+        true
+    });
+    assert_eq!(heard, [r#"query Text("a")"#, r#"name Text("b")"#]);
+}
+
+#[test]
+fn fields_are_measured_with_their_text() {
+    let source = r#"
+        state about = "one"
+        state find = ""
+        VStack(spacing: 0, alignment: .leading) {
+            TextField("About", text: $about).lineLimit(4).frame(width: 120).id("about")
+            TokenField("To", text: $find, tokens: [["id": 1, "title": "Alice"], ["id": 2, "title": "Somebody With A Long Name"]]).frame(width: 160).id("tokens")
+        }
+    "#;
+    let mut heights = Vec::new();
+    film(source, [200., 300.], |index, page| {
+        heights.push(["about", "tokens"].map(|id| page.visible(id).unwrap()[3]));
+        index == 0 && page.set("about", Input::Text("one\ntwo\nthree"))
+    });
+    assert!(heights[1][0] > heights[0][0] * 2., "{heights:?}");
+    assert!(heights[0][1] > 40., "{heights:?}");
+}
+
+#[test]
+fn an_element_is_tapped_by_its_name_or_the_reason_is_told() {
+    let source = r#"
+        Rect().fill(.blue).frame(width: 40, height: 40).id("box").onTap { emit("tapped") }
+    "#;
+    let mut seen = Vec::new();
+    let (heard, _) = film(source, [40., 40.], |index, page| {
+        if index == 0 {
+            seen.push((page.visible("box").unwrap(), page.tap("none").unwrap_err()));
+            page.tap("box").unwrap();
+        }
+        index == 0
+    });
+    assert_eq!(seen, [([0., 0., 40., 40.], "cannot tap #none: no element has this id".into())]);
+    assert_eq!(heard, ["tapped"]);
+}
+
+#[test]
+fn a_picture_leaves_out_a_page_that_holds_a_secret() {
+    let source = r#"
+        VStack(spacing: 0) {
+            Rect().fill(.blue).frame(width: 200, height: 40)
+            TextField("Password").secure(true).secretField("password").frame(width: 200, height: 40)
+            TextField("Name").frame(width: 200, height: 40)
+        }
+    "#;
+    let colors = |steps: &[&dyn Fn(&Page)]| {
+        let (_, picture) = film(source, [200., 120.], |index, page| {
+            steps.get(index as usize).inspect(|step| step(page)).is_some()
+        });
+        picture.pixels().collect::<std::collections::HashSet<_>>().len()
+    };
+    let (secret, name, letter) = (|page: &Page| click(page, 100., 60.), |page: &Page| click(page, 100., 100.), |page: &Page| press(page, "a"));
+    assert!(colors(&[]) > 1);
+    assert_eq!(colors(&[&secret]), 1);
+    assert_eq!(colors(&[&secret, &letter, &name]), 1);
+    assert!(colors(&[&secret, &name]) > 1);
 }

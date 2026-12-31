@@ -1,5 +1,7 @@
 pub mod loading;
+pub mod models;
 pub mod options;
+mod own_screens;
 mod prelude;
 
 use crate::{arguments::Arguments, check_command, runner::Fonts};

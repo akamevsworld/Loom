@@ -9,8 +9,10 @@ mod tests;
 use super::{field, media::named_pictures::set_own, pinch, stage, window};
 use loom_bridge::{CallKind, Opening, PageCall, View, commands::{self, typing}, Sign};
 pub use super::place::LoomWindowPlace as Place;
-pub use loom_bridge::{Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
+pub use loom_bridge::{open_sounds, Environment, FunctionKind, Input, NamedBinding, Snapshot, Trust};
 pub use loom_render::text::{NamedPicture, PictureSource};
+pub use super::spelling::spell;
+pub use stage::runtime_render::OwnModels;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -32,6 +34,8 @@ pub struct Document<'a> {
     pub functions: &'a [NamedBinding<'a, 'static>],
     pub environment: Environment<'static>,
     pub pictures: PictureSource,
+    pub models: OwnModels,
+    pub sounds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,6 +100,7 @@ struct Running {
     is_open: Cell<bool>,
     is_told: Cell<bool>,
     is_changed: Cell<bool>,
+    is_secret: Cell<bool>,
     orders: Cell<u64>,
     timers: RefCell<Vec<Timer>>,
     calls: RefCell<VecDeque<PageCall>>,
@@ -141,16 +146,17 @@ pub struct Page(Rc<Running>);
 
 impl Page {
     fn start(document: Document<'_>, size: [f32; 2], scale: f32, is_capturing: bool, program: Box<dyn Program>) -> Result<Self, String> {
-        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures } = document;
+        let Document { bytes, trust, is_dark, is_right_to_left, background, glass, state, functions, environment, pictures, models, sounds } = document;
         super::text::ensure_system();
         stage::runtime_render::answer_pages();
         set_own(Some(pictures));
+        stage::runtime_render::set_own_models(models);
         let [reduces_transparency, blurs] = self::glass(glass);
         let view = View {
             size: size.map(f64::from), scale: scale.into(), now: 0., is_dark, is_right_to_left, is_capturing,
             is_active: true, is_key: true, reduces_transparency, blurs,
         };
-        let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view })?;
+        let (id, slots) = loom_bridge::open_page(Opening { bytes, trust, state, functions, environment, view, sounds: (!is_capturing).then_some(sounds) })?;
         let page = Self(Rc::new(Running {
             id,
             slots,
@@ -161,6 +167,7 @@ impl Page {
             is_open: Cell::new(true),
             is_told: Cell::new(false),
             is_changed: Cell::new(false),
+            is_secret: Cell::new(false),
             orders: Cell::new(0),
             timers: RefCell::default(),
             calls: RefCell::default(),
@@ -348,6 +355,10 @@ impl Page {
         }
     }
 
+    fn background(&self) -> Option<[f64; 4]> {
+        self.read(|page| page.layout.theme.token(&self.0.background))
+    }
+
     fn frame(&self, size: [f32; 2], scale: f32, time: f64) {
         let view = self.0.view.get();
         let [is_active, is_key] = if view.is_capturing { [true; 2] } else { [window::loom_host_active(), window::is_key_window()] };
@@ -360,7 +371,13 @@ impl Page {
         self.move_clock(now);
         self.render();
         self.follow();
-        let Some(background) = self.read(|page| loom_render::runtime::packed(page.layout.theme.token(&self.0.background), 1.)) else { return };
+        self.0.is_secret.set(loom_bridge::with_page(self.0.id, |page| page.holds_secret_input()).unwrap_or(true));
+        window::loom_host_shield(self.0.is_secret.get());
+        if view.is_capturing && self.0.is_secret.get() {
+            return;
+        }
+        let Some(background) = self.background() else { return };
+        let background = loom_render::runtime::packed(background, 1.);
         let now = self.0.view.get().now;
         window::loom_host_page_begin_at(now, false, false, 0, true, false);
         stage::loom_cursor(self.0.hands.cursor(), self.0.hands.is_pressed.get());
@@ -431,5 +448,10 @@ pub fn picture(
     let page = Page::start(document, size, scale, true, Box::new(program))?;
     show(&page);
     let image = window::capture(size, scale, hooks(), |index| page.0.is_open.get() && step(index, &page));
-    image.map_err(|error| format!("{error:#}"))?.ok_or_else(|| "the picture is empty".into())
+    let mut image = image.map_err(|error| format!("{error:#}"))?.ok_or("the picture is empty")?;
+    if page.0.is_secret.get() {
+        let [red, green, blue, _] = page.background().ok_or("the page is closed")?.map(|part| (part * 255.).round() as u8);
+        image.pixels_mut().for_each(|pixel| *pixel = image::Rgba([red, green, blue, 255]));
+    }
+    Ok(image)
 }

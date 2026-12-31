@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-use loom_gpui::program::{self, Call, Document, FunctionKind, Glass, Input, Mouse, Note, Page, Place, Program};
+use loom_gpui::program::{self, Call, Document, FunctionKind, Glass, Input, Mouse, Note, OwnModels, Page, Place, Program};
 use loom_tools::{
     Record, Value,
     driver::{
         loading::fixture_steps,
+        models::read_models,
         options::{self, Button, Options, Step, USAGE},
     },
     json,
@@ -12,6 +13,7 @@ use loom_tools::{
     runner::{
         answers::{self, Cursors, Reply},
         live::Live,
+        nearby,
         values::with_inputs,
     },
 };
@@ -220,6 +222,8 @@ fn keep(file: &Path, Place { state, x, y, width, height }: Place) -> std::io::Re
 struct Hands {
     steps: Vec<Step>,
     played: Option<f64>,
+    element: Option<String>,
+    shown: Option<Result<[f64; 4], String>>,
     talk: Rc<Talk>,
 }
 
@@ -286,6 +290,7 @@ impl Hands {
 
     fn step(&mut self, index: usize, page: &Page) -> bool {
         if index >= self.steps.len() {
+            self.shown = self.element.as_deref().map(|id| page.visible(id));
             return index > 0 && index == self.steps.len();
         }
         if let Err(problem) = self.perform(index, page) {
@@ -306,13 +311,29 @@ struct Ready {
     title: String,
     size: [f64; 2],
     steps: Vec<Step>,
+    models: OwnModels,
+    sounds: Option<u64>,
+}
+
+fn sounds(options: &Options, file: &Path) -> Result<Option<u64>, String> {
+    if options.shot.is_some() {
+        return Ok(None);
+    }
+    if let Some(path) = &options.sounds {
+        return program::open_sounds(path, false, true).map(Some);
+    }
+    let found = nearby(file, "sounds/sounds.json").map(|path| program::open_sounds(&path, true, true));
+    Ok(found.and_then(|files| files.map_err(|problem| warn(&problem)).ok()))
 }
 
 fn load(mut options: Options) -> Result<Ready, String> {
     if options.screen.is_none() {
         options.screen = usual_screen();
     }
+    let models = options.models.as_deref().map(read_models).transpose()?.unwrap_or_default();
     let loaded = options.load()?;
+    loaded.warnings.iter().for_each(|problem| warn(problem));
+    let sounds = sounds(&options, &loaded.file)?;
     let mut steps = if options.is_fixture { fixture_steps(&loaded.scenario)? } else { Vec::new() };
     steps.append(&mut options.steps);
     let (title, size) = (loaded.title.clone(), loaded.size);
@@ -321,16 +342,25 @@ fn load(mut options: Options) -> Result<Ready, String> {
     if options.is_fixture {
         live.update.clear();
     }
-    Ok(Ready { options, live, title, size, steps })
+    Ok(Ready { options, live, title, size, steps, models, sounds })
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
+fn cut([x, y, width, height]: [f64; 4], scale: f64, (most_x, most_y): (u32, u32)) -> Option<[u32; 4]> {
+    let edge = |side: f64, round: fn(f64) -> f64, most: u32| {
+        let (pixels, near) = (side * scale, (side * scale).round());
+        (if (pixels - near).abs() < 0.001 { near } else { round(pixels) }).clamp(0., most.into()) as u32
+    };
+    let (left, top) = (edge(x, f64::floor, most_x), edge(y, f64::floor, most_y));
+    let (right, bottom) = (edge(x + width, f64::ceil, most_x), edge(y + height, f64::ceil, most_y));
+    (right > left && bottom > top).then(|| [left, top, right - left, bottom - top])
+}
+
+fn run(options: Options) -> Result<(), String> {
     if options.asks_help {
         println!("{USAGE}");
         return Ok(());
     }
-    let Ready { options, live, title, size, steps } = load(options)?;
+    let Ready { options, live, title, size, steps, models, sounds } = load(options)?;
     let size = size.map(|side| side as f32);
     let talk = Rc::new(Talk { is_verbose: options.is_verbose, ..Talk::default() });
     let place = options.place.clone().filter(|_| !options.has_own_size);
@@ -348,6 +378,8 @@ fn run(args: &[String]) -> Result<(), String> {
         functions: &live.functions,
         environment: live.environment,
         pictures: live.pictures,
+        models,
+        sounds,
     };
     let desktop = Desktop { talk: talk.clone(), scripts: live.scripts, cursors: Cursors::default(), update: live.update, place: place.clone() };
     let Some(shot) = &options.shot else {
@@ -359,17 +391,26 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         return program::open(document, &title, size, desktop);
     };
-    let mut hands = Hands { steps, played: None, talk: talk.clone() };
-    let picture = program::picture(document, size, options.scale as f32, desktop, |index, page| hands.step(index as usize, page))?;
+    let mut hands = Hands { steps, played: None, element: options.element.clone(), shown: None, talk: talk.clone() };
+    let mut picture = program::picture(document, size, options.scale as f32, desktop, |index, page| hands.step(index as usize, page))?;
     if let Some(problem) = talk.problem.take() {
         return Err(problem);
+    }
+    if let (Some(id), Some(shown)) = (&options.element, hands.shown.take()) {
+        let problem = |reason: &str| format!("cannot save a picture of #{id}: {reason}");
+        let [x, y, width, height] = cut(shown.map_err(|reason| problem(&reason))?, options.scale, picture.dimensions()).ok_or_else(|| problem("it has no visible pixels"))?;
+        picture = image::imageops::crop_imm(&picture, x, y, width, height).to_image();
     }
     picture.save_with_format(shot, image::ImageFormat::Png).map_err(|error| format!("{}: {error}", shot.display()))
 }
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    match run(&args) {
+    let options = Options::parse(&args);
+    if let Ok(Options { spell: Some(text), is_verbose, .. }) = &options {
+        return ExitCode::from(program::spell(text, *is_verbose) as u8);
+    }
+    match options.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
             warn(&problem);
